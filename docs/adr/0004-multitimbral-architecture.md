@@ -1,6 +1,7 @@
 # ADR 0004 — 16-part multitimbral architecture
 
-Status: accepted in part (2026-12-29). Three decisions settled by the owner, two still open.
+Status: **accepted (2026-12-29).** All five decisions settled by the owner. Implementation may
+start; see "Per-part controls, settled" and "Voice priority, settled" below.
 
 ## Context
 
@@ -67,14 +68,51 @@ landed: that was built for one pattern driving one engine. Sixteen independent p
 own pattern, clock phase, held-key set and MIDI output channel each, all referenced to one host
 clock.
 
-## Still open
+## 4. Per-part controls, settled
 
-- **Per-part controls** beyond volume and pan: mute, solo, FX send, transpose, key range for
-  splits, velocity range for layering parts.
-- **Voice priority under a shared pool**, which falls out of decisions 2 and 3 together. With
-  sixteen arps competing, should a part be able to reserve a floor, or hold priority, so a busy
-  part cannot silence a lead mid-set? The hardware's answer should be checked in the manual before
-  anyone invents one.
+The owner's answer is **all of it**: the performance set, the split/layer set and the FX sends. So
+each of the sixteen parts carries, beyond volume and pan:
+
+| control | type | range | note |
+|---|---|---|---|
+| `part<N>_mute` | bool | — | gates the part's voices |
+| `part<N>_solo` | bool | — | any solo implies every unsoloed part is muted |
+| `part<N>_transpose` | int | -24..+24 semitones | applied at note-on, before zone selection |
+| `part<N>_key_low` / `part<N>_key_high` | int | 0..127 | keyboard splits across parts |
+| `part<N>_vel_low` / `part<N>_vel_high` | int | 0..127 | velocity-layered parts |
+| `part<N>_fxa_send` / `part<N>_fxb_send` | float | 0..100 | **declared now, inert until the FX bus exists** |
+| `part<N>_output` | enum | Main / Sub 1 / Sub 2 | decision 1; the preset's own field feeds this |
+
+The FX sends are deliberately declared ahead of the thing they feed. There is no FXA/FXB bus yet
+and this ADR lists building one as outstanding work. Declaring the two sends now and leaving them
+inert costs nothing, whereas adding two parameters per part to a frozen contract later costs an
+ADR and a state migration under CLAUDE.md rule 4 — which is the whole reason this question was
+asked before any of it was built rather than after.
+
+**Key and velocity range are per PART here, where the hardware has them per preset.** That is
+deliberate and it is a superset: the hardware's per-preset windows still load and still apply, and
+the per-part window is a second gate on top, so a player can build a split across the sixteen
+parts without editing any preset. `LayerParams` already carries `keyWindow` and `velocityWindow`
+and those are untouched.
+
+## 5. Voice priority, settled
+
+**Design a good modern scheme; do not copy the hardware, because the hardware has none to copy.**
+Both manuals return nothing for voice stealing, voice priority, channel priority or voice
+allocation; the twelve "note priority" hits are all solo and mono modes within a layer. The
+owner's decision, in their words: we do not have the limitations of 1990.
+
+The reasoning that matters more than the decision: **faithfulness governs how this sounds, not how
+it manages a resource the original was merely constrained by.** Do not "correct" this toward
+hardware behaviour later. There is no hardware behaviour to correct toward.
+
+Constraints on whatever is built:
+
+- stealing already fades rather than cuts, and that must survive;
+- at 128 voices the pressure is half what it was at 64, which dissolves most of the problem before
+  any policy is written;
+- the bar is that **a busy drum part cannot silence a held lead**. A per-part floor or a priority
+  order is permitted here, which plain hardware emulation would not have allowed.
 
 ## What the manual says, read late
 
@@ -130,5 +168,45 @@ state version bump, and migration for anything saved under the old IDs. The GUI 
 selector and the per-part mixer the original spec described. `VoiceEngine` stops being
 mono-timbral and its voice pool becomes part-aware while staying one pool.
 
-None of this starts until the two open questions above are answered, so that it is built from the
-owner's decisions rather than from a guess.
+### The shared pool forces a change to `VoiceGroup`'s output contract
+
+Found by reading the engine against this ADR rather than at implementation time, because it is
+the kind of thing that derails an estimate when it surfaces late.
+
+`VoiceEngine.h` currently says, of its own mono-timbral `noteOn`: *"16 parts are a later pass and
+will own 16 of these, which is why nothing here is static."* **That plan contradicts decision 2.**
+Sixteen engines of `kMaxVoices` each is sixteen pools of 64 — 1,024 voices — not one shared pool
+of 128. Decision 2 wins, so the part dimension goes *inside* one engine: a `part` argument on
+`noteOn`/`noteOff`, one published preset selection per part, and a `part_[kMaxVoices]` array
+saying which part owns each voice.
+
+The consequence is in the renderer. `VoiceGroup<4>` renders four voices at once straight into one
+stereo pair, which is where docs/05's measured 4.6%-of-a-Pi-core comes from and is not negotiable.
+But under a shared pool those four lanes can hold voices from **four different parts**, bound for
+**three different buses**, at different volume, pan and FX send. One stereo destination per group
+cannot express that.
+
+The fix that keeps the batching: have the group render its four lanes into a 4 x chunk scratch
+block rather than summing them itself, and let the engine apply each voice's part gain and pan and
+add it into the right bus. The SIMD inner loop is untouched, the scratch is 4 x 32 floats on the
+stack, and the summing that moves out of the group was work the engine has to do anyway.
+
+**What this does NOT allow**: group-aligning parts so each group holds one part's voices. That
+would make the pool sixteen fixed reservations of four, which is decision 2 again, in disguise.
+
+### Also folded into this change: three `ModDest` enumerators
+
+`docs/13-modulation-matrix.md` §3.8 locates the three envelopes' own stage destinations and cannot
+map them, because the corpus needs the XL-7's five-stage list (Rates, Attack, Decay, **Sustain**,
+Release) while `ModDest` carries the Proteus 2000's four. Adding `VolEnvSustain`, `FilEnvSustain`
+and `AuxEnvSustain` is a parameter-contract change needing an ADR and a migration under rule 4 --
+which is exactly what this change already is. Doing it here costs one enum edit and saves a second
+contract break. Worth about 167,066 cords.
+
+Both open questions are now answered, so implementation is unblocked.
+
+**Sequencing, which matters more than it looks.** This change rewrites the parameter contract, and
+the contract is what `src/plugin/ParameterLayout.cpp`, the GUI and the modulation matrix all build
+on. It must therefore land on a `main` that already carries the host test rig and the modulation
+matrix, not alongside them — otherwise three open branches each rebase onto a moving contract.
+Multitimbral is the next change after that queue drains, and not before.
