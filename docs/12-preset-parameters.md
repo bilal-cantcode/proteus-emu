@@ -148,10 +148,23 @@ no envelope does. The same bytes also settle rate-before-level: swapped, the rec
 a 100-unit rate and a 0% level on the attack.
 
 **Rate scaling: hardware value = `rate01 × 254`.** PROVEN against the `.syx` on 18,299 of
-19,776 stage readings. Note that the front panel shows **0..127**, i.e. half of this — the
-stored resolution is twice the display, and odd values do occur, so the display is a view,
-not the storage. `rate01` is itself a multiple of 1/254 in 92% of stages; the rest are the
-converter's rounding.
+19,776 stage readings. The front panel shows **0..127**, i.e. half of this.
+
+That factor of two is not cosmetic, and anyone putting envelope rates into a parameter
+should read this paragraph. Of the 282,758 non-zero stage rates in the corpus:
+
+| | count | share |
+|---|---|---|
+| lands on an **even** hardware step — exactly representable in 0..127 | 144,117 | 51% |
+| lands on an **odd** hardware step — needs the full 0..254 | 68,277 | 24% |
+| **not on the 1/254 grid at all** | 70,364 | 25% |
+
+The third row is the interesting one. Those values sit *between* hardware steps, by 0.08 to
+0.38 of a step — near the grid, not on it. The `.exb` is a Proteus X bank, not a byte-exact
+hardware dump, and Proteus X evidently edits envelope rates at finer resolution than the
+unit's own front panel. So **a 0..127 integer cannot round-trip about half of these
+presets' envelope rates**, and a 0..254 integer cannot round-trip a quarter of them.
+`rate01` is kept as a float for exactly that reason.
 
 **Level scaling: the stored percent is the hardware integer.** PROVEN at 83–91% per slot
 against the `.syx`. Values are multiples of 100/127, so the hardware parameter is
