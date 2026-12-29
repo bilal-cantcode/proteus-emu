@@ -1,0 +1,396 @@
+# Working log
+
+Written 2026-12-29 so that a conversation compaction loses nothing. If you are picking this
+project up cold, read this first, then `CLAUDE.md`, then the ADRs.
+
+Everything below was verified against the repository at the time of writing, not recalled.
+Where a thing is unverified it says so, and says how to check it. Where a number was measured,
+the number is here.
+
+---
+
+## 1. Where the build is
+
+**`main` is at `d464500`.** Ten pull requests are merged. Four are open and none of them can
+merge right now — see §3.1.
+
+The plugin **loads in a DAW and makes a sound**. That is new as of today; for most of the project
+`processBlock` cleared the buffer. It is one part, not sixteen.
+
+### On `main` and working
+
+| Area | Modules |
+|---|---|
+| Format readers | `Chunk`, `Bank`, `SamplePool`, `Sysex`, `PresetParams` |
+| Synthesis | `Voice`, `VoiceEngine`, `Envelope`, `ZPlaneFilter`, `FilterModel` |
+| Arpeggiator | `ArpPattern` (decoder), `ArpPlayer` (playback + MIDI out) |
+| Plugin | Full custom JUCE editor: synth page, arp page, step grid, look-and-feel, telemetry |
+
+Docs `00`–`12`, ADRs `0001`–`0003`, agent briefs, and UI screenshots at Retina and 800×480.
+
+**Measured, not claimed:** all 12,508 samples across 17 banks resolve. The arp decoder was proved
+against all 4,200 pattern files — 134,400 step records, zero range violations. Bank load is 11.8 ms
+mean, 51.5 ms worst. 230 tests pass on `main`.
+
+### What it does NOT do
+
+- **One part, not sixteen.** `VoiceEngine` is mono-timbral and says so in its own header.
+- **Presets select the wrong filter.** The stored filter code is not an index into the 50-name
+  table. Deliberately unresolved — see §2.3.
+- **Factory modulation mostly does not play.** See §1.1; this is the biggest honest caveat here.
+- **No FX.** Two effects processors (FXA, FXB with FXB feeding FXA) exist on the hardware; we have
+  none.
+- `COMPANY_NAME` in `src/plugin/CMakeLists.txt` is literally `"TODO"`, so `auval` reports
+  `Manufacturer String: TODO` and that is the name a player sees in their DAW.
+
+### 1.1 In flight — four open PRs
+
+| PR | Branch | What |
+|---|---|---|
+| **#15** | `claude/mod-matrix-3ac6ed` | Modulation matrix + ADR 0003 ranges. 270 tests green (276 with plugin) |
+| **#13** | `claude/host-harness-180c7c` | Headless host rig, `pluginval` and `auval` in CI for the first time |
+| **#14** | `docs/adr-multitimbral` | ADR 0004. Docs only |
+| **#12** | `fix/ci-plugin-build` | CI builds the plugin at all. Docs for both in §7.6 |
+
+**The modulation number you need to know: 28.6% of the corpus's patched cords actually route.**
+Five routings are identified and the rest are *counted, not silently dropped*
+(`Bank::unresolvedCordCount()`). Critically, **the envelopes and LFOs are not among the identified
+sources**, so a factory preset's own filter-envelope sweep still does not play. A player patching
+the cord page by hand gets everything. `docs/13-modulation-matrix.md` on PR #15 is the real
+document — its §3 lists three approaches that *looked* conclusive and were not.
+
+---
+
+## 2. Decisions, and why
+
+The ADRs carry the decisions. What follows is reasoning that never reached one, and which somebody
+will otherwise "fix" without knowing.
+
+### 2.1 Routing was decided one way, then reversed
+
+First decision: stereo main plus 16 individual part outs, for per-part channel strips in a DAW.
+**Reversed** once the manual was read: the hardware has **three programmable stereo pairs — Main,
+Sub 1, Sub 2** — with each preset or MIDI channel directed to one, and the Sub jacks doubling as
+effect sends.
+
+The reversal is not deference for its own sake. **The preset data already carries a Main/Sub1/Sub2
+assignment.** Copying the hardware gives that field somewhere real to go; 16 arbitrary outs would
+have meant inventing a destination for it. Recorded in ADR 0004.
+
+### 2.2 Voice stealing is deliberately NOT faithful
+
+Both manuals were searched: zero hits for voice stealing, voice priority, channel priority, voice
+allocation. The twelve "note priority" hits are all solo and mono modes within a layer.
+
+**The hardware documents no scheme, so there is nothing to be faithful to.** The owner's decision
+is to design a good modern one — priority or a per-part floor is permitted here. The reasoning,
+which matters more than the decision: faithfulness governs how this *sounds*, not how it manages a
+resource the original was merely constrained by.
+
+Do not "correct" this toward hardware behaviour later. There is no hardware behaviour to correct
+toward.
+
+### 2.3 The filter code mapping is deliberately left open
+
+ADR 0003 measured it: across 104,329 filter blocks there are **54 distinct codes running to 163**,
+with `127` meaning bypass and accounting for ~50% of blocks. `FilterTypeNames.h` assumed the
+parameter value *is* the index. It is not.
+
+The structural evidence is tantalising and does not close. Splitting codes on their top two bits
+gives groups of **11, 9 and 33**; `docs/07` independently counts **11 six-pole and 33 twelve-pole**
+filters — two exact matches. But group 1 holds 9 codes where two- and four-pole account for only 6,
+the low bits cluster like a sub-field rather than an index, and three codes appear 2, 4 and 6 times
+in the entire corpus.
+
+**The decision is to carry the raw code so presets round-trip losslessly, and resolve the display
+name through a lookup allowed to answer "unknown".** A wrong 54-entry table would silently select
+the wrong filter across 11,904 presets — heard as "the emulation is off" rather than seen as a bug.
+Ground truth comes from Proteus VX, which displays the filter name per preset. See §4.
+
+One subtlety from PR #15 worth preserving: **an unresolved code leaves the player's filter
+selection alone rather than forcing bypass.** Forcing bypass took the filter off half the library
+and made the filter page do nothing on a loaded preset.
+
+### 2.4 Licence: GPLv3 (ADR 0002)
+
+Chosen deliberately. It also makes GPL code reuse available — Surge XT and Vital are
+licence-compatible references. Note the open-source steer arrived *after* the voice engine was
+built, tested and batching by four; it was correctly overruled for the engine itself, because
+swapping working allocation-free batched code for a library that does not batch by four trades a
+real live-performance property for tidiness.
+
+### 2.5 128 voices, 16 channels
+
+The manual's opening line is "128 voice polyphony". `kMaxVoices` was **64** and `docs/00-spec.md`
+said 32–64 — half the machine. A one-line change to 128 was in progress at the time of writing on
+branch `fix/128-voices`, not yet pushed.
+
+The hardware also offers **32 MIDI channels** via a second input. 16 is confirmed as a deliberate
+scope choice, not an oversight.
+
+Also: **a layer with chorus enabled uses twice the polyphony**, so the voice budget is not a simple
+note count.
+
+---
+
+## 3. Open issues, ranked
+
+### 3.1 CI cannot run — almost certainly out of free Actions minutes
+
+**This blocks all four open PRs.** Nothing can be verified or merged.
+
+Evidence:
+- Every job on every branch fails with **`steps=0`** — created, never allocated, no logs.
+- A branch containing **one markdown file** fails identically.
+- Logs return `BlobNotFound`; annotations return `404`.
+- **87 CI runs in one day** on a free private repo with 2,000 minutes/month, and **macOS bills at
+  10×**.
+- `main` last ran green at **15:16 on `d464500`**; failures began after.
+
+**Unconfirmed**, because `gh api users/.../settings/billing/actions` needs a `user` scope this
+token does not have, and widening a token's scope was not done unilaterally.
+
+**How to confirm:** GitHub → Settings → Billing → Actions.
+
+**Options:** make the repo public (free unlimited Actions, consistent with GPLv3, and it also fixes
+§3.5); wait for the monthly reset; pay; or burn far less — macOS on pull requests only, ARM64 Linux
+on a schedule, and stop the duplicate runs. The last is worth doing regardless: a good share of
+those 87 were duplicates, and PR #13 already found that `on: [push, pull_request]` fires a whole
+workflow twice for a branch with an open PR.
+
+### 3.2 Factory modulation does not play
+
+28.6% of patched cords route; envelopes and LFOs are unidentified. This is the gap between "a
+sampler playing Proteus samples" and "a Proteus". `docs/13` §3 and §4 on PR #15 set out what was
+tried and the procedure for closing it at a real unit.
+
+### 3.3 The filter code mapping — blocked on Proteus VX
+
+See §2.3 and §4.
+
+### 3.4 23 of 41 live-performance lines unchecked
+
+The bar went from 29 lines to 41 because several rows were asking two or three questions and got
+split. Currently **17 passing, 1 failing, 23 not checked** (was 14/0/15). Each unchecked line
+carries its reason. The remaining blockers are a real Pi, a second audio interface, multitimbral
+rendering, and a night for the 4-hour soak.
+
+### 3.5 Branch protection is impossible
+
+Free private repo: both branch protection and rulesets return 403. Mitigated by the `gate` job,
+which fails a run when any job was skipped or cancelled — so a never-started job can no longer
+look like success. Nothing stops a bad merge.
+
+### 3.6 One pinned defect, not fixed
+
+`src/plugin/ParameterLayout.cpp:266` and `:284` dereference a `findSpec()` result guarded only by
+`jassert`, which vanishes under `NDEBUG`. Severity genuinely low — both look up string literals in
+the frozen contract, so no bank, preset or MIDI input can make them null. But `docs/11` §1 says no
+`assert` as error handling in release.
+
+Pinned by `scripts/qa/assert-audit.sh` on PR #13; the CI step tracks the count at exactly 2.
+**Delete the allowance in `.github/workflows/host-harness.yml`'s `audit` job when you fix these.**
+
+### 3.7 Resolved — do not re-investigate
+
+- **Cord counts.** The manual says 24 per layer plus 12 per preset; the data shows 36 and 16. An
+  earlier brief asserted "36 per layer, 12 of them hardwired" as fact — **that was inference and it
+  is wrong.** PR #15 settled it: slots 30–35 are `{0,0,0}` in **104,329 of 104,329 layers**.
+  `kNumCords = 24` is right for the UI; the loader applies all 36 anyway.
+- **Filter order.** `docs/07` is correct. The Proteus 2000 manual carries the *same* 50-filter
+  table with the same order-12 values as the XL-7's. The conflicting "2nd to 6th order" lines
+  describe only the three simple lowpasses and a product blurb.
+- **Mo'Phatt / Orbit-3 "missing" samples.** Nothing was missing. 45 and 156 pool files were
+  renumbered to `SL001…` instead of their real high IDs. Resolved by name matching; the corpus now
+  resolves **12,508 of 12,508**.
+- **There is no SysEx appendix.** Both manuals say the spec is out of scope and point at a dead
+  emu.com URL. What resolved the preset decode is the **Edit-menu parameter pages**, which print
+  each control's range and unit. Do not send anyone hunting for an appendix.
+
+---
+
+## 4. Next steps, in order
+
+1. **Unblock CI** (§3.1). Everything else queues behind it.
+2. **Merge #12, #13, #14, #15** once CI is trustworthy. Expect #15 and #13 to need a rebase.
+3. **Push `fix/128-voices`** — `kMaxVoices` 64 → 128, plus `docs/00-spec.md`. Verify locally,
+   because CI cannot.
+4. **Proteus VX bank load.** *Five minutes of a human's screen, and it closes two things at once:*
+   the filter code→name mapping (§2.3) and the 18 unmeasured filters. VX runs headlessly under Wine
+   on this Mac — that is proved, and the measurement rig is verified to **0.08 dB** against a
+   synthetic filter with known answers. The one step that cannot be scripted is loading a bank
+   through VX's own window, because headless means no window.
+5. **Identify the envelope and LFO cord sources** (§3.2).
+6. **Multitimbral.** ADR 0004 has the decisions. Blocked only on the per-part control set.
+7. **FX bus** — `juce::dsp` for reverb/chorus/delay; the hardware's FXA/FXB with FXB→FXA.
+8. **Fix `COMPANY_NAME`.** It currently says `TODO` in players' DAWs.
+
+---
+
+## 5. Known-good revert points
+
+**Read this carefully; a wrong revert instruction is worse than none.**
+
+### The reassuring part: there is currently nothing to revert
+
+`origin/main` **is** `d464500`, and `d464500` **is** the last commit verified green (CI success at
+15:16, 230 tests). Nothing has merged since CI became unreliable. Every piece of unverified work
+sits on its own branch behind an open PR.
+
+So if something looks broken on `main`, it is almost certainly **not** a bad merge — check §3.1
+first.
+
+### If you do need to recover
+
+```
+d464500   main, last verified green. 230 tests, CI success 2026-12-29T15:16Z.
+```
+
+- `git reset --hard origin/main` in a **scratch worktree** gets you a known-good tree.
+- **Never hard-reset the shared checkout** at `/Users/bilalahmad/Documents/repos/proteus-emu`.
+  Other sessions work there and it has held uncommitted work repeatedly. An attempt to do this was
+  correctly blocked by auto mode earlier today.
+- Reverting to `d464500` loses **nothing that is merged**, because it *is* the merge head. It
+  discards only the four open PRs' branches, which remain on the remote and can be re-opened.
+
+### Earlier green commits, if `d464500` is somehow suspect
+
+| Commit | What it is | Verified |
+|---|---|---|
+| `7137990` | Merge of PR #8 (QA harness) | CI success on `main` |
+| `665217e` | Merge of PR #9 (arp player) | CI success on `main` |
+
+Each of the three commits above was checked against its actual run conclusion on `main`, not
+assumed from the fact that it merged.
+
+`9dac812` (merge of PR #3, the macOS CI fix) is **deliberately not listed as a revert point**: no
+`main` run could be found for it, so its state is unverified. It is also before the macOS CI fix
+took effect in practice — so treat any apparent "green" at or before that point as meaning "Linux
+was green" only, which is precisely the failure in §7.4.
+
+---
+
+## 6. Sessions and lanes
+
+File ownership is what has kept concurrent sessions from colliding. **Do not write outside your
+lane; report instead and let it be routed.**
+
+| Session | Owns | State |
+|---|---|---|
+| top (`local_78b92da8…`) | the engine, historically | idle |
+| `mod-matrix` | `src/core`, `src/plugin`, `tests/unit` | PR #15 |
+| `host-harness` | `tests/`, `tools/`, `scripts/`, `.github/workflows/` | PR #13 |
+| `gui-editor` | GUI + parameter contract | done, PR #2 merged |
+| `filter-rig` | `tools/sweep/`, `resources/zplane/` | done, PR #5 merged |
+| `preset-params` | `PresetParams.*`, `docs/12` | done, PR #7 merged |
+| `qa` | the live-performance harness | done, PR #8 merged |
+| `arp-player` | `ArpPlayer.*` | done, PR #9 merged |
+
+**Hand-over notes live outside the repo**, at
+`~/Library/Application Support/Claude/side-session-notes/local_d0e74abc-.../`. The `mod-matrix` and
+`host-harness` notes are the two richest documents in this project and contain measurements and
+traps that are in no committed file. **Read them before touching either area.**
+
+**Research agents must not write to the repository.** One wrote `docs/10-rossum-patent.md` straight
+into the tree despite its brief. The content was good and was kept, but it reached the working tree
+without review and was caught only because `git status` was read before committing. `CLAUDE.md`
+rule 7 now forbids it.
+
+---
+
+## 7. What went wrong, and the lessons
+
+The valuable part of this document. None of these is hypothetical.
+
+### 7.1 The manuals were not read systematically until very late
+
+Both manuals were on disk from the first hour and were consulted only when a specific question
+forced it. The cost was real and compounding:
+
+- Briefs went out specifying **32–64 voices** when the hardware does **128**.
+- A **routing decision** was taken, and then reversed, because the hardware's own three-output
+  model had not been read.
+- An agent was briefed that **"36 cords per layer, 12 hardwired"** was fact. It was inference. The
+  manual says 24+12 and the data says 36+16; the real answer (slots 30–35 are empty) was found by
+  the agent, not by the brief.
+
+**Lesson: read the primary documentation before writing briefs, not when a question forces it.**
+The manuals have repeatedly resolved things assumed undocumented — that `Freq` is the morph axis,
+that `Q` latches at note-on, the full 50-filter table, the arp special key codes.
+
+### 7.2 Repo state was relayed from memory, three times, stale each time
+
+Claimed `PluginProcessor` was "still the 28-line stub" when it had not been for some time. Claimed
+a branch was unpushed when it had been pushed — because `main` was checked instead of the branch.
+Each time, a session was redirected on bad information; once, an agent was told to build against a
+test double when a real interface existed.
+
+**Lesson: `git fetch` and look, every time, before relaying repo state.** It costs seconds. A
+session rewired on stale information costs far more. The session that pushed back on this was
+right to.
+
+### 7.3 A PR was merged into the wrong base and nobody noticed
+
+PR #5 was targeted at `scaffold/phase-0` instead of `main`. GitHub reported it **MERGED** while
+none of its files were anywhere near `main`. Seven commits sat stranded — including three defect
+fixes and an ADR — until a file-level check found them.
+
+**Lesson: a merged PR is not evidence its work is on `main`. Check for the files.**
+
+### 7.4 macOS CI was cancelled with zero steps for eleven consecutive runs
+
+The `macos-14` label went unsatisfied on this account. Every macOS job was created and killed about
+a second later with an empty `runner_name` and zero steps. Linux stayed green, so the matrix looked
+healthy on every PR. **Nothing checked macOS — the primary platform, and the only one with AU and
+`auval` — from the repository's creation until it was found.**
+
+**Lesson: a job that never starts must fail, not pass quietly.** This is now enforced by the `gate`
+job. The same signature — `steps=0` — is how §3.1 was diagnosed.
+
+### 7.5 The plugin was never built by CI at all
+
+Every job configured `-DPROTEUS_BUILD_PLUGIN=OFF`. The core had 230 tests; the half a player
+actually touches was not compiled on any platform. The job added to close this **found real
+breakage on its first run** — an OOM kill on Linux — and PR #13's first CI run then found four more
+things, including a `run-pluginval.sh` that could never have worked on macOS (`mapfile` is bash 4;
+macOS ships 3.2) and had been sitting there looking complete.
+
+**Lesson: untested does not mean working. It means unknown.**
+
+### 7.6 Known-defect markers fired and looked like a regression
+
+Merging the QA harness with the defect fixes brought two halves of one mechanism together for the
+first time. `WILL_FAIL` and `[!shouldfail]` markers are *designed* to fail once their defect is
+fixed, so they cannot be forgotten. Four fired at once. **888 of 888 assertions passed throughout.**
+
+They were retired into live regression gates rather than deleted, so a returning defect still fails
+the suite — and only after rebuilding the merged state and running them, rather than inferring from
+the markers firing.
+
+**Lesson: when a test fails, read what it says before assuming breakage.** Each of those printed
+its own retirement instructions.
+
+### 7.7 Two false green results, caught by the sessions that produced them
+
+PR #13's rig once reported a clean denormal measurement taken on **4,000 blocks of digital zero** —
+the synthetic bank's samples had not resolved, the engine was silent, and every check "passed" on a
+plugin making no sound. It also reported "64 of 64 keys stuck" when the real cause was a block
+budget shorter than a note's release.
+
+**Lesson: prove the thing under test is actually doing something before measuring it.** Every check
+now plays a chord and proves the output is non-silent first.
+
+### 7.8 Statistical structure in this corpus is treacherous
+
+From PR #15, and the single most expensive trap here: **the Proteus X converter writes a fixed cord
+template into every layer**, very often at amount exactly 0.00. Sources 17, 22, 104, 96 and 81
+appear in ~99% of layers for that reason and correlate with everything. Filtering to "active" cords
+manufactures correlations — source 81 selects layers with a programmed filter envelope 96.4% of the
+time counting only non-zero cords, and **25.3% counting all of them, which is the base rate to the
+decimal.**
+
+Separately: knob labels that look like thousands of observations are **45 presets of one bank**,
+counted once per layer.
+
+**Lesson: count presets, not cords. Check your base rate. This corpus will confirm almost any
+hypothesis if you let it.**
