@@ -27,6 +27,24 @@ play it like the hardware.
    wrote `docs/10-rossum-patent.md` straight into the tree. The content was good and it was kept,
    but it reached the working tree without review, and the only reason it was caught is that
    `git status` was read before committing. Read the staged file list, every time.
+9. **Fetch before stating repo state.** Never report what a branch, file or PR contains from
+   memory. `git fetch` is cheap; a session redirected on stale information is not. This went
+   wrong three times in one day — a file described as a stub that had not been one for hours,
+   a branch described as unpushed that was pushed, and a near-conclusion that commits were
+   lost. One of them sent an agent to build against a test double it did not need.
+10. **Never poll CI.** Read it once, or let the monitor wake you. Repeated `gh pr checks` in a
+   loop produces activity that reads as progress and is not. If a check is slow, say so and
+   do something else.
+11. **Never background what the harness already backgrounds.** `nohup ... &` inside a command
+   that is already being run in the background exits with its wrapper and silently does
+   nothing. A six-step script that produced a zero-byte log and no merges.
+12. **A pull request's base is `main`** unless there is a stated reason. A PR targeted at
+   another branch still reads as "merged" afterwards while its files are nowhere near `main`.
+   Seven commits were stranded that way, including defect fixes nobody knew were missing.
+13. **Prefer one verified step to six batched ones.** "This would be faster if I batched it" is
+   the warning sign, not the optimisation. Every shortcut above cost more time than the
+   careful version would have.
+
 8. **This plugin gets used live.** A crash on stage cannot be undone or apologised for.
    `docs/11-live-performance.md` is not advisory — it is the acceptance bar.
 
