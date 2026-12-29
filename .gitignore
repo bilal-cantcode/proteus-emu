@@ -32,3 +32,10 @@ _deps/
 .DS_Store
 .idea/
 .vscode/
+
+# Fuzzer corpus and reproducers
+.fuzz-corpus/
+crash-*
+timeout-*
+oom-*
+leak-*
