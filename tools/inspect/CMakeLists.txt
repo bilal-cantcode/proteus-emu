@@ -1,0 +1,2 @@
+add_executable(proteus_inspect main.cpp)
+target_link_libraries(proteus_inspect PRIVATE proteus_core)
