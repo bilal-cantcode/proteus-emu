@@ -77,6 +77,96 @@
 //    81 from being, say, a second filter control. Routing 56 is the choice that is wrong in the
 //    right family if it is wrong at all; 81 stays `Unknown`.
 //
+//  * **BOTH CODE SPACES ARE 8-ALIGNED BLOCKS, ONE PER MODULE, IN THE MANUAL'S PRINTED ORDER.**
+//    This is what finally opened the rest, and it is testable rather than suggestive, because it
+//    predicts a number that was already proven by other means. Count the destination list's
+//    groups: Off, Key Sustain, Fine Pitch, Pitch, Glide, Chorus Amount are six single entries
+//    (blocks 0-5), then Sample (6), Filter (7), Amp (8), Volume Envelope (9), Filter Envelope
+//    (10), Aux Envelope (11), LFO (12), Lag In (13), and the seven modulation processors
+//    (14-20). "Cord 1-24 Amount" is therefore block **21**, and 8 x 21 = **168** — which is
+//    exactly where the cord-amount block was independently proven to be. The same arithmetic
+//    puts Filter on **56** and Amp on **64**, which is where the two measured destinations
+//    already were. Three predictions, three hits, nothing fitted.
+//
+//    The corpus then shows the block edges directly. Within the destination space the used codes
+//    fall in runs that stop where a block's printed entries stop: 48,49,50 for the sample
+//    group's three entries, 56,57 for the filter's two, 64,65,66 for the amp's three.
+//
+//  * **Source blocks 9, 10 and 11 = the three envelopes, each a (+, ±, <) triple.** MEASURED.
+//    Three consecutive 8-aligned blocks — 72, 80, 88 — each using **exactly offsets 0, 1 and 2
+//    and nothing else**, which is the shape of a source the manual prints with three polarities,
+//    three times in a row, for the three generators it lists in a row. Two independent things
+//    then say which is which, and they agree with the record's own slot order:
+//
+//      - The **80 block routes to filter frequency in 99.44% of its 104,891 cords** (source 81
+//        alone accounts for 87,047 of them, across 5,833 presets). A filter envelope into filter
+//        frequency is the routing that makes a Proteus preset move, and no other generator would
+//        be aimed there that single-mindedly.
+//      - The **72 block has 69 cords in the entire corpus.** That is not a weakness, it is the
+//        confirmation: the manual says "There are three permanently connected control routings:
+//        volume envelope to amplifier..." — so the volume envelope is already wired and nobody
+//        patches a cord from it. An envelope that is hardwired is an envelope with no cords.
+//
+//    So source 81 -> destination 56 is the single largest routing in the corpus that previously
+//    did not play, and it is the factory filter sweep. The share of patched cords that route end
+//    to end goes from **28.6% to 48.4%** on this change alone (44.0% of cords with a non-zero
+//    amount), measured over all 1,364,678 patched layer cords.
+//
+//  * **Source block 1 = Key(+,±), Velocity(+,±,<), Release Velocity, Gate.** MEASURED. Seven
+//    entries, seven consecutive codes 8..14, and code 15 is unused in all 104,329 layers. The
+//    block's origin is fixed by the already-proven velocity code: 12 is the velocity triple's
+//    THIRD member, so the triple is 10,11,12 and Key's two polarities are 8,9. The polarity
+//    order is then checkable rather than assumed, and it checks: source 11 routes to filter
+//    frequency in 89% of its cords and the manual says "± ... Use for LFOs, Filt. Freq.", while
+//    the proven 12 routes to amp volume and the manual says "< ... is the proper choice when
+//    modulating Volume". Both manuals print these seven in this order, so the mapping does not
+//    depend on choosing between them.
+//
+//  * **Source codes 16..19 = Pressure, Pitch Wheel, Mod Wheel, Pedal**, and 20, 21, 22 are
+//    deliberately NOT mapped. MEASURED. The block uses seven consecutive codes 16..22 with 23
+//    unused, matching seven consecutive printed entries — but only the first four are safe,
+//    because that is where the two manuals stop agreeing. The XL-7 prints MIDI Volume, MIDI Pan
+//    and MIDI Expression at positions 5-7; the Proteus 2000 prints MIDI A-L there. They cannot
+//    both be right, nothing in the corpus chooses between them, and 20, 21 and 22 carry
+//    **195,448 cords**, so a guess here would mis-route more than any other single decision in
+//    this file. They stay `Unknown`.
+//
+//  * **Destinations 57, 65, 66 = Filter Resonance, Amp Pan, Real-time Crossfade.** MEASURED, as
+//    the second entry of the filter block and the second and third of the amp block. Both
+//    manuals print Filter Resonance immediately after Filter Frequency, and Amp Volume, Amp Pan,
+//    Real-time Crossfade in that order; 56 and 64 are measured; and the corpus uses exactly
+//    56,57 and exactly 64,65,66 and no more of either block. Filter Resonance is latched at
+//    note-on, which `ModMatrix` already enforces structurally, so this one cannot drift into a
+//    per-block modulation of Q.
+//
+//  * **Filter-selectivity is NOT a usable discriminator, and the 56 bullet above leans on it
+//    more than it should.** Measured across the whole destination space: SIXTEEN codes show
+//    filtered-to-bypassed ratios between 50:1 and 1,611:1. There are not sixteen filter
+//    parameters. A layer that has a filter is a layer somebody edited, and an edited layer has
+//    more cords of every kind, so the ratio mostly measures "was this layer worked on". 56's
+//    23:1 is in fact the LOWEST of the sixteen. Its mapping survives on the other evidence.
+//
+//  * **The envelopes' own stage destinations are located but NOT mapped, and the reason is the
+//    enum.** Destination blocks 9, 10 and 11 carry the three envelopes' stage destinations, and
+//    the corpus uses offsets 0,1,2,3 in all three plus offset 4 in the volume block. That offset
+//    4 is decisive about the list: 45 presets use offsets **3 and 4 together**, so they are two
+//    different parameters and the block holds at least five entries — which rules out the
+//    Proteus 2000's four-stage list (Rates, Attack, Decay, Release) and selects the XL-7's five
+//    (Rates, Attack, Decay, **Sustain**, Release). The volume envelope has no Trigger in either
+//    manual, so Trigger cannot be the fifth. `ModDest` currently carries the four-stage list, so
+//    mapping these needs three new enumerators and a parameter-contract change, and that is its
+//    own commit rather than a rider on this one.
+//
+//  * **The two LFOs are the obvious next guess and are NOT mapped.** Source blocks 12 and 13 (96
+//    and 104) would complete a perfectly regular run of five generator blocks at +8 — three
+//    envelopes then two LFOs, exactly the manual's order. Two things say stop. Each block uses
+//    **six** offsets where an LFO needs two ("+" and "±" are all the manual gives them), and in
+//    both blocks the "+" form outnumbers the "±" form by better than 100:1, which is backwards
+//    for an LFO: the manual says "An LFO ± works the same way... With a ± modulation source, a
+//    value of 64 equals 0", and a unipolar LFO on filter frequency only ever raises it. Source
+//    104 is also the single most common source code in the corpus (105,675 cords), which a
+//    second LFO is an odd thing to be.
+//
 //  * **The two cord tiers do not share a code space, and the layer map must not be used on
 //    preset cords.** The manual: "The digital patch bay, with 24 cords per layer, (and 12 more
 //    cords per preset)". Both tiers store more slots than the hardware has cords, and the surplus
