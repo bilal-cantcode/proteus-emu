@@ -103,6 +103,8 @@ Status parsePreset(std::span<const std::uint8_t> file, PresetRecord& out) noexce
         const std::uint8_t type  = p[6];
         const std::uint16_t index = read14(p + 7);
 
+        out.frameDeviceId[i] = p[3];
+
         if (i == 0) {
             if (type != kPresetFrameTypeHeader)
                 return Status::BadStructure;
@@ -157,7 +159,7 @@ Status encodePreset(const PresetRecord& in, std::span<std::uint8_t> out) noexcep
         p[0] = kSysExStart;
         p[1] = kManufacturerEMU;
         p[2] = kProductFamily;
-        p[3] = in.deviceId;
+        p[3] = in.frameDeviceId[i];
         p[4] = kCommandGroup;
         p[5] = kSubCmdPreset;
         p[6] = (i == 0) ? kPresetFrameTypeHeader : kPresetFrameTypeData;
