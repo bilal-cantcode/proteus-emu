@@ -184,3 +184,68 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # The plugin itself. Until this existed every job configured with
+  # -DPROTEUS_BUILD_PLUGIN=OFF, so a break anywhere in src/plugin — the editor,
+  # the processor — was invisible on every platform. The core was well covered
+  # and the half you actually interact with was not tested at all.
+  #
+  # Kept as its own job because it fetches JUCE and is therefore slow; the core
+  # matrix stays fast and this runs alongside it.
+  plugin:
+    name: plugin (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: macOS-arm64 }
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype6-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
+            libxrandr-dev libxrender-dev libglu1-mesa-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev \
+            || sudo apt-get install -y libwebkit2gtk-4.0-dev
+
+      - name: Configure with the plugin ON
+        run: cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build every format
+        run: cmake --build build-plugin -j
+
+      # A format that silently stopped being produced is the same failure mode as a
+      # job that never ran: absence must fail, not pass quietly.
+      - name: Every expected format must exist
+        shell: bash
+        run: |
+          set -eo pipefail
+          root=build-plugin/src/plugin/ProteusEmuPlugin_artefacts/Release
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            expected=("VST3/Proteus Emu.vst3" "AU/Proteus Emu.component" "LV2/Proteus Emu.lv2" "Standalone/Proteus Emu.app")
+          else
+            expected=("VST3/Proteus Emu.vst3" "LV2/Proteus Emu.lv2" "Standalone/Proteus Emu")
+          fi
+          missing=0
+          for f in "${expected[@]}"; do
+            if [ -e "$root/$f" ]; then echo "  ok      $f"
+            else echo "  MISSING $f"; missing=1; fi
+          done
+          [ "$missing" = "0" ] || { echo "::error::a plugin format was not produced"; exit 1; }
+
+      - name: auval
+        if: runner.os == 'macOS'
+        run: |
+          set -eo pipefail
+          sudo cp -R "build-plugin/src/plugin/ProteusEmuPlugin_artefacts/Release/AU/Proteus Emu.component" \
+            /Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          auval -v aumu Pemu Prtu
+
