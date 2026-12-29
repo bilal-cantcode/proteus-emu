@@ -6,7 +6,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-14,     name: macOS-arm64 }
+          # macos-14 as a label went unsatisfied: every run was cancelled in ~1s with no
+          # runner assigned and zero steps, so nothing was checking macOS at all.
+          - { os: macos-latest, name: macOS-arm64 }
           - { os: ubuntu-22.04, name: linux-x86_64 }
     runs-on: ${{ matrix.os }}
     steps:
