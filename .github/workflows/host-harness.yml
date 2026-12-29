@@ -48,6 +48,20 @@ jobs:
           # Linux is a measurement rather than an extrapolation from an M-series Mac.
           - { os: ubuntu-24.04-arm, name: linux-arm64, auval: false }
     runs-on: ${{ matrix.os }}
+    # NO per-job concurrency group. One was tried -- the same repo-wide macOS group ci.yml used --
+    # and PR #19 measured it making things strictly worse: GitHub holds only one pending run per
+    # group, so a third macOS job cancels the waiting one, and within a run it forced the second
+    # macOS job to sit out the first job's whole build before it could even begin queueing for a
+    # runner, past the ~15-minute capacity timeout. ci.yml now asks for exactly one macOS runner
+    # per run for that reason.
+    #
+    # KNOWN, AND ACCEPTED HERE: this workflow's macOS job is a SECOND macOS runner per pull
+    # request, so the two workflows do compete. It is survivable rather than fixed, because
+    # branch protection requires only ci.yml's `gate`, so a cancellation here shows as a failing
+    # non-required check instead of blocking a merge -- and `auval` is covered per pull request by
+    # ci.yml regardless. What is unique to this job is pluginval on macOS. If that competition
+    # starts costing ci.yml its runner, move this job to the nightly schedule and teach this
+    # file's gate that a deliberate skip is not a cancellation.
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
@@ -111,11 +125,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ---------------------------------------------------------------------------------
-      # The plugin formats, which pluginval needs. Allowed to fail, for ONE known reason.
+      # The plugin formats, which pluginval needs. Gates normally: the -fPIC defect that used to
+      # make this allowed-to-fail was fixed by PR #17 and the Linux formats link.
       # ---------------------------------------------------------------------------------
       - name: Build every plugin format
         id: formats
-        continue-on-error: true
         shell: bash
         run: |
           set -o pipefail
@@ -123,22 +137,17 @@ jobs:
           cmake --build build-plugin --target ProteusEmuPlugin_All --parallel "$jobs" \
             2>&1 | tee formats-build.log
 
-      # KNOWN DEFECT, reported not fixed. src/core/CMakeLists.txt:10 builds proteus_core as a
-      # STATIC library with no POSITION_INDEPENDENT_CODE, so on Linux the VST3 and LV2 shared
-      # modules cannot link against it:
+      # RETIRED known-defect marker. Until PR #17, src/core/CMakeLists.txt built proteus_core
+      # STATIC with no POSITION_INDEPENDENT_CODE, so on Linux the VST3 and LV2 shared modules
+      # could not link against it and the Raspberry Pi half of this project's platform goal did
+      # not build at all. This step used to pass while that stood and fail once the artefacts
+      # appeared, and it printed its own retirement instructions.
       #
-      #   relocation R_X86_64_PC32 against symbol ... can not be used when making a shared
-      #   object; recompile with -fPIC
-      #
-      # That means there is NO Linux VST3 and NO Linux LV2 — the Raspberry Pi and Zynthian half
-      # of this project's stated platform goal does not currently build. It was invisible because
-      # until now no CI job ever built the plugin; PR #12 found the same thing independently on
-      # the same day. src/core belongs to another agent, so this is recorded, not fixed.
-      #
-      # This step is the pin, in the same shape as the repository's other known-defect markers:
-      # it passes while the defect stands and FAILS once the artefacts appear, and that failure
-      # is the signal to delete this step and let the build step gate normally again.
-      - name: Linux VST3/LV2 link is a known defect
+      # It fired. #17 added POSITION_INDEPENDENT_CODE, PR #12's `plugin (linux-x86_64)` job built
+      # every format, and the step did exactly what it was built to do. So it is retired into the
+      # live gate it asked for rather than deleted: the formats must now exist on every platform,
+      # unconditionally, and a regression fails the run instead of being excused.
+      - name: Every expected format must exist
         shell: bash
         run: |
           set -uo pipefail
@@ -153,46 +162,12 @@ jobs:
             if [ -e "$root/$f" ]; then echo "  ok      $f"
             else echo "  MISSING $f"; missing=1; fi
           done
-
-          if [ "$missing" = "0" ]; then
-            if [ "$RUNNER_OS" = "Linux" ]; then
-              echo "::error::Every format built on Linux. The -fPIC defect in"
-              echo "::error::src/core/CMakeLists.txt is FIXED — delete this step so the build"
-              echo "::error::step gates normally again."
-              {
-                echo "### Linux VST3/LV2 now links"
-                echo
-                echo "The known defect is fixed. Delete the \"Linux VST3/LV2 link is a known"
-                echo "defect\" step from .github/workflows/host-harness.yml and remove"
-                echo "\`continue-on-error\` from the build step above it."
-              } >> "$GITHUB_STEP_SUMMARY"
-              exit 1
-            fi
-            echo "every expected format is present"
-            exit 0
+          if [ "$missing" != "0" ]; then
+            echo "::error::a plugin format was not produced. On Linux, check that"
+            echo "::error::proteus_core is still built POSITION_INDEPENDENT_CODE (PR #17)."
+            exit 1
           fi
-
-          if grep -q 'recompile with -fPIC' formats-build.log 2>/dev/null; then
-            {
-              echo "### KNOWN DEFECT — no Linux VST3 or LV2"
-              echo
-              echo "\`src/core/CMakeLists.txt:10\` builds \`proteus_core\` STATIC with no"
-              echo "\`POSITION_INDEPENDENT_CODE\`, so the shared-module formats cannot link:"
-              echo
-              echo '```'
-              grep -m2 -E 'relocation|fPIC' formats-build.log
-              echo '```'
-              echo
-              echo "There is no Linux VST3 and no LV2, so pluginval has nothing to validate on"
-              echo "this platform and reports PENDING for it. The Raspberry Pi target does not"
-              echo "build. Reported, not fixed: \`src/core\` belongs to another agent."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "KNOWN DEFECT: no Linux VST3/LV2, src/core is not built -fPIC"
-            exit 0
-          fi
-
-          echo "::error::a plugin format was not produced, and not for the known -fPIC reason"
-          exit 1
+          echo "every expected format is present"
 
       - name: Install pluginval
         shell: bash
