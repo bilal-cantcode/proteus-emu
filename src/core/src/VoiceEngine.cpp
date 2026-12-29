@@ -48,7 +48,8 @@ void VoiceEngine::setFilterFreq01(float freq01) noexcept {
 // Loader thread
 // ---------------------------------------------------------------------------
 
-bool VoiceEngine::publishPreset(const Bank* bank, std::uint16_t presetIndex) noexcept {
+bool VoiceEngine::publishPreset(int part, const Bank* bank, std::uint16_t presetIndex) noexcept {
+    if (part < 0 || part >= kNumParts) return false;
     if (bank == nullptr || !bank->isLoaded()) return false;
     if (presetIndex >= bank->presets().size()) return false;
 
@@ -58,24 +59,55 @@ bool VoiceEngine::publishPreset(const Bank* bank, std::uint16_t presetIndex) noe
         return false;   // corrupt index: refuse rather than hand it to the audio thread
     }
 
-    PresetSelection& slot = slots_[nextSlot_ % kPublishSlots];
-    ++nextSlot_;
+    PresetSelection& slot = slots_[part][nextSlot_[part] % kPublishSlots];
+    ++nextSlot_[part];
     slot.bank        = bank;
     slot.firstLayer  = p.firstLayer;
     slot.layerCount  = p.layerCount;
     slot.presetIndex = presetIndex;
 
-    live_.store(&slot, std::memory_order_release);
+    live_[part].store(&slot, std::memory_order_release);
     return true;
 }
 
-void VoiceEngine::clearPreset() noexcept {
-    live_.store(nullptr, std::memory_order_release);
+void VoiceEngine::clearPreset(int part) noexcept {
+    if (part < 0 || part >= kNumParts) return;
+    live_[part].store(nullptr, std::memory_order_release);
 }
 
-std::uint16_t VoiceEngine::presetIndex() const noexcept {
-    const PresetSelection* sel = live_.load(std::memory_order_acquire);
+std::uint16_t VoiceEngine::presetIndex(int part) const noexcept {
+    if (part < 0 || part >= kNumParts) return 0;
+    const PresetSelection* sel = live_[part].load(std::memory_order_acquire);
     return sel != nullptr ? sel->presetIndex : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Per-part mixer and gates
+// ---------------------------------------------------------------------------
+
+void VoiceEngine::setPart(int part, const PartState& state) noexcept {
+    if (part < 0 || part >= kNumParts) return;
+    parts_[part] = state;
+}
+
+const VoiceEngine::PartState& VoiceEngine::partState(int part) const noexcept {
+    static const PartState fallback{};
+    if (part < 0 || part >= kNumParts) return fallback;
+    return parts_[part];
+}
+
+bool VoiceEngine::anySoloed() const noexcept {
+    for (int p = 0; p < kNumParts; ++p)
+        if (parts_[p].solo) return true;
+    return false;
+}
+
+bool VoiceEngine::partAudible(int part) const noexcept {
+    if (part < 0 || part >= kNumParts) return false;
+    // Solo beats mute: a part that is both soloed and muted sounds, because the player just
+    // pressed solo on it and that is the more recent intent.
+    if (anySoloed()) return parts_[part].solo;
+    return !parts_[part].mute;
 }
 
 // ---------------------------------------------------------------------------
@@ -88,32 +120,63 @@ int VoiceEngine::allocateVoice() noexcept {
     return -1;
 }
 
-int VoiceEngine::chooseVictim() const noexcept {
+int VoiceEngine::voicesHeldBy(int part) const noexcept {
+    int n = 0;
+    for (int v = 0; v < kMaxVoices; ++v)
+        if (part_[v] == part && (group(v).active(laneOf(v)) || pending_[v].valid)) ++n;
+    return n;
+}
+
+int VoiceEngine::chooseVictim(int preferPart) const noexcept {
     // docs/02: oldest-quietest-released first. Ranked lexicographically on
-    // (not released, envelope level, note-on order), smallest wins. A voice already
-    // fading with a pending note is the last resort — stealing it drops a note that
-    // has not sounded yet, which is worse than stealing one that has.
+    // (not protected, not own part, not released, envelope level, note-on order), smallest wins.
+    // A voice already fading with a pending note is the last resort — stealing it drops a note
+    // that has not sounded yet, which is worse than stealing one that has.
+    //
+    // Two part-aware terms sit above the old ranking, and ONLY above it, so the behaviour within
+    // a part is exactly what it was:
+    //
+    //   `protected` — the voice belongs to a part at or below kPartVoiceFloor. ADR 0004's bar is
+    //   that "a busy drum part cannot silence a held lead"; a floor is the cheapest thing that
+    //   guarantees it. A part asking for a voice never protects itself, or a part sitting on its
+    //   floor could not play its own next note.
+    //
+    //   `foreign` — prefer the asking part's own voices. A part stealing from itself is a player
+    //   holding too many of their own notes, which is what the hardware did and what a player
+    //   expects; robbing a different part is the thing to avoid.
     int best = 0;
+    bool bestProtected = true;
+    bool bestForeign = true;
     bool bestHeld = true;
     float bestLevel = 2.0f;
     std::uint64_t bestOrder = ~0ull;
     bool bestParked = true;
 
+    int held[kNumParts] = {};
+    for (int p = 0; p < kNumParts; ++p) held[p] = voicesHeldBy(p);
+
     for (int v = 0; v < kMaxVoices; ++v) {
         const int lane = laneOf(v);
-        const bool held   = !group(v).released(lane);
+        const int owner = part_[v];
+        const bool prot = (owner != preferPart) && (held[owner] <= kPartVoiceFloor);
+        const bool foreign = owner != preferPart;
+        const bool voiceHeld = !group(v).released(lane);
         const float level = group(v).level(lane);
         const bool parked = pending_[v].valid;
 
         bool better = false;
-        if (parked != bestParked)      better = !parked;
-        else if (held != bestHeld)     better = !held;
-        else if (level != bestLevel)   better = level < bestLevel;
-        else                           better = order_[v] < bestOrder;
+        if (parked != bestParked)          better = !parked;
+        else if (prot != bestProtected)    better = !prot;
+        else if (foreign != bestForeign)   better = !foreign;
+        else if (voiceHeld != bestHeld)    better = !voiceHeld;
+        else if (level != bestLevel)       better = level < bestLevel;
+        else                               better = order_[v] < bestOrder;
 
         if (better) {
             best = v;
-            bestHeld = held;
+            bestProtected = prot;
+            bestForeign = foreign;
+            bestHeld = voiceHeld;
             bestLevel = level;
             bestOrder = order_[v];
             bestParked = parked;
@@ -122,12 +185,19 @@ int VoiceEngine::chooseVictim() const noexcept {
     return best;
 }
 
-void VoiceEngine::startVoice(int voice, const SampleRef* sample, std::uint8_t rootKey,
+void VoiceEngine::startVoice(int voice, int part, const SampleRef* sample, std::uint8_t rootKey,
                              std::uint8_t note, std::uint8_t velocity, float gain,
                              const LayerProgram* program) noexcept {
     note_[voice]  = note;
+    part_[voice]  = static_cast<std::uint8_t>(part);
     order_[voice] = nextOrder_++;
     pending_[voice] = Pending{};
+    // Routing and pan are latched into the lane BEFORE the note starts, because startModulated()
+    // reads both while it builds the voice. A part re-routed mid-note therefore finishes where it
+    // began rather than jumping bus under the player, which is the same rule the filter's type
+    // and Q already follow.
+    group(voice).setLaneBus(laneOf(voice), parts_[part].outputBus);
+    group(voice).setLanePanTrim(laneOf(voice), parts_[part].pan);
     group(voice).startModulated(laneOf(voice), sample, rootKey, note, velocity, gain, program,
                                 defaultEnv_);
 }
@@ -140,7 +210,13 @@ void VoiceEngine::launchPending() noexcept {
         const Pending p = pending_[v];
         pending_[v] = Pending{};
         note_[v]  = p.note;
+        part_[v]  = p.part;
         order_[v] = nextOrder_++;
+        // The bus and pan the part had WHEN THE NOTE WAS PLAYED, not when its fade happened to
+        // finish. Re-reading parts_[] here would let a part re-routed during the 4 ms steal fade
+        // move a note the player has already committed to.
+        group(v).setLaneBus(laneOf(v), p.bus);
+        group(v).setLanePanTrim(laneOf(v), p.panTrim);
         group(v).startModulated(laneOf(v), p.sample, p.rootKey, p.note, p.velocity, p.gain,
                                 p.program, p.env);
     }
@@ -150,10 +226,23 @@ void VoiceEngine::launchPending() noexcept {
 // Audio thread
 // ---------------------------------------------------------------------------
 
-void VoiceEngine::noteOn(std::uint8_t note, std::uint8_t velocity) noexcept {
-    if (velocity == 0) { noteOff(note); return; }   // running-status note-off
+void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noexcept {
+    if (part < 0 || part >= kNumParts) return;
+    if (velocity == 0) { noteOff(part, note); return; }   // running-status note-off
 
-    const PresetSelection* sel = live_.load(std::memory_order_acquire);
+    const PartState& ps = parts_[part];
+
+    // The gates, in the order the header sets out. Range is tested against the note AS PLAYED and
+    // transpose applied after, so a split point stays where the player's fingers are.
+    if (!partAudible(part)) return;
+    if (note < ps.keyLow || note > ps.keyHigh) return;
+    if (velocity < ps.velLow || velocity > ps.velHigh) return;
+
+    int shifted = static_cast<int>(note) + ps.transpose;
+    if (shifted < 0 || shifted > 127) return;   // transposed off the keyboard: no voice, no note
+    note = static_cast<std::uint8_t>(shifted);
+
+    const PresetSelection* sel = live_[part].load(std::memory_order_acquire);
     if (sel == nullptr || sel->bank == nullptr) return;
 
     const Bank& bank = *sel->bank;
@@ -164,7 +253,10 @@ void VoiceEngine::noteOn(std::uint8_t note, std::uint8_t velocity) noexcept {
     // have raced a bank swap, and indexing a vector past its end is a crash.
     if (sel->firstLayer + sel->layerCount > layers.size()) return;
 
-    const float gain = (static_cast<float>(velocity) * (1.0f / 127.0f)) * kVoiceHeadroom;
+    // The part's volume is a note-on gain: it multiplies the velocity gain for a preset that has
+    // no amp-volume cord, and the headroom for one that does, so a part fader works either way.
+    const float partGain = ps.volume < 0.0f ? 0.0f : ps.volume;
+    const float gain = (static_cast<float>(velocity) * (1.0f / 127.0f)) * kVoiceHeadroom * partGain;
 
     int started = 0;
     for (std::uint32_t li = 0; li < sel->layerCount && started < kMaxZonesPerNote; ++li) {
@@ -189,14 +281,15 @@ void VoiceEngine::noteOn(std::uint8_t note, std::uint8_t velocity) noexcept {
             // one; see `LayerProgram::modulatesAmpVolume`. Applying it here as well would square
             // it.
             const float voiceGain = (program != nullptr && program->modulatesAmpVolume)
-                                        ? kVoiceHeadroom
+                                        ? kVoiceHeadroom * partGain
                                         : gain;
 
             int voice = allocateVoice();
             if (voice >= 0) {
-                startVoice(voice, zone.sample, zone.rootKey, note, velocity, voiceGain, program);
+                startVoice(voice, part, zone.sample, zone.rootKey, note, velocity, voiceGain,
+                           program);
             } else {
-                voice = chooseVictim();
+                voice = chooseVictim(part);
                 if (pending_[voice].valid) ++dropped_;
                 ++steals_;
                 // Fade the victim, park the new note, start it when the fade ends.
@@ -207,6 +300,9 @@ void VoiceEngine::noteOn(std::uint8_t note, std::uint8_t velocity) noexcept {
                 p.rootKey  = zone.rootKey;
                 p.note     = note;
                 p.velocity = velocity;
+                p.part     = static_cast<std::uint8_t>(part);
+                p.bus      = ps.outputBus;
+                p.panTrim  = ps.pan;
                 p.gain     = voiceGain;
                 p.program  = program;
                 p.valid    = true;
@@ -216,9 +312,19 @@ void VoiceEngine::noteOn(std::uint8_t note, std::uint8_t velocity) noexcept {
     }
 }
 
-void VoiceEngine::noteOff(std::uint8_t note) noexcept {
+void VoiceEngine::noteOff(int part, std::uint8_t note) noexcept {
+    if (part < 0 || part >= kNumParts) return;
+
+    // Transpose again, the same way noteOn() did, so the key-up finds the note the key-down
+    // actually started. Without this a part with a non-zero transpose holds every note forever,
+    // which docs/11 grades with a crash.
+    const int shifted = static_cast<int>(note) + parts_[part].transpose;
+    if (shifted < 0 || shifted > 127) return;
+    note = static_cast<std::uint8_t>(shifted);
+
     for (int v = 0; v < kMaxVoices; ++v) {
         const int lane = laneOf(v);
+        if (part_[v] != part) continue;
         if (pending_[v].valid && pending_[v].note == note) {
             // Released before its fade finished: it never sounds. Dropping it is the
             // only alternative to a note that starts after its own key is up.
@@ -232,6 +338,16 @@ void VoiceEngine::noteOff(std::uint8_t note) noexcept {
 
 void VoiceEngine::allNotesOff() noexcept {
     for (int v = 0; v < kMaxVoices; ++v) {
+        group(v).kill(laneOf(v));
+        pending_[v] = Pending{};
+        note_[v] = 0;
+    }
+}
+
+void VoiceEngine::allNotesOff(int part) noexcept {
+    if (part < 0 || part >= kNumParts) return;
+    for (int v = 0; v < kMaxVoices; ++v) {
+        if (part_[v] != part) continue;
         group(v).kill(laneOf(v));
         pending_[v] = Pending{};
         note_[v] = 0;
@@ -259,10 +375,45 @@ void VoiceEngine::render(float* left, float* right, int numSamples) noexcept {
 
 // ---------------------------------------------------------------------------
 
+void VoiceEngine::renderBuses(float* const* busL, float* const* busR, int numBuses,
+                             int numSamples) noexcept {
+    if (busL == nullptr || busR == nullptr || numBuses <= 0) return;
+    if (numBuses > kNumBuses) numBuses = kNumBuses;
+
+    ScopedFlushDenormals flush;
+
+    for (int b = 0; b < numBuses; ++b)
+        for (int n = 0; n < numSamples; ++n) { busL[b][n] = 0.0f; busR[b][n] = 0.0f; }
+
+    int done = 0;
+    while (done < numSamples) {
+        const int len = (numSamples - done) < kRenderChunk ? (numSamples - done)
+                                                           : kRenderChunk;
+        // Offset views of each bus for this chunk. kNumBuses is 3, so this is a 3-pointer
+        // array on the stack and not an allocation.
+        float* l[kNumBuses];
+        float* r[kNumBuses];
+        for (int b = 0; b < numBuses; ++b) { l[b] = busL[b] + done; r[b] = busR[b] + done; }
+
+        for (int g = 0; g < kNumGroups; ++g)
+            groups_[g].addToBuses(l, r, numBuses, len);
+        done += len;
+        launchPending();
+    }
+}
+
 int VoiceEngine::activeVoiceCount() const noexcept {
     int n = 0;
     for (int v = 0; v < kMaxVoices; ++v)
         if (group(v).active(laneOf(v))) ++n;
+    return n;
+}
+
+int VoiceEngine::activeVoiceCount(int part) const noexcept {
+    if (part < 0 || part >= kNumParts) return 0;
+    int n = 0;
+    for (int v = 0; v < kMaxVoices; ++v)
+        if (part_[v] == part && group(v).active(laneOf(v))) ++n;
     return n;
 }
 

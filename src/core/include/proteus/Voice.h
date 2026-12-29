@@ -200,8 +200,40 @@ public:
     EnvStage stage(int lane) const noexcept { return env_.stage(lane); }
     bool  anyActive() const noexcept;
 
-    /// Adds every active lane into the stereo bus. Does not clear it.
+    /// The hardware's three programmable stereo pairs: Main, Sub 1, Sub 2 (ADR 0004 decision 1).
+    /// A lane's bus is latched when the note starts, like its filter type and Q, so a part
+    /// re-routed mid-note finishes where it began rather than jumping buses under the player.
+    static constexpr int kNumBuses = 3;
+
+    /// The part's own pan, in the hardware's -64..+63 units, ADDED to whatever pan the layer
+    /// program carries and then modulated as usual. Composes rather than overrides: a preset
+    /// panned hard left on a part panned hard right ends up centred, which is what a mixer does.
+    /// Read when the next note starts, like the bus.
+    void setLanePanTrim(int lane, float pan64) noexcept { panTrim_[lane] = pan64; }
+    [[nodiscard]] float lanePanTrim(int lane) const noexcept { return panTrim_[lane]; }
+
+    /// Routes the NEXT note-on on `lane` to `bus`. Out-of-range values select bus 0, because a
+    /// voice on no bus is a silently dropped note and silence is the one failure docs/11 grades
+    /// with a crash.
+    void setLaneBus(int lane, int bus) noexcept {
+        laneBus_[lane] = static_cast<std::uint8_t>((bus >= 0 && bus < kNumBuses) ? bus : 0);
+    }
+    [[nodiscard]] int laneBus(int lane) const noexcept { return laneBus_[lane]; }
+
+    /// Adds every active lane into the stereo bus. Does not clear it. Every lane goes to this
+    /// one pair whatever its `laneBus`, which is what the single-output host layout wants.
     void addToBus(float* left, float* right, int numSamples) noexcept;
+
+    /// Adds every active lane into the bus its lane was routed to. `busL` and `busR` are
+    /// `numBuses` channel pointers each and none may be null. Does not clear them.
+    ///
+    /// When every active lane shares one bus — the ordinary case, and the only case in a
+    /// single-part or single-output session — this takes the same branch-free accumulate
+    /// `addToBus` does, so docs/05's measured per-voice cost is unchanged there. The scatter
+    /// only appears once one group really does hold voices bound for different buses, which a
+    /// SHARED voice pool makes possible and a per-part pool would not (ADR 0004).
+    void addToBuses(float* const* busL, float* const* busR, int numBuses,
+                    int numSamples) noexcept;
 
     // --- diagnostics, not on the audio path ---
     std::uint64_t phase(int lane) const noexcept { return phase_[lane]; }
@@ -249,6 +281,8 @@ private:
     std::uint32_t wraps_[Lanes]{};
     float gainL_[Lanes]{};
     float gainR_[Lanes]{};
+    std::uint8_t laneBus_[Lanes]{};   ///< latched at note-on; see setLaneBus()
+    float        panTrim_[Lanes]{};   ///< the part's pan, added to the program's; see above
     bool  looping_[Lanes]{};
     bool  stereo_[Lanes]{};
     bool  wrapped_[Lanes]{};
