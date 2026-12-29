@@ -118,6 +118,7 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     viewState.setProperty("stepPage", 0, nullptr);
     viewState.setProperty("arpField", 0, nullptr);
 
+    partPreset.fill(-1);
     for (auto& part : sounding) part.fill(kNotSounding);
 
     // Parameter pointers are resolved once, here. `getRawParameterValue` hashes a string, which
@@ -688,10 +689,21 @@ void ProteusEmuProcessor::loaderThreadMain()
         // Release store inside the engine: the audio thread sees a fully-built bank or no bank.
         // Voices already sounding keep playing from the retired bank and finish normally, which is
         // what makes a preset change under a held chord seamless (docs/11 section 2).
-        if (!engine.publishPreset(published, static_cast<std::uint16_t>(index))) {
+        // EVERY part, not just part 0. A sixteen-part instrument whose other fifteen channels
+        // have no preset published is a sixteen-part instrument that is silent on fifteen
+        // channels, and the player has no way to tell that from a broken bank. They all start on
+        // the same preset and each can be pointed somewhere else afterwards, which is what
+        // "synth1, synth2, each selecting its own patch" means in practice.
+        bool anyPublished = false;
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+            if (engine.publishPreset(part, published, static_cast<std::uint16_t>(index)))
+                anyPublished = true;
+        if (!anyPublished) {
             say(exb.getFileName() + ": preset " + juce::String(index) + " could not be selected");
             continue;
         }
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+            partPreset[static_cast<std::size_t>(part)] = index;
 
         juce::String text = exb.getFileNameWithoutExtension() + ", preset " + juce::String(index)
                           + " \"" + juce::String(published->presets()[static_cast<std::size_t>(index)]
@@ -833,9 +845,47 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
     if (onPatternChanged) onPatternChanged();
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Per-part preset selection and mixer
+// ---------------------------------------------------------------------------------------------
+
+bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
+{
+    if (part < 0 || part >= proteus::VoiceEngine::kNumParts) return false;
+    if (liveBank == nullptr) return false;
+    const auto count = static_cast<int>(liveBank->presets().size());
+    if (presetIndex < 0 || presetIndex >= count) return false;
+
+    if (!engine.publishPreset(part, liveBank.get(), static_cast<std::uint16_t>(presetIndex)))
+        return false;
+    partPreset[static_cast<std::size_t>(part)] = presetIndex;
+    return true;
+}
+
+int ProteusEmuProcessor::partPresetIndex(int part) const noexcept
+{
+    if (part < 0 || part >= proteus::VoiceEngine::kNumParts) return -1;
+    return partPreset[static_cast<std::size_t>(part)];
+}
+
+void ProteusEmuProcessor::setPartState(int part,
+                                       const proteus::VoiceEngine::PartState& state) noexcept
+{
+    engine.setPart(part, state);
+}
+
+const proteus::VoiceEngine::PartState&
+ProteusEmuProcessor::partStateOf(int part) const noexcept
+{
+    return engine.partState(part);
+}
+
 }  // namespace proteus::ui
 
+// JUCE's entry point, which must be at global scope.
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new proteus::ui::ProteusEmuProcessor();
 }
+

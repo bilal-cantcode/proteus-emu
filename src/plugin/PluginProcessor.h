@@ -221,6 +221,24 @@ private:
     void releaseKey(int part, int playedNote) noexcept;
     /// Renders `count` samples. `right` is null on a mono host. Audio thread.
     void renderSpan(float* left, float* right, int count) noexcept;
+
+public:
+    /// Points one part at one preset of the live bank. Message thread: it validates the index and
+    /// publishes atomically, exactly as the bank loader does, so a part can be re-pointed under a
+    /// held chord and the voices already sounding finish from where they started.
+    ///
+    /// Returns false and changes nothing when there is no bank, or the index is not one the bank
+    /// has. A part keeps whatever it had rather than falling silent on a bad index.
+    bool setPartPreset(int part, int presetIndex);
+    /// The preset index each part is pointed at, or -1 when none has been published to it.
+    [[nodiscard]] int partPresetIndex(int part) const noexcept;
+    /// Per-part mixer and gates, straight through to the engine.
+    void setPartState(int part, const proteus::VoiceEngine::PartState& state) noexcept;
+    [[nodiscard]] const proteus::VoiceEngine::PartState& partStateOf(int part) const noexcept;
+
+private:
+    /// Which preset each part is pointed at. Message thread only; -1 means "nothing published".
+    std::array<int, proteus::VoiceEngine::kNumParts> partPreset{};   ///< filled with -1 in the constructor
     /// Pushes the note-on-latched parameters into the engine. Audio thread ONLY — the engine's
     /// default envelope is read by noteOn() on this same thread, so writing it here is ordered
     /// against every reader and is not a race. Doing it from the message thread would be.
