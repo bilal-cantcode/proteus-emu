@@ -14,35 +14,72 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <type_traits>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "proteus/ArpPlayer.h"
+#include "proteus/ArpVoiceSink.h"
+#include "proteus/Bank.h"
+#include "proteus/VoiceEngine.h"
 
 using namespace proteus;
 
 // ---------------------------------------------------------------------------------------------
-// A note on the real-time safety check.
+// Allocation probe.
 //
-// `tests/unit/test_zplane.cpp` already replaces the global `operator new` for this binary, and
-// C++ allows exactly one replacement per program, so this file cannot arm a second counter of its
-// own. The allocation assertion for the audio path therefore lives behind `PROTEUS_ALLOC_PROBE`:
-// when the suite grows a shared probe — the counter lifted out of `test_zplane.cpp` into a header
-// both files include — the section at the bottom of this file starts asserting instead of merely
-// exercising the path.
+// `test_zplane.cpp` replaces the global `operator new` for this binary and C++ allows one
+// replacement per program, so this file cannot arm a counter that way. `test_voice.cpp` hit the
+// same wall and solved it by asking the platform allocator how many blocks are live; the same
+// technique is used here, deliberately, so both checks say the same kind of thing.
 //
-// Until then the audio path is allocation-free by construction rather than by measurement, and
-// that construction is what the tests below hammer: every container the player owns is a
-// fixed-size member array, there is no `std::sort` (an insertion sort replaces it, see
-// `ArpPlayer.cpp`), no `std::function`, and nothing on the audio thread calls anything that
-// could allocate. `[arp][rt]` still runs the worst case for thousands of blocks, so a future
-// allocation shows up as a crash under a sanitizer or as a failure the day the probe lands.
+// Its limits, stated rather than glossed: an allocate-then-free pair inside one measurement window
+// is invisible, and the figure is process-wide, so it is only meaningful single-threaded. It also
+// SELF-VALIDATES before it is believed — a probe that cannot see an allocation reports a clean
+// zero for a broken path too.
 // ---------------------------------------------------------------------------------------------
+#if defined(__APPLE__) || defined(__GLIBC__)
+  #if defined(__APPLE__)
+    #include <malloc/malloc.h>
+  #else
+    #include <malloc.h>
+  #endif
 namespace {
+constexpr bool kHaveAllocProbe = true;
+long long liveAllocations()
+{
+#if defined(__APPLE__)
+    malloc_statistics_t st{};
+    malloc_zone_statistics(malloc_default_zone(), &st);
+    return static_cast<long long>(st.blocks_in_use);
+#else
+    return static_cast<long long>(mallinfo2().uordblks);
+#endif
+}
+}  // namespace
+#else
+namespace {
+constexpr bool kHaveAllocProbe = false;
+long long liveAllocations() { return 0; }
+}  // namespace
+#endif
+
+namespace {
+
+// The player's whole state is fixed-size arrays inside the object. A trivially copyable settings
+// type and a trivially copyable flattened pattern cannot own heap memory, so the publish path has
+// nothing to free and therefore nothing it could have allocated and kept. Compile-time, so it
+// cannot regress quietly.
+static_assert(std::is_trivially_copyable_v<ArpSettings>);
+static_assert(std::is_trivially_copyable_v<ArpTransport>);
+static_assert(std::is_trivially_copyable_v<ArpEvent>);
+static_assert(std::is_trivially_copyable_v<FlatArp>);
+static_assert(std::is_trivially_copyable_v<ArpFlat>);
 
 // ---------------------------------------------------------------------------------------------
 // A sink that records everything, with the absolute sample position so block boundaries vanish.
@@ -1142,14 +1179,36 @@ TEST_CASE("Quantize defers the start to the next resolution boundary", "[arp][sy
 // =============================================================================================
 // Real-time safety
 // =============================================================================================
-TEST_CASE("The worst case runs clean, block after block", "[arp][rt]")
+TEST_CASE("The audio path does not allocate", "[arp][rt]")
 {
+    if (!kHaveAllocProbe) {
+        WARN("no allocation probe on this platform: the real-time allocation check is skipped. "
+             "The structural static_asserts in this file still hold.");
+        SUCCEED("skipped, no probe");
+        return;
+    }
+
+    // SELF-VALIDATION FIRST. A probe that cannot see an allocation reports zero for a clean path
+    // and a broken one alike, so prove it sees a real one before believing any zero from it.
+    {
+        const long long before = liveAllocations();
+        auto* held = new std::vector<double>(4096, 1.0);
+        const long long seen = liveAllocations() - before;
+        delete held;
+        std::printf("\n[arp rt] probe self-check: a live 32 KiB allocation moved the counter "
+                    "by %lld\n", seen);
+        REQUIRE(seen > 0);  // if this fails the probe is useless, not the player
+    }
+
     ArpPlayer player;
     TestSink  sink;
     player.prepare(48000.0);
+
+    // Every expensive feature at once: 24 held keys, 4 octaves, a gate over 100%, swing, ties,
+    // rests, skips and repeats.
     ArpSettings s = baseSettings();
-    s.octaveRange = 3;
-    s.gatePercent = 175.0f;
+    s.octaveRange  = 3;
+    s.gatePercent  = 175.0f;
     s.swingPercent = 61.0f;
     player.setSettings(s);
     REQUIRE(player.setPattern(makePattern({
@@ -1162,15 +1221,16 @@ TEST_CASE("The worst case runs clean, block after block", "[arp][rt]")
     })));
 
     Host host{player, sink};
-    // Reserve the sink's storage first: the test's own recording must not be what trips the trap.
-    sink.rec.reserve(1u << 16);
 
+    // Everything the TEST allocates happens before the window: the recording vector must not be
+    // what trips the probe.
+    sink.rec.reserve(1u << 18);
     for (int n = 48; n < 72; ++n)
         player.noteOn(n, 100, 0);
     host.runOne(64);
 
-    // Every expensive feature at once — 24 held keys, 4 octaves, gate over 100%, swing, ties,
-    // rests, skips and repeats — for 500 blocks, with keys moving and panics landing in between.
+    const long long before = liveAllocations();
+
     for (int b = 0; b < 500; ++b) {
         if (b % 5 == 0)
             player.noteOn(48 + b % 24, 90, b % 64);
@@ -1181,14 +1241,71 @@ TEST_CASE("The worst case runs clean, block after block", "[arp][rt]")
         host.runOne(64);
     }
 
+    const long long leaked = liveAllocations() - before;
+    std::printf("[arp rt] live allocations across 500 blocks of note-on, note-off, panic and "
+                "scheduling: %lld\n", leaked);
+    REQUIRE(leaked == 0);
+    REQUIRE(sink.rec.capacity() == (1u << 18));  // the sink never grew, so the zero is the player's
+
     sink.blockStart = host.sample;
     sink.blockSize  = 64;
     player.allNotesOff(0, sink);
     REQUIRE(sink.balanceFailures() == 0);
+}
 
-    // And publishing from the message thread while all that is going on keeps working.
-    player.collectRetired();
-    REQUIRE(player.setPattern(fourEighths()));
+TEST_CASE("The render split does not allocate either", "[arp][rt][voice]")
+{
+    if (!kHaveAllocProbe) {
+        SUCCEED("skipped, no probe");
+        return;
+    }
+
+    VoiceEngine  engine;
+    ArpPlayer    player;
+    ArpVoiceSink sink(engine);
+    engine.prepare(48000.0);
+    player.prepare(48000.0);
+
+    ArpSettings s = baseSettings();
+    s.octaveRange = 3;
+    s.gatePercent = 175.0f;
+    player.setSettings(s);
+    REQUIRE(player.setPattern(makePattern({
+        {0, 0, kDur16th, 2},
+        {7, 0, kDur16th, 1},
+        {12, 0, kDur16th, 1},
+    })));
+
+    std::vector<float> l(512, 0.0f), r(512, 0.0f);
+    double ppq = 0.0;
+
+    const auto runBlock = [&] {
+        ArpTransport t;
+        t.valid       = true;
+        t.playing     = true;
+        t.bpm         = 120.0;
+        t.ppqPosition = ppq;
+        player.processBlock(t, 512, sink);
+        sink.render(l.data(), r.data(), 512);
+        ppq += 512.0 * 120.0 / 60.0 / 48000.0;
+    };
+
+    for (int n = 48; n < 72; ++n)
+        player.noteOn(n, 100, 0);
+    runBlock();
+
+    const long long before = liveAllocations();
+    for (int b = 0; b < 500; ++b) {
+        if (b % 5 == 0)
+            player.noteOn(48 + b % 24, 90, b % 512);
+        if (b % 7 == 0)
+            player.noteOff(48 + b % 24, b % 512);
+        runBlock();
+    }
+    const long long leaked = liveAllocations() - before;
+    std::printf("[arp rt] live allocations across 500 blocks of player + split render: %lld\n",
+                leaked);
+    REQUIRE(leaked == 0);
 }
 
 TEST_CASE("Publishing a pattern never blocks and never leaks a buffer", "[arp][rt]")
@@ -1466,4 +1583,334 @@ TEST_CASE("every factory pattern plays without stranding a note", "[arp][corpus]
     REQUIRE(empty == 43);
     REQUIRE(silent == 43);
     REQUIRE(truncated == 0);
+}
+
+// =============================================================================================
+// ArpVoiceSink — the real integration path.
+//
+// `VoiceEngine::noteOn` carries no sample offset, so `ArpVoiceSink` splits the render at each
+// event. These tests prove the split is exact, and the corpus test at the end proves it through
+// the real engine with a real bank: the same note rendered at offset 0 and at offset K produces
+// byte-identical audio, shifted by exactly K samples.
+// =============================================================================================
+namespace {
+
+// A stand-in with VoiceEngine's shape, which records what it was asked to do and when. The real
+// engine starts no voices without a preset, so segmentation is not observable through it; this is
+// how the splitting itself is checked.
+class FakeEngine {
+public:
+    struct Call {
+        enum class Kind { Render, On, Off } kind;
+        int length = 0;  // Render
+        int note   = 0;
+        int vel    = 0;
+    };
+
+    std::vector<Call> calls;
+    int               rendered = 0;
+
+    void noteOn(std::uint8_t note, std::uint8_t vel) noexcept
+    {
+        calls.push_back({Call::Kind::On, 0, note, vel});
+    }
+
+    void noteOff(std::uint8_t note) noexcept
+    {
+        calls.push_back({Call::Kind::Off, 0, note, 0});
+    }
+
+    void render(float* left, float* right, int numSamples) noexcept
+    {
+        for (int i = 0; i < numSamples; ++i) {
+            left[i]  = 0.0f;
+            right[i] = 0.0f;
+        }
+        calls.push_back({Call::Kind::Render, numSamples, 0, 0});
+        rendered += numSamples;
+    }
+
+    // The sample offset at which the engine was told about the i'th note event, derived from how
+    // much had been rendered before it.
+    [[nodiscard]] std::vector<std::pair<int, int>> noteOffsets() const
+    {
+        std::vector<std::pair<int, int>> out;  // (offset, note)
+        int at = 0;
+        for (const auto& c : calls) {
+            if (c.kind == Call::Kind::Render)
+                at += c.length;
+            else
+                out.emplace_back(at, c.note);
+        }
+        return out;
+    }
+};
+
+class RecordingMidiOut final : public ArpMidiOut {
+public:
+    std::vector<Rec> rec;
+
+    void arpMidiNoteOn(int sampleOffset, int note, int velocity) noexcept override
+    {
+        rec.push_back({sampleOffset, note, velocity, true, ArpDest::Midi});
+    }
+
+    void arpMidiNoteOff(int sampleOffset, int note) noexcept override
+    {
+        rec.push_back({sampleOffset, note, 0, false, ArpDest::Midi});
+    }
+};
+
+}  // namespace
+
+TEST_CASE("ArpVoiceSink splits the render at every event offset", "[arp][voice]")
+{
+    FakeEngine                 engine;
+    ArpVoiceSinkT<FakeEngine>  sink(engine);
+
+    sink.arpNoteOn(0, 60, 100, ArpDest::Internal);
+    sink.arpNoteOn(37, 64, 100, ArpDest::Internal);
+    sink.arpNoteOff(37, 60, ArpDest::Internal);
+    sink.arpNoteOn(200, 67, 90, ArpDest::Internal);
+
+    std::vector<float> l(256), r(256);
+    sink.render(l.data(), r.data(), 256);
+
+    // The whole block is rendered exactly once over, in segments.
+    REQUIRE(engine.rendered == 256);
+
+    // And each note reached the engine at its own sample, not at the top of the block.
+    const auto at = engine.noteOffsets();
+    REQUIRE(at.size() == 4);
+    REQUIRE(at[0] == std::pair<int, int>{0, 60});
+    REQUIRE(at[1] == std::pair<int, int>{37, 64});
+    REQUIRE(at[2] == std::pair<int, int>{37, 60});   // two events on one sample: one split
+    REQUIRE(at[3] == std::pair<int, int>{200, 67});
+
+    // Three segments — [0,37), [37,200), [200,256) — and no zero-length render before sample 0,
+    // nor a second one for the second event that shares sample 37.
+    int renders = 0;
+    for (const auto& c : engine.calls)
+        if (c.kind == FakeEngine::Call::Kind::Render)
+            ++renders;
+    REQUIRE(renders == 3);
+}
+
+TEST_CASE("With no events the sink renders the block in one call", "[arp][voice]")
+{
+    FakeEngine                engine;
+    ArpVoiceSinkT<FakeEngine> sink(engine);
+
+    std::vector<float> l(512), r(512);
+    sink.render(l.data(), r.data(), 512);
+
+    REQUIRE(engine.calls.size() == 1);
+    REQUIRE(engine.calls[0].kind == FakeEngine::Call::Kind::Render);
+    REQUIRE(engine.calls[0].length == 512);
+}
+
+TEST_CASE("The sink routes each destination and only that destination", "[arp][voice]")
+{
+    FakeEngine                engine;
+    RecordingMidiOut          midi;
+    ArpVoiceSinkT<FakeEngine> sink(engine);
+    sink.setMidiOut(&midi);
+
+    sink.arpNoteOn(10, 60, 100, ArpDest::Internal);
+    sink.arpNoteOn(20, 62, 100, ArpDest::Midi);
+    sink.arpNoteOn(30, 64, 100, ArpDest::Both);
+
+    REQUIRE(sink.queued() == 2);  // the internal one and the both one
+    REQUIRE(midi.rec.size() == 2);
+    REQUIRE(midi.rec[0].note == 62);
+    REQUIRE(midi.rec[1].note == 64);
+
+    std::vector<float> l(64), r(64);
+    sink.render(l.data(), r.data(), 64);
+
+    const auto at = engine.noteOffsets();
+    REQUIRE(at.size() == 2);
+    REQUIRE(at[0] == std::pair<int, int>{10, 60});
+    REQUIRE(at[1] == std::pair<int, int>{30, 64});
+}
+
+TEST_CASE("Overflowing the sink costs timing, never a note", "[arp][voice][stuck]")
+{
+    FakeEngine                engine;
+    ArpVoiceSinkT<FakeEngine> sink(engine);
+
+    constexpr int n = ArpVoiceSinkT<FakeEngine>::kMaxEvents;
+    for (int i = 0; i < n; ++i)
+        sink.arpNoteOn(i % 64, 40 + i % 60, 100, ArpDest::Internal);
+
+    REQUIRE(!sink.overflowed());
+
+    // One more than the queue holds. It must still reach the engine.
+    sink.arpNoteOff(63, 99, ArpDest::Internal);
+    REQUIRE(sink.overflowed());
+
+    bool sawIt = false;
+    for (const auto& c : engine.calls)
+        if (c.kind == FakeEngine::Call::Kind::Off && c.note == 99)
+            sawIt = true;
+    REQUIRE(sawIt);
+}
+
+TEST_CASE("The player drives a real VoiceEngine through the real sink", "[arp][voice]")
+{
+    // No preset: the engine starts no voices, so this proves the wiring compiles against the real
+    // interface and runs clean, not that it sounds. The corpus test below proves the sound.
+    VoiceEngine engine;
+    engine.prepare(48000.0);
+
+    ArpPlayer    player;
+    ArpVoiceSink sink(engine);
+    RecordingMidiOut midi;
+    sink.setMidiOut(&midi);
+
+    player.prepare(48000.0);
+    ArpSettings s = baseSettings();
+    s.gatePercent = 100.0f;
+    player.setSettings(s);
+    REQUIRE(player.setPattern(fourEighths()));
+
+    std::vector<float> l(512), r(512);
+    double ppq = 0.0;
+
+    player.noteOn(60, 100, 0);
+    for (int b = 0; b < 400; ++b) {
+        ArpTransport t;
+        t.valid       = true;
+        t.playing     = true;
+        t.bpm         = 120.0;
+        t.ppqPosition = ppq;
+
+        player.processBlock(t, 512, sink);
+        sink.render(l.data(), r.data(), 512);
+
+        for (int i = 0; i < 512; ++i) {
+            REQUIRE(l[i] == 0.0f);  // no preset, so silence — but rendered, not skipped
+            REQUIRE(r[i] == 0.0f);
+        }
+        ppq += 512.0 * 120.0 / 60.0 / 48000.0;
+    }
+
+    REQUIRE(!sink.overflowed());
+    REQUIRE(engine.activeVoiceCount() == 0);
+    REQUIRE(!midi.rec.empty());  // the MIDI half ran the whole time
+
+    player.allNotesOff(0, sink);
+    sink.render(l.data(), r.data(), 512);
+    REQUIRE(player.soundingNotes() == 0);
+}
+
+TEST_CASE("Arp notes reach the real engine on the exact sample", "[arp][voice][corpus]")
+{
+    const fs::path root = banksRoot();
+    if (root.empty()) {
+        WARN("PROTEUS_TEST_BANKS not set - end-to-end audio test skipped");
+        return;
+    }
+
+    // Xtreme Lead-1, the same bank test_voice.cpp uses.
+    std::error_code ec;
+    fs::path dir;
+    for (const fs::path& c : {root, root / "exb", root.parent_path() / "exb"})
+        if (!c.empty() && fs::is_directory(c / "Xtreme Lead-1", ec))
+            dir = c / "Xtreme Lead-1";
+    if (dir.empty()) {
+        WARN("Xtreme Lead-1 not found - end-to-end audio test skipped");
+        return;
+    }
+
+    std::string exb;
+    for (const auto& item : fs::directory_iterator(dir, ec))
+        if (!ec && item.path().extension() == ".exb")
+            exb = item.path().string();
+    if (exb.empty()) {
+        WARN("no .exb in Xtreme Lead-1 - end-to-end audio test skipped");
+        return;
+    }
+
+    Bank bank;
+    std::string error;
+    REQUIRE(bank.load(exb, error));
+
+    // Find a preset that actually sounds for middle C. Most do; which one is not the point.
+    std::uint16_t preset = 0;
+    bool found = false;
+    for (std::uint16_t i = 0; i < 512 && !found; ++i) {
+        VoiceEngine probe;
+        probe.prepare(48000.0);
+        if (!probe.publishPreset(&bank, i))
+            continue;
+        probe.noteOn(60, 100);
+        if (probe.activeVoiceCount() > 0) {
+            preset = i;
+            found  = true;
+        }
+    }
+    REQUIRE(found);
+
+    constexpr int kBlock  = 2048;
+    constexpr int kOffset = 777;  // an arbitrary, awkward sample inside the block
+
+    // Renders one block in which the arp's first note starts at `keyOffset`, with Key Sync so the
+    // pattern anchors to the key rather than to the transport.
+    const auto renderWithKeyAt = [&](int keyOffset, std::vector<float>& outL) {
+        VoiceEngine  engine;
+        ArpPlayer    player;
+        ArpVoiceSink sink(engine);
+
+        engine.prepare(48000.0);
+        REQUIRE(engine.publishPreset(&bank, preset));
+        player.prepare(48000.0);
+
+        ArpSettings s = baseSettings();
+        s.keyStart    = ArpKeyStart::KeySync;
+        s.route       = ArpDest::Internal;
+        s.gatePercent = 100.0f;
+        player.setSettings(s);
+        REQUIRE(player.setPattern(fourEighths()));
+
+        outL.assign(kBlock, 0.0f);
+        std::vector<float> outR(kBlock, 0.0f);
+
+        ArpTransport t;
+        t.valid       = true;
+        t.playing     = true;
+        t.bpm         = 120.0;
+        t.ppqPosition = 0.0;
+
+        player.noteOn(60, 100, keyOffset);
+        player.processBlock(t, kBlock, sink);
+        sink.render(outL.data(), outR.data(), kBlock);
+        REQUIRE(engine.activeVoiceCount() > 0);
+    };
+
+    std::vector<float> atZero, atOffset;
+    renderWithKeyAt(0, atZero);
+    renderWithKeyAt(kOffset, atOffset);
+
+    // The note must sound: a test that compares two silent buffers proves nothing.
+    bool sounded = false;
+    for (float v : atZero)
+        if (v != 0.0f)
+            sounded = true;
+    REQUIRE(sounded);
+
+    // Absolute silence before the key's sample. Not "quiet" — zero. Anything earlier means the
+    // note leaked into a render segment it does not belong to.
+    for (int i = 0; i < kOffset; ++i) {
+        INFO("sample " << i);
+        REQUIRE(atOffset[i] == 0.0f);
+    }
+
+    // And from that sample on, bit-identical to the same note started at zero. This is what
+    // sample-accurate means through the real engine: the audio is the same audio, moved by
+    // exactly 777 samples, with no resampling, no rounding and no quantisation to the buffer.
+    for (int i = 0; i < kBlock - kOffset; ++i) {
+        INFO("sample " << i << " of the shifted comparison");
+        REQUIRE(atOffset[kOffset + i] == atZero[i]);
+    }
 }
