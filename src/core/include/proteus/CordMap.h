@@ -77,6 +77,26 @@
 //    81 from being, say, a second filter control. Routing 56 is the choice that is wrong in the
 //    right family if it is wrong at all; 81 stays `Unknown`.
 //
+//  * **The two cord tiers do not share a code space, and the layer map must not be used on
+//    preset cords.** The manual: "The digital patch bay, with 24 cords per layer, (and 12 more
+//    cords per preset)". Both tiers store more slots than the hardware has cords, and the surplus
+//    is always empty: a layer stores 36 slots for 24 cords, and a preset stores 12 or 16 for 12.
+//    The older preset record stores exactly 12, which is exactly what the manual says the hardware
+//    has, and in the newer 16-slot record **slots 9..15 are patched in 0 of 7,331 presets**.
+//
+//    The destinations are a different space, and the test that shows it is the same one that
+//    proved the layer tier's: at layer level a cord targeting 168+k points at a patched slot k in
+//    99.94% of cases, and at preset level a cord targeting 128+k points at a patched slot k in
+//    **8.36%** — chance. Preset destinations 140..143 pair one-for-one with sources 44..47, which
+//    are knobs 12..15, and preset destinations 69 and 70 pair with knobs 10 and 11. Those are
+//    preset-level targets (the two effects processors, by the knob labels that reach them), not
+//    layer parameters.
+//
+//    So `cordDestForCode` answers for the LAYER tier only. `compileCords` on a preset's cords
+//    resolves nothing, which is the correct answer today and is asserted by a test, so that a
+//    future mapping cannot be added to this table without someone noticing the tiers are
+//    separate.
+//
 // THE SINGLE BIGGEST CAVEAT, STATED PLAINLY. The "literal label" evidence that looks strongest —
 // knobs labelled `Filt Atk`, `Filt Dcy`, `Amp Atk`, `Amp Dcy`, `Filter`, `Filter Q`, `Vel>Vol`,
 // `Vel>Fc`, each pointing at one destination in 100% of thousands of cords — comes from
@@ -126,6 +146,13 @@ namespace proteus {
 struct LayerParams;   // PresetParams.h
 struct CordParams;    // PresetParams.h
 
+/// The hardware's preset-level cords: "12 more cords per preset", stored in a 12-slot record
+/// (2,094 presets) or a 16-slot one (5,237). Slots 9..15 are patched in 0 of 7,331 presets.
+///
+/// Nothing compiles these yet, and they must NOT be compiled with the layer tier's code map —
+/// see the note above. They are here so the count is written down next to the layer one.
+inline constexpr std::size_t kPresetCordCount = 12;
+
 /// How well a code's meaning is established. The grades are the project's existing vocabulary
 /// from `PresetParams.h` and `docs/12`, with `Unknown` promoted from a comment to a value the
 /// engine can branch on.
@@ -165,7 +192,11 @@ enum class CordEvidence : std::uint8_t {
 /// to ±1, so a corrupt amount cannot reach the audio thread.
 void compileCords(const LayerParams& layer, LayerCords& out) noexcept;
 
-/// The same, for an arbitrary array of stored cords — the preset-level ones, or a test's.
+/// The same, for an arbitrary array of stored cords.
+///
+/// LAYER-TIER CODES ONLY. Handed a preset's cords it resolves none of them, because the preset
+/// tier numbers its destinations differently (see the note above). That is the right answer while
+/// the preset tier is undecoded, and a test pins it so the two tiers cannot be quietly merged.
 void compileCords(const CordParams* cords, std::size_t count, LayerCords& out) noexcept;
 
 }  // namespace proteus

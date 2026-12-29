@@ -43,11 +43,45 @@ should only exist in a layer whose cord **slot k** is itself patched.
 Code 191 — cord 24, the last one — accounts for 105 of the 141. That is what an off-by-one at the
 end of an editor's list looks like, not a different meaning.
 
-### 1.2 The 36 stored slots are 24 cords and twelve spares — PROVEN
+### 1.2 Two tiers: 24 cords per layer and 12 per preset — PROVEN
 
-The manual says "24 general purpose PatchCords for each layer" and the record stores 36. The
-working assumption going in was that the extra twelve were hardwired routings the front panel never
-showed. They are not:
+The manual's product description is explicit, and it is the sentence to go by:
+
+> "The digital patch bay, with 24 cords per layer, (and 12 more cords per preset) lets you connect
+> modulation sources to 64 destinations in any imaginable way."
+
+Both tiers store **more slots than the hardware has cords**, and in both the surplus is always
+empty. That is the shape of the record, and it is the same shape twice:
+
+| tier | slots stored | cords | surplus |
+|---|---|---|---|
+| layer | 36, in every layer | 24 | 12, empty |
+| preset | 12 (2,094 presets) or 16 (5,237) | 12 | 0 or 4, empty |
+
+The older preset record stores **exactly the twelve the manual names**, which is the strongest
+evidence available for the count; the newer one grew to sixteen the way the layer record carries
+thirty-six. In the sixteen-slot record, **slots 9..15 are patched in 0 of 7,331 presets**.
+
+**The two tiers do not share a destination code space.** The test that proved the layer tier's
+cord-amount block (§1.1) was run again against the preset tier's candidate block, 128..143:
+
+| | layer tier (168..191) | preset tier (128..143) |
+|---|---|---|
+| cords targeting the block | 255,969 | 2,585 |
+| pointing at a patched slot *k* | **255,828 (99.94%)** | **216 (8.36%)** |
+
+8.36% is chance. What the preset tier's destinations actually pair with is knobs: destinations
+140..143 with sources 44..47, which are knobs 12..15, and destinations 69 and 70 with knobs 10 and
+11 — preset-level targets, which by the labels that reach them are the preset's two effects
+processors, not layer parameters.
+
+So `cordDestForCode` answers for the **layer tier only**, a preset's cords resolve to nothing, and
+a test pins that so the two tiers cannot be quietly merged later.
+
+### 1.2a The layer tier's twelve spare slots are empty, not hardwired
+
+The working assumption going in was that the extra twelve were hardwired routings the front panel
+never showed. They are not:
 
 | slots | patched | empty |
 |---|---|---|
@@ -56,7 +90,9 @@ showed. They are not:
 
 So slots 30–35 are empty in 104,329 of 104,329 layers, and 24–29 are empty in 99.7% of them. They
 are spare record space that a few hundred presets reach into. §1.1 agrees independently: there are
-24 cord-amount destination codes, and they index slots 0..23.
+24 cord-amount destination codes, and they index slots 0..23. So does the manual's own sentence in
+§1.2: the twelve extra cords it names are at PRESET level, a separate tier, and not twelve hidden
+ones inside the layer.
 
 The loader still applies all 36, because it costs nothing and the few hundred layers that do use
 slots 24–28 get their modulation.
@@ -138,6 +174,30 @@ The two differ by the tolerance each used for "on the grid" and agree on the con
 the part that matters: an `Int 0..127` parameter cannot round-trip over half of the factory
 envelope timings and an `Int 0..254` cannot round-trip about a third. The contract carries a
 normalised float, which is what the record stores.
+
+### 1.9 The source and destination lists account for the manual's "64" exactly
+
+The same product description says "The 64 modulation sources include three multistage envelopes and
+two LFOs per layer" and "connect modulation sources to 64 destinations". `ModSource` holds 76
+non-`Off` entries and `ModDest` holds 64, and the difference is accounted for rather than being a
+sign that something is missing. Both are asserted in `test_mod_matrix.cpp`.
+
+**Destinations: 64 is exact.** The manual's list expands to 40 named destinations, then ends with
+"Cord 1-24 Amount", which is 24 more. 40 + 24 = 64.
+
+**Sources: 64 is exact too, for the Proteus 2000.** Expanding the manual's list — polarity variants
+counted separately, because a cord selects one — comes to exactly 64 at the end of the eight clock
+divisors, with the Proteus 2000's twelve controllers (MIDI A-L). The twelve extra entries here are:
+
+- **four more controllers**, MIDI M-P. The XL-7 has sixteen knobs "shown in the PatchCord menu as
+  MIDI A through MIDI P", and the preset record's sixteen controller labels and sixteen initial
+  amounts confirm sixteen is the count that matches the data;
+- **eight arithmetic modifiers** — DC, the summing amp and the six processor outputs — which the
+  very same sentence counts separately: "The patch bay also contains a set of arithmetic
+  modifiers, allowing you to create complex synthesis models."
+
+64 + 4 + 8 = 76. Nothing is missing, and the manual's figure corroborates the transcription instead
+of contradicting it.
 
 ---
 
@@ -327,3 +387,46 @@ The Q latch is structural rather than remembered: latched and live destinations 
 arrays, `noteOn` is the only thing that writes the latched one, and `updateBlock` never names it.
 `tests/unit/test_mod_matrix.cpp` asserts it by trying — a live LFO on Filter Res, a hundred blocks,
 and the value must not move a bit.
+
+---
+
+## 7. Adjacent findings, verified in the manual and NOT acted on
+
+Both came up while the matrix was being built, both are about the voice pool rather than the
+matrix, and both are quoted from the manual rather than paraphrased.
+
+### 7.1 Polyphony is 128, not 64
+
+> "The power of Proteus 2000 begins with 128 voice polyphony, which means that 128 different
+> instrument lines can be played at once!" — Proteus 2000 manual, Introduction
+
+The XL-7 manual says the same ("128 voice polyphony ensures that you can play and sequence the most
+complex material"). `VoiceEngine::kMaxVoices` is **64** and `docs/00-spec.md` says 32-64, so the
+project is at half the instrument's polyphony.
+
+**Raising it is structurally free, and that was verified rather than assumed.** `kMaxVoices` is one
+constexpr and `kNumGroups` derives from it; 128 / 4 lanes = 32 groups, so the batch-of-four
+structure is untouched. Set to 128, the whole suite builds and **all 270 tests pass**, including
+the real-time gate. Memory goes from 226 KiB to about 441 KiB for the engine (a `VoiceGroup<4>` is
+13,760 bytes, of which the matrix is 4,896), which is nothing on any target.
+
+**It was left at 64 anyway**, because the cheap part is not the part that matters. Doubling the
+pool doubles worst-case CPU, and `docs/11-live-performance.md` is explicit that "worst case is the
+budget, not average... Measure it on a Raspberry Pi 4 and on the lowest-spec Mac we claim support
+for" — while `docs/02-dsp-spec.md`'s own budget table still reads **TODO** for every target. Going
+to 128 would be making a performance commitment against a budget nobody has measured yet, on
+hardware this session cannot reach. It is one constant and a Pi, in that order.
+
+### 7.2 Chorus doubles a layer's voice cost, and we cannot yet tell which layers
+
+> "Every layer with chorus turned on uses twice the polyphony for that layer." — both manuals
+
+So the voice budget is not a note count, and a worst-case CPU measurement has to account for it.
+We cannot act on this yet for a reason already recorded in `docs/12-preset-parameters.md` §8: the
+two oscillator percentage fields that look like Chorus Amount and Chorus Width **are not named
+Chorus**, because they quantise on different denominators (k/128 and k/127) and one Chorus page
+would not. Until that is settled against a unit, nothing in the engine knows which layers chorus,
+so nothing can charge them double.
+
+Whoever has a unit can close it in one step, and §8 of that document says which: set Chorus Amount
+to 50 and Width to 50 on one layer, save, and compare.

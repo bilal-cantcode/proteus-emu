@@ -30,6 +30,11 @@ Zero copyrighted E-MU data ships in this repository. Ever.
 - 24-slot patch-cord modulation matrix
 - Master reverb + chorus/delay sends
 - Voice count 32–64, configurable. **No heap allocation in `processBlock`.**
+  **The hardware's is 128** ("128 voice polyphony", both manuals' introductions), and raising
+  `kMaxVoices` to it is one constexpr that builds and passes the whole suite — but it doubles
+  worst-case CPU against a budget `02-dsp-spec.md` still records as TODO. See
+  `13-modulation-matrix.md` §7.1, and note §7.2: a layer with chorus costs twice the polyphony,
+  so the budget is not a note count.
 
 ## Sequencer / arp — the feature that matters
 - Plays the factory arp patterns from the `.syx` data, as the hardware does

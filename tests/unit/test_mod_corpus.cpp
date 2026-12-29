@@ -95,6 +95,13 @@ struct Tally {
     // Routing coverage
     long long routedCords{0};
     long long unresolvedCords{0};
+
+    // The preset cord tier
+    long long presetsWith12{0};
+    long long presetsWith16{0};
+    long long presetSlotPatched[16]{};
+    long long presetAmountCords{0};
+    long long presetAmountCordsHittingPatchedSlot{0};
 };
 
 Tally measure() {
@@ -129,6 +136,26 @@ Tally measure() {
             PresetParams params;
             std::string paramError;
             if (!readPresetParams(view, chunk, params, paramError)) continue;
+
+            if (params.cordCount == 12) ++t.presetsWith12;
+            if (params.cordCount == 16) ++t.presetsWith16;
+            for (std::size_t i = 0; i < params.cordCount && i < 16; ++i) {
+                const CordParams& c = params.cord[i];
+                if (c.source != 0 || c.destination != 0 || c.amount != 0.0f)
+                    ++t.presetSlotPatched[i];
+                // The same prediction that proved the layer tier's cord-amount block, applied to
+                // the preset tier's candidate block. It is expected to FAIL, which is the finding.
+                if (c.destination >= 128 && c.destination <= 143) {
+                    ++t.presetAmountCords;
+                    const std::size_t k = static_cast<std::size_t>(c.destination) - 128;
+                    if (k < params.cordCount) {
+                        const CordParams& target = params.cord[k];
+                        if (target.source != 0 || target.destination != 0
+                            || target.amount != 0.0f)
+                            ++t.presetAmountCordsHittingPatchedSlot;
+                    }
+                }
+            }
 
             for (const LayerParams& layer : params.layers) {
                 for (std::size_t i = 0; i < kLayerCordCount; ++i) {
@@ -332,4 +359,41 @@ TEST_CASE("routing coverage is reported honestly", "[modcorpus][corpus]")
          << "% of patched cords route");
     REQUIRE(t.unresolvedCords > 0);     // honest: most of them do not
     REQUIRE(t.routedCords > 0);         // and some of them do
+}
+
+TEST_CASE("the preset cord tier is twelve cords, and its destinations are a different space",
+          "[modcorpus][corpus]")
+{
+    if (!haveBanks()) SKIP("PROTEUS_TEST_BANKS is not set.");
+    const Tally& t = corpus();
+
+    // The manual: "24 cords per layer, (and 12 more cords per preset)". The older record stores
+    // exactly the twelve the manual names; the newer one stores sixteen.
+    INFO("presets storing 12 cords: " << t.presetsWith12 << ", storing 16: " << t.presetsWith16);
+    REQUIRE(t.presetsWith12 == 2094);
+    REQUIRE(t.presetsWith16 == 5237);
+    REQUIRE(t.presetsWith12 + t.presetsWith16 == t.presets);
+
+    // And slots 9..15 are patched in NO preset, so the surplus over twelve is padding, exactly as
+    // the layer tier's surplus over twenty-four is.
+    for (int i = 0; i < 9; ++i) {
+        INFO("preset cord slot " << i << " patched in " << t.presetSlotPatched[i] << " presets");
+        REQUIRE(t.presetSlotPatched[i] > 0);
+    }
+    for (int i = 9; i < 16; ++i) {
+        INFO("preset cord slot " << i);
+        REQUIRE(t.presetSlotPatched[i] == 0);
+    }
+
+    // THE NEGATIVE RESULT, asserted so nobody repeats the experiment. At layer level a cord
+    // targeting 168+k points at a patched slot k in 99.94% of cases, which is what made that
+    // mapping proven. The same prediction at preset level, against the candidate block 128..143,
+    // lands at chance -- so the preset tier does not number its destinations the way the layer
+    // tier does, and the layer code map must not be applied to it.
+    REQUIRE(t.presetAmountCords > 2000);
+    const double hitRate = static_cast<double>(t.presetAmountCordsHittingPatchedSlot)
+                         / static_cast<double>(t.presetAmountCords);
+    INFO(t.presetAmountCordsHittingPatchedSlot << " of " << t.presetAmountCords << " = "
+         << (hitRate * 100.0) << "%");
+    REQUIRE(hitRate < 0.2);
 }

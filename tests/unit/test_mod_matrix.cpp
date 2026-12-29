@@ -875,3 +875,74 @@ TEST_CASE("an envelope patched to filter frequency moves the filter", "[modmatri
     REQUIRE(group.laneFreq01(0) > 0.9f);
     for (float v : left) REQUIRE(std::isfinite(v));
 }
+
+// =============================================================================================
+// The two cord tiers
+// =============================================================================================
+
+TEST_CASE("the preset cord tier is not the layer tier, and nothing merges them", "[cordmap]")
+{
+    // The manual: "24 cords per layer, (and 12 more cords per preset)". Both tiers store more
+    // slots than the hardware has cords and the surplus is always empty -- 36 slots for 24 at
+    // layer level, 12 or 16 for 12 at preset level, with preset slots 9..15 patched in 0 of 7,331
+    // presets.
+    REQUIRE(kPresetCordCount == 12);
+    REQUIRE(kUserCordCount == 24);
+    REQUIRE(kPresetCordCountMax == 16);     // PresetParams: the newer record's slot count
+    REQUIRE(kMaxCords == 36);               // the layer record's slot count
+
+    // The destinations are a DIFFERENT space. At layer level a cord targeting 168+k points at a
+    // patched slot k in 99.94% of cases; at preset level a cord targeting 128+k does so in 8.36%,
+    // which is chance. So the layer map must resolve nothing for a preset's codes, and this is
+    // what stops a future mapping being added to the shared table without noticing the split.
+    for (int code = 128; code <= 143; ++code) {
+        INFO("preset destination code " << code);
+        REQUIRE(cordDestForCode(static_cast<std::uint8_t>(code)) == ModDest::Off);
+        REQUIRE(cordDestEvidence(static_cast<std::uint8_t>(code)) == CordEvidence::Unknown);
+    }
+    // 69 and 70 are the preset destinations that knobs 10 and 11 reach in 100% of the direct
+    // cords that get there, and knowing "it is one of the two" is not knowing which.
+    for (int code : { 69, 70, 156, 157, 158, 159 }) {
+        INFO("preset destination code " << code);
+        REQUIRE(cordDestForCode(static_cast<std::uint8_t>(code)) == ModDest::Off);
+    }
+
+    // A preset's cords therefore compile to nothing routed, and every patched one is counted
+    // rather than silently discarded.
+    CordParams preset[kPresetCordCountMax]{};
+    preset[0] = CordParams{ 42, 69, 100.0f };    // knob 10 -> preset aux 1, in 5,245 presets
+    preset[1] = CordParams{ 43, 70, 100.0f };    // knob 11 -> preset aux 2, in 5,244
+    preset[2] = CordParams{ 44, 140, 100.0f };   // knob 12 -> an effects destination
+    LayerCords out{};
+    compileCords(preset, kPresetCordCountMax, out);
+    REQUIRE(out.unresolved == 3);
+    for (std::size_t i = 0; i < out.count; ++i) REQUIRE(out.cord[i].source == ModSource::Off);
+}
+
+TEST_CASE("the source and destination lists account for the manual's count of 64", "[modmatrix]")
+{
+    // The manual's product description says "The 64 modulation sources include three multistage
+    // envelopes and two LFOs per layer" and "connect modulation sources to 64 destinations".
+    // These enums hold 76 and 64 non-Off entries, and the difference is accounted for exactly
+    // rather than being a sign that something is missing:
+    //
+    //   DESTINATIONS: 64 is exact. The manual's list expands to 40 named destinations plus
+    //   "Cord 1-24 Amount", which is 24. 40 + 24 = 64.
+    //
+    //   SOURCES: the manual's list through the eight clock divisors expands to exactly 64 with
+    //   the Proteus 2000's twelve controllers (MIDI A-L). The extras are the XL-7's four further
+    //   knobs (MIDI M-P, which the preset record's sixteen controller labels confirm) and the
+    //   eight arithmetic modifiers, which the same sentence counts separately: "The patch bay
+    //   also contains a set of arithmetic modifiers". 64 + 4 + 8 = 76.
+    REQUIRE(kNumModSources == 77);   // 76 + Off
+    REQUIRE(kNumModDests == 65);     // 64 + Off
+
+    // The 24 cord-amount destinations are the tail of the destination list, so the named ones
+    // come to 40.
+    REQUIRE(static_cast<int>(ModDest::Count) - static_cast<int>(ModDest::Cord1Amount) == 24);
+    REQUIRE(static_cast<int>(ModDest::Cord1Amount) - 1 == 40);
+
+    // The four extra controllers, and the eight modifiers after the clock divisors.
+    REQUIRE(kNumRealtimeControllers == 16);
+    REQUIRE(static_cast<int>(ModSource::Count) - static_cast<int>(ModSource::DC) == 8);
+}
