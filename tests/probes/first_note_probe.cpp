@@ -56,6 +56,7 @@
 #include "proteus/VoiceEngine.h"
 
 #include <cstdio>
+#include <cstring>   // strcmp: libc++ supplies it transitively, libstdc++ does not
 #include <filesystem>
 #include <string>
 #include <vector>
