@@ -22,6 +22,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <set>
 #include <string>
@@ -736,4 +737,141 @@ TEST_CASE("a voice with no program renders exactly as it did before the matrix e
         REQUIRE(a[i] == c[i]);
         REQUIRE(b[i] == d[i]);
     }
+}
+
+// =============================================================================================
+// End to end: can you actually hear it?
+// =============================================================================================
+//
+// Everything above asserts that the matrix computes the right numbers. These two assert that the
+// numbers reach the audio, which is the only claim a player cares about.
+
+namespace {
+
+/// A looping sine, so there is something to modulate without needing a bank. Integer frames per
+/// cycle, so the loop is seamless by construction.
+struct TestTone {
+    std::vector<std::int16_t> pcm;
+    SampleRef ref{};
+
+    explicit TestTone(std::uint32_t periodFrames = 100, std::uint32_t cycles = 400) {
+        const std::uint32_t total = periodFrames * cycles;
+        pcm.resize(total);
+        for (std::uint32_t n = 0; n < total; ++n) {
+            const double ph = 6.283185307179586 * static_cast<double>(n)
+                            / static_cast<double>(periodFrames);
+            pcm[n] = static_cast<std::int16_t>(std::lround(std::sin(ph) * 30000.0));
+        }
+        ref.data[0] = ref.data[1] = pcm.data();
+        ref.frames      = total;
+        ref.loopStart   = 0;
+        ref.loopEnd     = periodFrames;
+        ref.loopEnabled = true;
+        ref.sampleRate  = 48000;
+        ref.channels    = 1;
+        ref.id          = 1;
+    }
+};
+
+/// A layer that holds at full level for the whole test, so the only thing moving the amplitude is
+/// the cord under test and not the envelope.
+LayerParams sustainingLayer() {
+    LayerParams layer{};
+    auto& env = layer.envelope[static_cast<std::size_t>(EnvelopeSlot::Volume)];
+    for (int s = 0; s < 4; ++s) env.stage[s].levelPct = 100.0f;
+    env.stage[4].levelPct = 0.0f;
+    env.stage[4].rate01   = 0.5f;
+    return layer;
+}
+
+/// Peak of |x| over a window.
+float peakOver(const std::vector<float>& v, std::size_t from, std::size_t to) {
+    float p = 0.0f;
+    for (std::size_t i = from; i < to && i < v.size(); ++i)
+        p = std::max(p, std::abs(v[i]));
+    return p;
+}
+
+}  // namespace
+
+TEST_CASE("an LFO patched to amp volume is audible in the rendered output", "[modmatrix][audio]")
+{
+    TestTone tone;
+
+    LayerParams layer = sustainingLayer();
+    // LFO 1 at 4 Hz, triangle, key-synced so the phase is deterministic.
+    layer.lfo[0].rateHz     = 4.0f;
+    layer.lfo[0].shapeIndex = static_cast<std::uint8_t>(LfoShape::Triangle);
+    layer.lfo[0].keySync    = true;
+
+    LayerProgram prog{};
+    compileLayerProgram(layer, prog);
+    // Patched by hand, because the code for "LFO 1" is not established and a factory preset's own
+    // LFO routing therefore does not play yet. A player patching this on the cord page does.
+    prog.cords.cord[0] = ModCord{ ModSource::Lfo1Bipolar, ModDest::AmpVolume, 1.0f };
+    prog.cords.count = 1;
+    prog.modulatesAmpVolume = true;
+
+    VoiceGroup<1> group;
+    group.prepare(48000.0);
+    group.startModulated(0, &tone.ref, 60, 60, 127, 1.0f, &prog,
+                         EnvShape::ahdsr(0.0f, 0.0f, 0.0f, 1.0f, 0.1f));
+
+    // 0.5 s at 48 kHz: two full LFO cycles.
+    std::vector<float> left(24000, 0.0f), right(24000, 0.0f);
+    group.addToBus(left.data(), right.data(), 24000);
+
+    // A triangle starts at -1, so the first eighth of a cycle is near-silent and the middle of the
+    // cycle is at full level. Both windows are a whole number of tone periods, so the peak inside
+    // each is a fair reading of the envelope of the signal rather than of its phase.
+    const float atTrough = peakOver(left, 0, 600);        // LFO near -1 -> gain near 0
+    const float atCrest  = peakOver(left, 5400, 6600);    // LFO near +1 -> gain near 2, clamped
+
+    INFO("trough " << atTrough << "  crest " << atCrest);
+    REQUIRE(atCrest > 0.2f);
+    REQUIRE(atTrough < atCrest * 0.25f);
+
+    // And the whole render is finite and bounded: a modulated gain must not run away.
+    for (float v : left) REQUIRE(std::isfinite(v));
+    REQUIRE(peakOver(left, 0, left.size()) <= modscale::kAmpVolumeGainCeiling);
+}
+
+TEST_CASE("an envelope patched to filter frequency moves the filter", "[modmatrix][audio]")
+{
+    // The routing this instrument is built on: an envelope sweeping the morph axis. The cord is
+    // patched by hand for the same reason as above.
+    TestTone tone;
+
+    LayerParams layer = sustainingLayer();
+    // A filter envelope that rises over 100 ms and stays up.
+    auto& fenv = layer.envelope[static_cast<std::size_t>(EnvelopeSlot::Filter)];
+    fenv.stage[0].levelPct = 100.0f;
+    fenv.stage[0].rate01   = 0.35f;
+    for (int s = 1; s < 6; ++s) fenv.stage[s].levelPct = 100.0f;
+    // A filter that starts nearly closed, so there is somewhere for the sweep to go.
+    layer.filter.typeCode    = 1;      // not bypass, and not a resolvable model either
+    layer.filter.frequency01 = 0.05f;
+
+    LayerProgram prog{};
+    compileLayerProgram(layer, prog);
+    prog.cords.cord[0] = ModCord{ ModSource::FilEnvPlus, ModDest::FilterFreq, 0.9f };
+    prog.cords.count = 1;
+
+    VoiceGroup<1> group;
+    group.prepare(48000.0);
+    // The player's own filter selection stands for an unresolved code, so give the group one.
+    group.setFilterType(2);
+    group.startModulated(0, &tone.ref, 60, 60, 127, 1.0f, &prog,
+                         EnvShape::ahdsr(0.0f, 0.0f, 0.0f, 1.0f, 0.1f));
+
+    REQUIRE(group.laneFreq01(0) == Approx(0.05f));
+
+    std::vector<float> left(24000, 0.0f), right(24000, 0.0f);
+    group.addToBus(left.data(), right.data(), 24000);
+
+    // The filter envelope has risen, so the frequency the filter is tracking has risen with it.
+    INFO("filter env level " << group.filterEnvLevel(0) << ", lane freq " << group.laneFreq01(0));
+    REQUIRE(group.filterEnvLevel(0) > 0.9f);
+    REQUIRE(group.laneFreq01(0) > 0.9f);
+    for (float v : left) REQUIRE(std::isfinite(v));
 }

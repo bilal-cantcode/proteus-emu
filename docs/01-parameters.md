@@ -188,23 +188,23 @@ Shown with N = 1, M = 1.
 | `part1_l1_filter_type` | Filter Type | Filter | choice | 0..49 (50 options) | - | 1 | note-on |
 | `part1_l1_filter_freq` | Filter Freq | Filter | float | 0 .. 255 | linear | 255 | smooth |
 | `part1_l1_filter_q` | Filter Q (note-on) | Filter | float | 0 .. 127 | linear | 0 | note-on |
-| `part1_l1_volenv_attack` | Vol Attack | Volume Env AHDS | int | 0 .. 127 | - | 0 | note-on |
-| `part1_l1_volenv_hold` | Vol Hold | Volume Env AHDS | int | 0 .. 127 | - | 0 | note-on |
-| `part1_l1_volenv_decay` | Vol Decay | Volume Env AHDS | int | 0 .. 127 | - | 64 | note-on |
+| `part1_l1_volenv_attack` | Vol Attack | Volume Env AHDS | float | 0 .. 1 | linear | 0 | note-on |
+| `part1_l1_volenv_hold` | Vol Hold | Volume Env AHDS | float | 0 .. 1 | linear | 0 | note-on |
+| `part1_l1_volenv_decay` | Vol Decay | Volume Env AHDS | float | 0 .. 1 | linear | 0.5039 | note-on |
 | `part1_l1_volenv_sustain` | Vol Sustain | Volume Env AHDS | int | 0 .. 127 | - | 127 | note-on |
-| `part1_l1_volenv_release` | Vol Release | Volume Env R | int | 0 .. 127 | - | 32 | note-on |
-| `part1_l1_filtenv_attack` | Filt Attack | Filter Env AHDS | int | 0 .. 127 | - | 0 | note-on |
-| `part1_l1_filtenv_hold` | Filt Hold | Filter Env AHDS | int | 0 .. 127 | - | 0 | note-on |
-| `part1_l1_filtenv_decay` | Filt Decay | Filter Env AHDS | int | 0 .. 127 | - | 64 | note-on |
+| `part1_l1_volenv_release` | Vol Release | Volume Env R | float | 0 .. 1 | linear | 0.252 | note-on |
+| `part1_l1_filtenv_attack` | Filt Attack | Filter Env AHDS | float | 0 .. 1 | linear | 0 | note-on |
+| `part1_l1_filtenv_hold` | Filt Hold | Filter Env AHDS | float | 0 .. 1 | linear | 0 | note-on |
+| `part1_l1_filtenv_decay` | Filt Decay | Filter Env AHDS | float | 0 .. 1 | linear | 0.5039 | note-on |
 | `part1_l1_filtenv_sustain` | Filt Sustain | Filter Env AHDS | int | 0 .. 127 | - | 64 | note-on |
-| `part1_l1_filtenv_release` | Filt Release | Filter Env R | int | 0 .. 127 | - | 32 | note-on |
-| `part1_l1_filtenv_amount` | Filt Env Amt | Filter Env R | int | -128 .. 127 | - | 0 | note-on |
-| `part1_l1_auxenv_attack` | Aux Attack | Aux Env AHDS | int | 0 .. 127 | - | 0 | note-on |
-| `part1_l1_auxenv_hold` | Aux Hold | Aux Env AHDS | int | 0 .. 127 | - | 0 | note-on |
-| `part1_l1_auxenv_decay` | Aux Decay | Aux Env AHDS | int | 0 .. 127 | - | 64 | note-on |
+| `part1_l1_filtenv_release` | Filt Release | Filter Env R | float | 0 .. 1 | linear | 0.252 | note-on |
+| `part1_l1_filtenv_amount` | Filt Env Amt | Filter Env R | int | -100 .. 100 | - | 0 | note-on |
+| `part1_l1_auxenv_attack` | Aux Attack | Aux Env AHDS | float | 0 .. 1 | linear | 0 | note-on |
+| `part1_l1_auxenv_hold` | Aux Hold | Aux Env AHDS | float | 0 .. 1 | linear | 0 | note-on |
+| `part1_l1_auxenv_decay` | Aux Decay | Aux Env AHDS | float | 0 .. 1 | linear | 0.5039 | note-on |
 | `part1_l1_auxenv_sustain` | Aux Sustain | Aux Env AHDS | int | 0 .. 127 | - | 64 | note-on |
-| `part1_l1_auxenv_release` | Aux Release | Aux Env R | int | 0 .. 127 | - | 32 | note-on |
-| `part1_l1_auxenv_amount` | Aux Env Amt | Aux Env R | int | -128 .. 127 | - | 0 | note-on |
+| `part1_l1_auxenv_release` | Aux Release | Aux Env R | float | 0 .. 1 | linear | 0.252 | note-on |
+| `part1_l1_auxenv_amount` | Aux Env Amt | Aux Env R | int | -100 .. 100 | - | 0 | note-on |
 | `part1_l1_lfo1_rate` | LFO 1 Rate | LFO 1 | int | 0 .. 127 | - | 64 | block |
 | `part1_l1_lfo1_shape` | LFO 1 Shape | LFO 1 | choice | 0..7 (8 options) | - | 0 | note-on |
 | `part1_l1_lfo1_delay` | LFO 1 Delay | LFO 1 | int | 0 .. 127 | - | 0 | note-on |
@@ -220,9 +220,9 @@ Shown with N = 1, M = 1, K = 1.
 
 | ID | Name | Group | Type | Range | Centre | Default | Modulation |
 |---|---|---|---|---|---|---|---|
-| `part1_l1_cord01_source` | Source | Cord | choice | 0..18 (19 options) | - | 0 | note-on |
-| `part1_l1_cord01_dest` | Dest | Cord | choice | 0..18 (19 options) | - | 0 | note-on |
-| `part1_l1_cord01_amount` | Amount | Cord | int | -128 .. 127 | - | 0 | smooth |
+| `part1_l1_cord01_source` | Source | Cord | choice | 0..76 (77 options) | - | 0 | note-on |
+| `part1_l1_cord01_dest` | Dest | Cord | choice | 0..64 (65 options) | - | 0 | note-on |
+| `part1_l1_cord01_amount` | Amount | Cord | int | -100 .. 100 | - | 0 | smooth |
 
 ## Macros — 6
 
@@ -244,49 +244,153 @@ controllers to be user-remappable, which `rt_knob<K>_cc` is.
 Choice parameters are stored by **index**, so these lists are **append-only**. Adding an
 option at the end is safe; inserting or reordering silently rewrites every saved preset.
 
-**Modulation sources** (19, append-only) — incomplete. This is the subset our own documents name; the hardware's full source table is in the XL-7 manual and is not transcribed. The gap is that there are more, not that these are wrong.
+**Modulation sources** (77, append-only) — incomplete. This is the subset our own documents name; the hardware's full source table is in the XL-7 manual and is not transcribed. The gap is that there are more, not that these are wrong.
 
 0. Off
-1. Velocity
-2. Key Number
-3. Mod Wheel
-4. Pitch Wheel
-5. Channel Pressure
-6. Poly Pressure
-7. RT Knob 1
-8. RT Knob 2
-9. RT Knob 3
-10. RT Knob 4
-11. RT Knob 5
-12. RT Knob 6
-13. LFO 1
-14. LFO 2
-15. Volume Env
-16. Filter Env
-17. Aux Env
-18. Note-On Random
+1. Key +
+2. Key ±
+3. Vel +
+4. Vel ±
+5. Vel <
+6. RlsVel
+7. Gate
+8. Pressure
+9. PitchWhl
+10. ModWhl
+11. Pedal
+12. MIDI A
+13. MIDI B
+14. MIDI C
+15. MIDI D
+16. MIDI E
+17. MIDI F
+18. MIDI G
+19. MIDI H
+20. MIDI I
+21. MIDI J
+22. MIDI K
+23. MIDI L
+24. MIDI M
+25. MIDI N
+26. MIDI O
+27. MIDI P
+28. PLagOut
+29. PRampOut
+30. FootSw1
+31. FootSw2
+32. FootSw3
+33. FootFF1
+34. FootFF2
+35. FootFF3
+36. MIDI Vol
+37. MIDI Pan
+38. KeyGlide
+39. VolEnv +
+40. VolEnv ±
+41. VolEnv <
+42. FilEnv +
+43. FilEnv ±
+44. FilEnv <
+45. AuxEnv +
+46. AuxEnv ±
+47. AuxEnv <
+48. LFO 1 +
+49. LFO 1 ±
+50. LFO 2 +
+51. LFO 2 ±
+52. White
+53. Pink
+54. XfdRnd
+55. KeyRand1
+56. KeyRand2
+57. Lag0sum
+58. Lag1sum
+59. Lag0
+60. Lag1
+61. Clk Octal
+62. Clk Quad
+63. Clk Dbl Whole
+64. Clk Whole
+65. Clk Half
+66. Clk Qtr
+67. Clk 8th
+68. Clk 16th
+69. DC
+70. Sum Amp
+71. Switch
+72. Abs
+73. Diode
+74. FlipFlop
+75. Quantizer
+76. Gain 4x
 
-**Modulation destinations** (19, append-only) — incomplete, as the sources. `Filter Res` is the one destination the manual marks note-on, which is the same fact that makes `..._filter_q` latched; the UI marks cord rows pointing at it.
+**Modulation destinations** (65, append-only) — incomplete, as the sources. `Filter Res` is the one destination the manual marks note-on, which is the same fact that makes `..._filter_q` latched; the UI marks cord rows pointing at it.
 
 0. Off
-1. Pitch
-2. Volume
-3. Pan
-4. Filter Freq
-5. Filter Res (note-on)
-6. Vol Env Attack
-7. Vol Env Decay
-8. Vol Env Release
-9. Filt Env Attack
-10. Filt Env Decay
-11. Filt Env Release
-12. Aux Env Attack
-13. Aux Env Decay
-14. Aux Env Release
-15. LFO 1 Rate
-16. LFO 2 Rate
-17. Sample Start
-18. FX Send
+1. KeySust
+2. FinePtch
+3. Pitch
+4. Glide
+5. ChrsAmt
+6. SStart
+7. SLoop
+8. SRetrig
+9. FiltFreq
+10. FiltRes
+11. AmpVol
+12. AmpPan
+13. RTXfade
+14. VEnvRts
+15. VEnvAtk
+16. VEnvDcy
+17. VEnvRls
+18. FEnvRts
+19. FEnvAtk
+20. FEnvDcy
+21. FEnvRls
+22. FEnvTrig
+23. AEnvRts
+24. AEnvAtk
+25. AEnvDcy
+26. AEnvRls
+27. AEnvTrig
+28. LFO 1 Rate
+29. LFO 2 Rate
+30. LFO 1 Trig
+31. LFO 2 Trig
+32. Lag In 0
+33. Lag In 1
+34. Sum
+35. Switch
+36. Abs
+37. Diode
+38. Quantize
+39. FlipFlop
+40. Gain 4x
+41. Cord 01 Amt
+42. Cord 02 Amt
+43. Cord 03 Amt
+44. Cord 04 Amt
+45. Cord 05 Amt
+46. Cord 06 Amt
+47. Cord 07 Amt
+48. Cord 08 Amt
+49. Cord 09 Amt
+50. Cord 10 Amt
+51. Cord 11 Amt
+52. Cord 12 Amt
+53. Cord 13 Amt
+54. Cord 14 Amt
+55. Cord 15 Amt
+56. Cord 16 Amt
+57. Cord 17 Amt
+58. Cord 18 Amt
+59. Cord 19 Amt
+60. Cord 20 Amt
+61. Cord 21 Amt
+62. Cord 22 Amt
+63. Cord 23 Amt
+64. Cord 24 Amt
 
 **LFO shapes** (8, append-only) — a GENERIC set. The manual's own shape table is not transcribed, so these names are ours. Replacing them means appending the missing ones and relabelling, never reordering.
 
@@ -348,7 +452,7 @@ authoritative table, with its tick values and its one open question at index 14,
   the engine. Nothing re-derives them.
 - Anything the front-panel macros can reach exists as a parameter.
 - Choice option lists are append-only.
-- Plugin state version is `1`, written into
+- Plugin state version is `2`, written into
   `getStateInformation`. Bump it on any schema change, and keep `setStateInformation`
   loading every older version: a session that will not reload is a set that does not
   happen (`docs/11-live-performance.md`).
