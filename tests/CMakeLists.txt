@@ -122,18 +122,31 @@ target_link_libraries(proteus_first_note_probe PRIVATE proteus_rtcheck proteus_q
 target_compile_options(proteus_first_note_probe PRIVATE
     $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra>)
 
-# KNOWN DEFECT, reported not fixed. VoiceEngine::noteOn reaches a function-local static with a
-# runtime initialiser (src/core/src/Envelope.cpp:43); its thread-safe-init guard locks on the
-# audio thread, on the first note of the process and never again.
+# VoiceEngine::noteOn reaches a function-local static with a runtime initialiser
+# (src/core/src/Envelope.cpp:43). Whether that costs a lock on the audio thread turns out to
+# depend on the compiler, so this is registered two different ways and both of them are real:
 #
-# --expect-defect inverts inside the probe rather than through WILL_FAIL, because the probe first
-# checks whether this platform's guard is observable at all and says so. WILL_FAIL would turn
-# "cannot measure here" into a pass: on the first CI run it did exactly that in reverse, failing
-# both Linux jobs because glibc implements the guard as a futex rather than a mutex.
-add_test(NAME "KNOWN DEFECT: the first noteOn of a process takes a lock"
-         COMMAND proteus_first_note_probe --expect-defect)
-set_tests_properties("KNOWN DEFECT: the first noteOn of a process takes a lock"
-                     PROPERTIES TIMEOUT 120 LABELS "rt;known-defect")
+#   AppleClang keeps the lazy guard, so the first note of the process takes
+#   __cxa_guard_acquire. That is the defect, on the primary platform. --expect-defect inverts
+#   inside the probe (not via WILL_FAIL, so that "this platform cannot measure it" stays
+#   distinguishable from "it passed"), and the entry flips when the defect is fixed.
+#
+#   GCC constant-folds 1.0f - std::exp(-kEnvCurve) and emits no guard at all, so the first note
+#   is genuinely clean there and the plain probe is an ordinary gate that must pass.
+#
+# Measured, not assumed: CI showed macOS dirty and both Linux jobs clean with the guard
+# confirmed observable on each, which is the probe's own self-check talking.
+if(APPLE)
+    add_test(NAME "KNOWN DEFECT: the first noteOn of a process takes a lock"
+             COMMAND proteus_first_note_probe --expect-defect)
+    set_tests_properties("KNOWN DEFECT: the first noteOn of a process takes a lock"
+                         PROPERTIES TIMEOUT 120 LABELS "rt;known-defect")
+else()
+    add_test(NAME "the first noteOn of a process is real-time clean"
+             COMMAND proteus_first_note_probe)
+    set_tests_properties("the first noteOn of a process is real-time clean"
+                         PROPERTIES TIMEOUT 120 LABELS "rt")
+endif()
 
 add_executable(proteus_soak_probe "${CMAKE_CURRENT_SOURCE_DIR}/probes/soak_probe.cpp")
 target_link_libraries(proteus_soak_probe PRIVATE proteus_qa_support)

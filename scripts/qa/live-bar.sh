@@ -141,7 +141,7 @@ elif grep -q '^UNVERIFIED' <<<"$first_note_out"; then
         "this platform's lazy-static guard is not observable; confirmed broken on macOS"
 elif grep -q 'real-time clean' <<<"$first_note_out"; then
     row PASS "...including the FIRST note of the process" \
-        "tests/probes/first_note_probe.cpp"
+        "tests/probes/first_note_probe.cpp (this compiler emits no lazy guard)"
 else
     row PENDING "...including the FIRST note of the process" \
         "probe did not run; build proteus_first_note_probe"

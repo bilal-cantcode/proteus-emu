@@ -40,13 +40,21 @@
 // reaches the envelope and is clean, which is why this probe renders first and then plays a note:
 // it isolates the note, not the block.
 //
+// It is COMPILER-DEPENDENT, which is the most interesting part. AppleClang keeps the lazy guard.
+// GCC constant-folds `1.0f - std::exp(-kEnvCurve)` outright and emits no guard at all, so on the
+// Linux jobs the first note is genuinely clean — with this probe's own self-check confirming the
+// guard would have been visible there had one existed. So the same source is real-time clean on
+// one toolchain and not on the other, which is exactly the kind of thing nobody finds by reading
+// the code.
+//
 // `docs/11-live-performance.md` §2 is absolute: "Zero allocation, zero locks, zero file IO on the
 // audio thread. Not 'nearly zero'." One uncontended lock is tens of nanoseconds and will not by
-// itself cause a dropout, so the risk today is small — but the 16-part pass will put sixteen
-// engines on that same guard variable, at which point the first note of a set can block on
-// another part's initialisation. The comment above it ("Computed once, not per note") is the
-// reason it is written that way and the fix keeps that intent: initialise at namespace scope, or
-// simply drop `static`. Reported, not fixed: src/core belongs to another agent.
+// itself cause a dropout, so the risk today is small — but macOS is the primary platform, and the
+// 16-part pass will put sixteen engines on that same guard variable, at which point the first
+// note of a set can block on another part's initialisation. The comment above it ("Computed once,
+// not per note") is the reason it is written that way and the fix keeps that intent: initialise
+// at namespace scope, or simply drop `static`. Reported, not fixed: src/core belongs to another
+// agent.
 #include "RtCheck.h"
 #include "SyntheticBank.h"
 #include "TempDir.h"
@@ -199,7 +207,8 @@ int main(int argc, char** argv) {
                         "see src/core/src/Envelope.cpp:43.\n");
             return 0;   // not a pass claim; see the line above
         }
-        std::printf("the first noteOn of the process is real-time clean.\n");
+        std::printf("the first noteOn of the process is real-time clean (this compiler emits "
+                    "no lazy guard here).\n");
         if (expectDefect) {
             std::printf("        This entry exists to track a defect that now appears to be "
                         "FIXED.\n        Delete it from tests/CMakeLists.txt and keep the "
