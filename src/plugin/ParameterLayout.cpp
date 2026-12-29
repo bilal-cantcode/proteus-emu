@@ -167,6 +167,7 @@ juce::StringArray choicesFor(const p::Spec& spec)
     if (sectionIs(spec, "sync", "route")) return fromTable(p::kArpRoutes, p::kNumArpRoutes);
     if (sectionIs(spec, "sync", "midi_channel")) return midiChannelChoices();
     if (sectionIs(spec, "setup", "channel")) return midiChannelChoices();
+    if (sectionIs(spec, "mix", "output")) return fromTable(p::kOutputBuses, p::kNumOutputBuses);
     if (sectionIs(spec, "cord", "source")) return fromTable(p::kModSources, p::kNumModSources);
     if (sectionIs(spec, "cord", "dest")) return fromTable(p::kModDests, p::kNumModDests);
     if (juce::String(spec.control) == "shape") return fromTable(p::kLfoShapes, p::kNumLfoShapes);

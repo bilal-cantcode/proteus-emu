@@ -140,6 +140,24 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     engineParams.filterFreq      = raw(layerParamId(1, 1, "filter", "freq"));
     engineParams.filterQ         = raw(layerParamId(1, 1, "filter", "q"));
 
+    // The sixteen parts' mixer strips and gates. `partParamId` is 1-based, as the ids are.
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
+        auto& pp = partParams[static_cast<std::size_t>(part)];
+        const int n = part + 1;
+        pp.level     = raw(partParamId(n, "mix",   "level"));
+        pp.pan       = raw(partParamId(n, "mix",   "pan"));
+        pp.mute      = raw(partParamId(n, "mix",   "mute"));
+        pp.solo      = raw(partParamId(n, "setup", "solo"));
+        pp.transpose = raw(partParamId(n, "setup", "transpose"));
+        pp.keyLow    = raw(partParamId(n, "setup", "key_low"));
+        pp.keyHigh   = raw(partParamId(n, "setup", "key_high"));
+        pp.velLow    = raw(partParamId(n, "setup", "vel_low"));
+        pp.velHigh   = raw(partParamId(n, "setup", "vel_high"));
+        pp.output    = raw(partParamId(n, "mix",   "output"));
+        pp.sendA     = raw(partParamId(n, "mix",   "send"));
+        pp.sendB     = raw(partParamId(n, "mix",   "send_b"));
+    }
+
     // Read from the contract rather than written here as a literal, so the bottom of the fader is
     // silence even if the spec's minimum moves.
     if (const auto* spec = params::findSpec(params::kGlobalSpecs, params::kNumGlobalSpecs,
@@ -278,6 +296,39 @@ void ProteusEmuProcessor::latchParameters() noexcept
     };
 
     transposeSemitones = readInt(engineParams.masterTranspose, 0);
+
+    // The per-part mixer and gates, pushed into the engine every block. Written here and not from
+    // the message thread on purpose: `latchParameters` runs on the AUDIO thread, which is the only
+    // thread that reads `PartState` in noteOn(), so there is no race to synchronise and no lock to
+    // take. Sixteen 48-byte copies is nothing next to rendering, so there is no change detection
+    // either -- one less piece of state that can go stale.
+    const auto readFloat = [](std::atomic<float>* p, float fallback) {
+        return p != nullptr ? p->load(std::memory_order_relaxed) : fallback;
+    };
+    const auto readBool = [](std::atomic<float>* p) {
+        return p != nullptr && p->load(std::memory_order_relaxed) >= 0.5f;
+    };
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
+        const auto& pp = partParams[static_cast<std::size_t>(part)];
+        proteus::VoiceEngine::PartState ps{};
+        // Level is dB in the contract and a linear gain in the engine. -60 dB is the contract's
+        // floor and it means silent, not 0.001: a fader at the bottom must actually be off.
+        const float levelDb = readFloat(pp.level, 0.0f);
+        ps.volume    = levelDb <= -60.0f ? 0.0f : juce::Decibels::decibelsToGain(levelDb);
+        ps.pan       = readFloat(pp.pan, 0.0f);
+        ps.mute      = readBool(pp.mute);
+        ps.solo      = readBool(pp.solo);
+        ps.transpose = readInt(pp.transpose, 0);
+        ps.keyLow    = static_cast<std::uint8_t>(juce::jlimit(0, 127, readInt(pp.keyLow, 0)));
+        ps.keyHigh   = static_cast<std::uint8_t>(juce::jlimit(0, 127, readInt(pp.keyHigh, 127)));
+        ps.velLow    = static_cast<std::uint8_t>(juce::jlimit(1, 127, readInt(pp.velLow, 1)));
+        ps.velHigh   = static_cast<std::uint8_t>(juce::jlimit(1, 127, readInt(pp.velHigh, 127)));
+        ps.outputBus = static_cast<std::uint8_t>(
+            juce::jlimit(0, proteus::VoiceEngine::kNumBuses - 1, readInt(pp.output, 0)));
+        ps.fxaSend   = readFloat(pp.sendA, 0.0f);   // inert: no FX bus yet
+        ps.fxbSend   = readFloat(pp.sendB, 0.0f);   // inert: no FX bus yet
+        engine.setPart(part, ps);
+    }
 
     // Rebuilt only when a rate actually moves: `envTimeFromRate` is a pow() per stage, and there
     // is no reason to pay for five of them on every block of a set that never touches them.

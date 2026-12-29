@@ -232,6 +232,12 @@ inline constexpr std::size_t kNumSyncSources = sizeof(kSyncSources) / sizeof(kSy
 inline constexpr const char* kArpRoutes[] = { "Internal", "MIDI Out", "Internal + MIDI" };
 inline constexpr std::size_t kNumArpRoutes = sizeof(kArpRoutes) / sizeof(kArpRoutes[0]);
 
+/// The hardware's three programmable stereo output pairs. ADR 0004 decision 1: copy the
+/// hardware rather than inventing 16 individual outs, because the preset data already carries a
+/// Main/Sub1/Sub2 assignment and this gives that field somewhere real to go.
+inline constexpr const char* kOutputBuses[] = { "Main", "Sub 1", "Sub 2" };
+inline constexpr std::size_t kNumOutputBuses = sizeof(kOutputBuses) / sizeof(kOutputBuses[0]);
+
 inline constexpr const char* kMidiModes[] = { "Omni", "Single", "Multi" };
 inline constexpr std::size_t kNumMidiModes = sizeof(kMidiModes) / sizeof(kMidiModes[0]);
 
@@ -317,6 +323,35 @@ inline constexpr Spec kPartSpecs[] = {
     { "setup", "channel",    "MIDI Channel",Scope::Part, Type::Choice,  0.0f,  16.0f,  0.0f, kLinear, Unit::Index,    Latch::Block,  "Setup", "0 is Off, then 1..16. Defaults to the part number." },
     { "setup", "bend_range", "Bend Range",  Scope::Part, Type::Int,     0.0f,  24.0f,  2.0f, kLinear, Unit::Semitones,Latch::Block,  "Setup", "" },
     { "setup", "transpose",  "Transpose",   Scope::Part, Type::Int,   -24.0f,  24.0f,  0.0f, kLinear, Unit::Semitones,Latch::NoteOn, "Setup", "Applied at note-on." },
+
+    // ADR 0004 section 4 settled the rest of the per-part set. They are split across two NEW
+    // groups rather than added to Mix and Setup because a group is one host page of four rotary
+    // encoders -- the thing that makes a headless Pi host usable with no plugin window -- and
+    // both of those groups were already full at four. Range holds exactly four; Routing holds
+    // two and has room for whatever the FX bus needs. Added here rather than later
+    // because a per-part id added to a frozen contract afterwards costs an ADR and a state
+    // migration under CLAUDE.md rule 4, and adding them now costs nothing.
+    //
+    // Key and velocity range are tested against the note AS PLAYED, before `transpose` shifts it,
+    // so a split point stays where the player's fingers are. They sit ALONGSIDE the preset's own
+    // key and velocity windows rather than replacing them: the hardware has those per preset and
+    // they still load and still apply, and this is a second gate on top, so a split can be built
+    // across the sixteen parts without editing any preset.
+    { "setup", "key_low",    "Key Low",     Scope::Part, Type::Int,     0.0f, 127.0f,   0.0f, kLinear, Unit::Index,    Latch::NoteOn, "Range", "Split point, tested before Transpose." },
+    { "setup", "key_high",   "Key High",    Scope::Part, Type::Int,     0.0f, 127.0f, 127.0f, kLinear, Unit::Index,    Latch::NoteOn, "Range", "Split point, tested before Transpose." },
+    { "setup", "vel_low",    "Vel Low",     Scope::Part, Type::Int,     1.0f, 127.0f,   1.0f, kLinear, Unit::Index,    Latch::NoteOn, "Range", "For velocity-layered parts." },
+    { "setup", "vel_high",   "Vel High",    Scope::Part, Type::Int,     1.0f, 127.0f, 127.0f, kLinear, Unit::Index,    Latch::NoteOn, "Range", "For velocity-layered parts." },
+
+    // The hardware's three programmable stereo pairs (ADR 0004 decision 1). This is where the
+    // preset data's own Main/Sub1/Sub2 field finally has somewhere to go.
+    { "mix",   "output",     "Output",      Scope::Part, Type::Choice,  0.0f,   2.0f,   0.0f, kLinear, Unit::Index,    Latch::NoteOn, "Routing", "kOutputBuses. Latched at note-on." },
+
+    // The hardware has TWO effects processors, FXA and FXB with FXB feeding FXA. `mix_send` was
+    // already in the frozen contract as a single send and is kept, meaning FXA; this adds the
+    // second. Renaming the first to `mix_send_a` would break every saved state for no gain.
+    //
+    // BOTH ARE INERT. There is no FX bus yet. They are declared now for the rule 4 reason above.
+    { "mix",   "send_b",     "FX Send B",   Scope::Part, Type::Float,   0.0f, 100.0f,   0.0f, kLinear, Unit::Percent,  Latch::Smooth, "Routing", "FXB. Inert until the FX bus exists." },
 };
 inline constexpr std::size_t kNumPartSpecs = sizeof(kPartSpecs) / sizeof(kPartSpecs[0]);
 

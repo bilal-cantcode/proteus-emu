@@ -134,6 +134,25 @@ private:
     };
     EngineParams engineParams{};
 
+    /// Per-part parameter pointers, resolved once in the constructor for the same reason
+    /// `engineParams` is: `getRawParameterValue` hashes a string and has no business on the audio
+    /// thread. Twelve per part, sixteen parts.
+    struct PartParams {
+        std::atomic<float>* level{ nullptr };
+        std::atomic<float>* pan{ nullptr };
+        std::atomic<float>* mute{ nullptr };
+        std::atomic<float>* solo{ nullptr };
+        std::atomic<float>* transpose{ nullptr };
+        std::atomic<float>* keyLow{ nullptr };
+        std::atomic<float>* keyHigh{ nullptr };
+        std::atomic<float>* velLow{ nullptr };
+        std::atomic<float>* velHigh{ nullptr };
+        std::atomic<float>* output{ nullptr };
+        std::atomic<float>* sendA{ nullptr };
+        std::atomic<float>* sendB{ nullptr };
+    };
+    std::array<PartParams, proteus::VoiceEngine::kNumParts> partParams{};
+
     // --- audio-thread-only state --------------------------------------------------------------
     //
     // Which note each played key is actually sounding. Master Transpose is latched at note-on, so a
