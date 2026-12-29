@@ -151,7 +151,11 @@ bool Bank::load(const std::string& exbPath, std::string& error) {
                                                             : PoolLayout::OnePerFile;
         (layout == PoolLayout::Monolithic ? monolithic : perFile) += 1;
         sampleIds_.push_back(entry.index);
-        requests.push_back(SampleRequest{entry.index, layout});
+        // The TOC name travels with the request. In the one-per-file layout it is the only
+        // thing that can still identify a sample whose pool file was renumbered: the file's
+        // own E5S1 index is 0 in that layout, so the id survives nowhere else. See
+        // SamplePool.h.
+        requests.push_back(SampleRequest{entry.index, layout, entry.name});
     }
     layout_ = (monolithic > perFile) ? PoolLayout::Monolithic : PoolLayout::OnePerFile;
 
@@ -167,8 +171,22 @@ bool Bank::load(const std::string& exbPath, std::string& error) {
         diagnostics_.push_back(
             name_ + ": " + decimal(pool_.missing().size()) + " of "
             + decimal(requests.size())
-            + " sample files are not on disk (incomplete bank); zones using them are silent. "
-              "First: " + pool_.missing().front().path);
+            + " samples could not be resolved (incomplete bank); zones using them are "
+              "silent. First: " + pool_.missing().front().path);
+    }
+    if (!pool_.recoveredByName().empty()) {
+        // Not a failure and not silence: these samples are present and playable, but the
+        // pool is not laid out the way its .exb says it is. Say so, every load, so nobody
+        // concludes from a clean census that the bank is well-formed.
+        diagnostics_.push_back(
+            name_ + ": " + decimal(pool_.recoveredByName().size()) + " of "
+            + decimal(requests.size())
+            + " sample files carry renumbered filenames and were matched to their ids by "
+              "name instead (" + decimal(pool_.nameIndexSize())
+            + " unclaimed pool file(s) scanned). First: id "
+            + decimal(pool_.recoveredByName().front().id) + " (\""
+            + pool_.recoveredByName().front().name + "\") from "
+            + pool_.recoveredByName().front().path);
     }
     if (!pool_.disabledLoops().empty()) {
         diagnostics_.push_back(name_ + ": " + decimal(pool_.disabledLoops().size())

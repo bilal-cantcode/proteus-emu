@@ -31,7 +31,7 @@
 // the end, a TOC entry disagreeing with its body, and a truncated .ebl.
 //
 // Incomplete data does not fail the load. A sample file that is simply absent, or a zone
-// naming an id the bank never declared, produces a diagnostic and a silent zone. Both are
+// naming an id the bank never declared, produces a diagnostic and a silent zone. Both are/// Renumbered pool files are recovered by name (see SamplePool); a genuinely
 // normal in this corpus: Mo'Phatt ships 45 fewer .ebl files than it declares and Orbit-3
 // 156 fewer, and SP-1200, Mo'Phatt and Composer all have zones pointing at ids that were
 // never in their table of contents.
