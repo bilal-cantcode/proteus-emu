@@ -22,15 +22,46 @@ inline float hermite(float y0, float y1, float y2, float y3, float t) noexcept {
     return ((c3 * t + c2) * t + c1) * t + c0;
 }
 
+/// Equal-power pan. The hardware's own display is "64L to 0 (left) and 0 to 63R (right)", so the
+/// parameter is -64..+63 and the law has to be chosen; equal power is the one that keeps a voice
+/// at a constant perceived loudness as it crosses the image, which is what a pan modulated by an
+/// LFO needs or the sweep pumps. ASSUMED: neither manual states a pan law.
+inline void panGains(float pan64, float& l, float& r) noexcept {
+    const float p = pan64 < -64.0f ? -64.0f : (pan64 > 63.0f ? 63.0f : pan64);
+    const float a = (p / 64.0f + 1.0f) * 0.78539816339f;   // 0 .. pi/2
+    l = std::cos(a);
+    r = std::sin(a);
+}
+
+inline float dbToGain(float db) noexcept {
+    if (db == 0.0f) return 1.0f;
+    if (db <= -96.0f) return 0.0f;
+    return std::pow(10.0f, db * 0.05f);
+}
+
+constexpr float clampf(float v, float lo, float hi) noexcept {
+    if (!(v >= lo)) return lo;   // also catches NaN
+    return v > hi ? hi : v;
+}
+
 }  // namespace
 
 template <int Lanes>
 void VoiceGroup<Lanes>::prepare(double sampleRate) noexcept {
     sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
     env_.prepare(sampleRate_);
+    filtEnv_.prepare(sampleRate_);
+    auxEnv_.prepare(sampleRate_);
+    lfo1_.prepare(sampleRate_);
+    lfo2_.prepare(sampleRate_);
+    mod_.prepare(sampleRate_);
     filtL_.prepare(sampleRate_);
     filtR_.prepare(sampleRate_);
-    for (int l = 0; l < Lanes; ++l) envPtr_[l] = envBuf_[l];
+    for (int l = 0; l < Lanes; ++l) {
+        envPtr_[l]     = envBuf_[l];
+        modEnvPtrF_[l] = modEnvF_[l];
+        modEnvPtrA_[l] = modEnvA_[l];
+    }
     reset();
     // The filter's own prepare() parks every lane mid-range; push the group's Freq so
     // the two agree before a note is ever started.
@@ -40,11 +71,19 @@ void VoiceGroup<Lanes>::prepare(double sampleRate) noexcept {
 template <int Lanes>
 void VoiceGroup<Lanes>::reset() noexcept {
     for (int l = 0; l < Lanes; ++l) {
-        envPtr_[l] = envBuf_[l];
+        envPtr_[l]     = envBuf_[l];
+        modEnvPtrF_[l] = modEnvF_[l];
+        modEnvPtrA_[l] = modEnvA_[l];
         kill(l);
     }
     filtL_.reset();
     filtR_.reset();
+    filtEnv_.reset();
+    auxEnv_.reset();
+    lfo1_.reset();
+    lfo2_.reset();
+    mod_.reset();
+    anyModulated_ = false;
     filterFaults_ = 0;
 }
 
@@ -99,6 +138,23 @@ void VoiceGroup<Lanes>::retire(int lane) noexcept {
     laneModel_[lane] = 0;
     filtL_.resetLane(lane);
     filtR_.resetLane(lane);
+
+    // The modulation sources leave with the voice. A reused lane must not inherit the previous
+    // note's envelope level or cord list, or its first block is modulated by a note that ended.
+    program_[lane] = nullptr;
+    filtEnv_.kill(lane);
+    auxEnv_.kill(lane);
+    mod_.clear(lane);
+    baseInc_[lane]    = 0;
+    baseFreq01_[lane] = filterFreq01_;
+    baseGain_[lane]   = 0.0f;
+    basePan_[lane]    = 0.0f;
+    laneFreq01_[lane] = filterFreq01_;
+    baseLfoIndex_[0][lane] = 0.0f;
+    baseLfoIndex_[1][lane] = 0.0f;
+
+    anyModulated_ = false;
+    for (int l = 0; l < Lanes; ++l) anyModulated_ = anyModulated_ || program_[l] != nullptr;
 }
 
 template <int Lanes>
@@ -115,6 +171,7 @@ void VoiceGroup<Lanes>::start(int lane, const SampleRef* sample, std::uint8_t ro
     retire(lane);
     wraps_[lane] = 0;
     active_[lane] = true;
+    noteNumber_[lane] = note;
 
     // THE FILTER LATCHES HERE. Model, Q and the Freq the voice starts from are fixed
     // for this note; only Freq moves afterwards. Both banks get the same call, so the
@@ -130,6 +187,10 @@ void VoiceGroup<Lanes>::start(int lane, const SampleRef* sample, std::uint8_t ro
     if (velocityGain < 0.0f) velocityGain = 0.0f;
     gainL_[lane] = velocityGain;
     gainR_[lane] = velocityGain;
+    baseGain_[lane]   = velocityGain;
+    basePan_[lane]    = 0.0f;
+    baseFreq01_[lane] = filterFreq01_;
+    laneFreq01_[lane] = filterFreq01_;
 
     // A missing or malformed sample is a live, silent voice — never a skipped
     // note-on, or the matching note-off has nothing to release (docs/11).
@@ -168,8 +229,134 @@ void VoiceGroup<Lanes>::start(int lane, const SampleRef* sample, std::uint8_t ro
     phase_[lane] = 0;
     inc_[lane]   = static_cast<std::uint64_t>(ratio * kPhaseOne + 0.5);
     if (inc_[lane] == 0) inc_[lane] = 1;                   // never stall a voice
+    baseInc_[lane] = inc_[lane];
 
     env_.noteOn(lane, envShape);
+}
+
+// ---------------------------------------------------------------------------
+// A note with the preset's own modulation
+// ---------------------------------------------------------------------------
+template <int Lanes>
+void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::uint8_t rootKey,
+                                       std::uint8_t note, std::uint8_t velocity, float extraGain,
+                                       const LayerProgram* program,
+                                       const EnvShape& fallbackEnv) noexcept {
+    if (lane < 0 || lane >= Lanes) return;
+
+    if (program == nullptr || !program->valid) {
+        // No parsed parameters for this layer: play it the way the engine played everything
+        // before this existed. A bank whose parameter chunks did not read must still play.
+        start(lane, sample, rootKey, note, extraGain, fallbackEnv);
+        return;
+    }
+
+    // THE Q AND THE TYPE THE PRESET ASKS FOR, latched by `start()` below for this note only.
+    // Freq is set here as the lane's baseline and is the one axis modulation may move.
+    const int   savedType = filterType_;
+    const float savedQ    = filterQ01_;
+    const float savedFreq = filterFreq01_;
+
+    // ADR 0003 part 1: the stored type code is carried, not reinterpreted. `filterTypeForCode`
+    // answers a model index of 0 for every code but bypass, so until the mapping is closed against
+    // a unit a preset's layer plays unfiltered rather than through a guessed filter. That is the
+    // conservative failure and it is deliberate.
+    const FilterTypeInfo type = filterTypeForCode(program->filterTypeCode);
+    filterType_   = type.modelIndex;
+    filterQ01_    = program->filterQ01;
+    filterFreq01_ = program->filterFreq01;
+
+    // The amplitude envelope is the preset's volume envelope; the layer's own volume and the
+    // engine's headroom multiply into the gain.
+    const float layerGain = dbToGain(program->volumeDb);
+    start(lane, sample, rootKey, note, extraGain * layerGain,
+          program->hasVolumeEnvelope ? program->env[static_cast<int>(ProgramEnv::Volume)]
+                                     : fallbackEnv);
+    velocity01_[lane] = static_cast<float>(velocity) * (1.0f / 127.0f);
+
+    filterType_   = savedType;
+    filterQ01_    = savedQ;
+    filterFreq01_ = savedFreq;
+
+    // `start()` set the lane's baselines from the engine-wide Freq; correct them to the preset's.
+    baseFreq01_[lane] = program->filterFreq01;
+    laneFreq01_[lane] = program->filterFreq01;
+    basePan_[lane]    = static_cast<float>(program->pan);
+
+    // Pitch: transpose shifts the keyboard assignment without resampling, so it is already in the
+    // note `VoiceEngine` passed; coarse and fine DO resample and multiply the increment.
+    const double detune = static_cast<double>(program->coarseTuneSemis)
+                        + static_cast<double>(program->fineTuneCents) / 100.0;
+    if (detune != 0.0 && baseInc_[lane] != 0) {
+        double ratio = std::exp2(detune / 12.0);
+        if (!(ratio > 0.0)) ratio = 1.0;
+        double scaled = static_cast<double>(baseInc_[lane]) * ratio;
+        const double ceiling = kMaxPlaybackRatio * kPhaseOne;
+        if (scaled > ceiling) scaled = ceiling;
+        baseInc_[lane] = static_cast<std::uint64_t>(scaled + 0.5);
+        if (baseInc_[lane] == 0) baseInc_[lane] = 1;
+        inc_[lane] = baseInc_[lane];
+    }
+
+    // The two modulation envelopes start with the voice.
+    filtEnv_.noteOn(lane, program->env[static_cast<int>(ProgramEnv::Filter)]);
+    auxEnv_.noteOn(lane, program->env[static_cast<int>(ProgramEnv::Auxiliary)]);
+    lfo1_.noteOn(lane, program->lfo[0]);
+    lfo2_.noteOn(lane, program->lfo[1]);
+    baseLfoIndex_[0][lane] = lfoIndexFromRate(program->lfo[0].rateHz);
+    baseLfoIndex_[1][lane] = lfoIndexFromRate(program->lfo[1].rateHz);
+
+    program_[lane] = program;
+    anyModulated_  = true;
+
+    applyNoteOnModulation(lane, *program);
+}
+
+template <int Lanes>
+void VoiceGroup<Lanes>::applyNoteOnModulation(int lane, const LayerProgram& program) noexcept {
+    // The note-on sources, sampled now and held for the voice's life: "Note-on modulation
+    // sources, such as key, velocity and gate output a single value at note-on time."
+    mod_.clear(lane);
+    mod_.setPolarityGroup(lane, ModSource::KeyPlus,
+                          static_cast<float>(noteNumber_[lane]) * (1.0f / 127.0f));
+    mod_.setPolarityGroup(lane, ModSource::VelocityPlus, velocity01_[lane]);
+    mod_.setSource(lane, ModSource::Gate, 1.0f);
+
+    // The envelopes and LFOs are at their starting values, which is what a cord from one of them
+    // into a latched destination sees. That is the hardware's behaviour too: a filter envelope
+    // patched to Filter Resonance sets the resonance from its level at note-on and no later.
+    mod_.setPolarityGroup(lane, ModSource::VolEnvPlus, env_.level(lane));
+    mod_.setPolarityGroup(lane, ModSource::FilEnvPlus, filtEnv_.level(lane));
+    mod_.setPolarityGroup(lane, ModSource::AuxEnvPlus, auxEnv_.level(lane));
+    mod_.setBipolarGroup(lane, ModSource::Lfo1Plus, lfo1_.value(lane));
+    mod_.setBipolarGroup(lane, ModSource::Lfo2Plus, lfo2_.value(lane));
+
+    mod_.noteOn(lane, program.cords);
+
+    // FILTER RESONANCE IS THE LATCH. It is summed once, here, into the Q the filter already took
+    // at `start()`, and `updateModulation` can never reach it because it writes only the live
+    // half of the matrix. Re-latching the filter with the modulated Q is the one place the
+    // note-on value is consumed.
+    const float resMod = mod_.latchedValue(lane, ModDest::FilterRes);
+    if (resMod != 0.0f && laneModel_[lane] > 0) {
+        const float q = clampf(program.filterQ01 + resMod * modscale::kFilterResSpanAtFullScale,
+                               0.0f, 1.0f);
+        filtL_.noteOn(lane, laneModel_[lane], q, baseFreq01_[lane]);
+        filtR_.noteOn(lane, laneModel_[lane], q, baseFreq01_[lane]);
+    }
+
+    // SAMPLE START is the other note-on destination the manual marks. The offset is in the
+    // manual's 0..127 Sound Start Offset units; the record's own start offset field is not yet
+    // decoded (docs/12 §8), so this is the only way a preset can move it, and it moves the phase
+    // the voice begins at.
+    const float startMod = mod_.latchedValue(lane, ModDest::SampleStart);
+    if (startMod > 0.0f && frames_[lane] > 0) {
+        const double frac = static_cast<double>(startMod * modscale::kSampleStartUnitsAtFullScale)
+                          / 127.0;
+        const double offset = frac * static_cast<double>(frames_[lane]);
+        if (offset > 0.0 && offset < static_cast<double>(frames_[lane]))
+            phase_[lane] = static_cast<std::uint64_t>(offset) << 32;
+    }
 }
 
 template <int Lanes>
@@ -371,8 +558,106 @@ void VoiceGroup<Lanes>::guardFinite(int len) noexcept {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// The modulation update. Once per chunk == once per filter control block.
+// ---------------------------------------------------------------------------
+template <int Lanes>
+void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
+    // Advance the sources. The two modulation envelopes and the amplitude envelope all run
+    // `EnvelopeBank<Lanes>::process`, which vectorises across lanes; the LFOs advance by the
+    // chunk length in one step each. Only the value at the chunk boundary is read, because the
+    // matrix runs per block.
+    filtEnv_.process(modEnvPtrF_, len);
+    auxEnv_.process(modEnvPtrA_, len);
+    lfo1_.advance(len);
+    lfo2_.advance(len);
+
+    for (int l = 0; l < Lanes; ++l) {
+        if (program_[l] == nullptr) continue;
+        // The amplitude envelope's level is read from its own buffer, which `renderChunk` fills
+        // after this returns; `env_.level()` is still last block's value at this point, which is
+        // the correct one-block-latency reading for a control signal and is what the hardware's
+        // own block-rate matrix does.
+        mod_.setPolarityGroup(l, ModSource::VolEnvPlus, env_.level(l));
+        mod_.setPolarityGroup(l, ModSource::FilEnvPlus, filtEnv_.level(l));
+        mod_.setPolarityGroup(l, ModSource::AuxEnvPlus, auxEnv_.level(l));
+        mod_.setBipolarGroup(l, ModSource::Lfo1Plus, lfo1_.value(l));
+        mod_.setBipolarGroup(l, ModSource::Lfo2Plus, lfo2_.value(l));
+    }
+
+    mod_.updateBlock();
+
+    for (int l = 0; l < Lanes; ++l) {
+        if (program_[l] == nullptr) continue;
+
+        // --- pitch -------------------------------------------------------------------------
+        // `kPitchSemitonesAtFullScale` comes from the manual's own PatchCord Amount Chart; Fine
+        // Pitch is in cents. Guarded, because exp2 is the one transcendental on this path.
+        const float semis = mod_.value(l, ModDest::Pitch) * modscale::kPitchSemitonesAtFullScale
+                          + mod_.value(l, ModDest::FinePitch)
+                                * modscale::kFinePitchCentsAtFullScale * 0.01f;
+        if (semis != 0.0f && baseInc_[l] != 0) {
+            double ratio = std::exp2(static_cast<double>(semis) / 12.0);
+            if (!(ratio > 0.0)) ratio = 1.0;
+            double scaled = static_cast<double>(baseInc_[l]) * ratio;
+            const double ceiling = kMaxPlaybackRatio * kPhaseOne;
+            if (scaled > ceiling) scaled = ceiling;
+            inc_[l] = static_cast<std::uint64_t>(scaled + 0.5);
+            if (inc_[l] == 0) inc_[l] = 1;
+        } else {
+            inc_[l] = baseInc_[l];
+        }
+
+        // --- filter frequency: THE MORPH AXIS, and the one live filter control ---------------
+        const float freqMod = mod_.value(l, ModDest::FilterFreq);
+        const float freq = clampf(baseFreq01_[l] + freqMod * modscale::kFilterFreqSpanAtFullScale,
+                                  0.0f, 1.0f);
+        laneFreq01_[l] = freq;
+        if (laneModel_[l] > 0) {
+            filtL_.setFreq01(l, freq);
+            filtR_.setFreq01(l, freq);
+        }
+
+        // --- amplifier ----------------------------------------------------------------------
+        const float volMod = mod_.value(l, ModDest::AmpVolume);
+        const float panMod = mod_.value(l, ModDest::AmpPan);
+        float gain = baseGain_[l];
+        if (volMod != 0.0f)
+            gain *= dbToGain(clampf(volMod * modscale::kAmpVolumeDbAtFullScale, -96.0f, 10.0f));
+        const float pan = basePan_[l] + panMod * modscale::kAmpPanUnitsAtFullScale;
+        if (pan != 0.0f) {
+            float pl = 1.0f, pr = 1.0f;
+            panGains(pan, pl, pr);
+            // Equal-power pan is 0.707 at centre; scaled back up so a centred voice is unity and
+            // panning costs nothing in level, which is what the hardware's own centre does.
+            gainL_[l] = gain * pl * 1.41421356f;
+            gainR_[l] = gain * pr * 1.41421356f;
+        } else {
+            gainL_[l] = gain;
+            gainR_[l] = gain;
+        }
+
+        // --- LFO rates ------------------------------------------------------------------------
+        // The cord moves the hardware's rate INDEX, not the frequency: the index-to-Hz curve is
+        // exponential, so a fixed amount has to mean a fixed interval at both ends of the range.
+        const float r1 = mod_.value(l, ModDest::Lfo1Rate);
+        if (r1 != 0.0f)
+            lfo1_.setRateHz(l, lfoRateFromIndex(baseLfoIndex_[0][l]
+                                                + r1 * modscale::kLfoRateIndexAtFullScale));
+        const float r2 = mod_.value(l, ModDest::Lfo2Rate);
+        if (r2 != 0.0f)
+            lfo2_.setRateHz(l, lfoRateFromIndex(baseLfoIndex_[1][l]
+                                                + r2 * modscale::kLfoRateIndexAtFullScale));
+    }
+}
+
 template <int Lanes>
 void VoiceGroup<Lanes>::renderChunk(int len) noexcept {
+    // Modulation first: it moves the playback increment, the filter frequency and the lane gains
+    // that the two passes below are about to use. A group with no modulated voice does none of
+    // this and renders exactly as it did before the matrix existed.
+    if (anyModulated_) updateModulation(len);
+
     for (int l = 0; l < Lanes; ++l) {
         if (!active_[l] || silent_[l]) {
             for (int n = 0; n < len; ++n) { srcL_[l][n] = 0.0f; srcR_[l][n] = 0.0f; }

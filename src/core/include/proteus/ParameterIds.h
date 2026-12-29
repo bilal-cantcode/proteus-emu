@@ -22,14 +22,23 @@
 // Value-space rule
 // ---------------------------------------------------------------------------------------------
 // Where the hardware has a field, the parameter uses the HARDWARE's own value space: Freq 0-255,
-// Q 0-127, Pan -64..+63, envelope rates 0-127, cord amounts -128..+127. Where the parameter is
-// ours and has no hardware counterpart (master volume, the 16-part mixer, the effects) it uses
-// musical units: dB, %, ms, BPM.
+// Q 0-127, Pan -64..+63, cord amounts -100..+100. Where the parameter is ours and has no hardware
+// counterpart (master volume, the 16-part mixer, the effects) it uses musical units: dB, %, ms,
+// BPM.
 //
 // This is deliberate. `docs/02-dsp-spec.md` says the envelope rate tables come from the manual
 // and they have not been transcribed yet. If envelope times were parameters in seconds, every
-// saved session would shift the day the real table lands. In the hardware's own 0-127 space the
-// contract cannot move: only the engine's mapping from index to seconds changes.
+// saved session would shift the day the real table lands. Pinned to the hardware's own space the
+// contract cannot move: only the engine's mapping from the stored value to seconds changes.
+//
+// ENVELOPE RATES ARE THE ONE EXCEPTION, AND THEY ARE MEASURED (ADR 0003 part 2). The front panel
+// shows 0..127 and the record stores 0..254 -- but over 282,758 non-zero stage rates in the
+// factory banks only 41.8% land on the 1/127 grid and 63.2% on the 1/254 grid, so **36.8% of
+// factory envelope timings cannot be represented by ANY integer range**. These are Proteus X
+// banks, edited finer than the panel ever exposed, and the record stores a float. The rate
+// parameters are therefore normalised floats in [0,1] -- which is exactly what the file holds --
+// and the 0..127 integer is a DISPLAY convention, `envRateDisplay()` below. Display may round;
+// storage must not. `kStateVersion` 2 migrates the old integers.
 //
 // ---------------------------------------------------------------------------------------------
 // Note-on latching
@@ -303,25 +312,25 @@ inline constexpr Spec kLayerSpecs[] = {
     { "filter", "freq",   "Filter Freq",  Scope::Layer, Type::Float,    0.0f,  255.0f,255.0f, kLinear, Unit::Raw,       Latch::Smooth, "Filter",    "THE MORPH AXIS. The hardware has no separate morph control: Freq drives both the morph position and the frequency shift, differently per type. Verified in both manuals; see docs/05-zplane-research.md." },
     { "filter", "q",      "Filter Q (note-on)", Scope::Layer, Type::Float, 0.0f, 127.0f, 0.0f, kLinear, Unit::Raw,     Latch::NoteOn, "Filter",    "LATCHED AT NOTE-ON, as the hardware does. Stated twice in both manuals and confirmed by the modulation destination list. Automate it freely between notes; it takes effect at the next note-on and is never smoothed. The label carries the warning because a generic host UI shows nothing else." },
 
-    { "volenv",  "attack",  "Vol Attack",  Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "Hardware rate index. The index-to-seconds table comes from the manual and is not transcribed yet; see docs/02-dsp-spec.md." },
-    { "volenv",  "hold",    "Vol Hold",    Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "" },
-    { "volenv",  "decay",   "Vol Decay",   Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "" },
+    { "volenv",  "attack",  "Vol Attack",  Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "Normalised stage rate, as the record stores it; shown as 0..127. ADR 0003: no integer range holds 36.8% of factory rates. The rate-to-seconds curve comes from the manual and is not transcribed yet; see docs/02-dsp-spec.md." },
+    { "volenv",  "hold",    "Vol Hold",    Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "" },
+    { "volenv",  "decay",   "Vol Decay",   Scope::Layer, Type::Float, 0.0f, 1.0f, 0.503937f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "" },
     { "volenv",  "sustain", "Vol Sustain", Scope::Layer, Type::Int, 0.0f, 127.0f, 127.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "A level, not a rate." },
-    { "volenv",  "release", "Vol Release", Scope::Layer, Type::Int, 0.0f, 127.0f,  32.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env R",     "" },
+    { "volenv",  "release", "Vol Release", Scope::Layer, Type::Float, 0.0f, 1.0f, 0.251969f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env R",     "" },
 
-    { "filtenv", "attack",  "Filt Attack", Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
-    { "filtenv", "hold",    "Filt Hold",   Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
-    { "filtenv", "decay",   "Filt Decay",  Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
+    { "filtenv", "attack",  "Filt Attack", Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
+    { "filtenv", "hold",    "Filt Hold",   Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
+    { "filtenv", "decay",   "Filt Decay",  Scope::Layer, Type::Float, 0.0f, 1.0f, 0.503937f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
     { "filtenv", "sustain", "Filt Sustain",Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
-    { "filtenv", "release", "Filt Release",Scope::Layer, Type::Int, 0.0f, 127.0f,  32.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env R",     "" },
-    { "filtenv", "amount",  "Filt Env Amt",Scope::Layer, Type::Int,-128.0f,127.0f,  0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env R",     "Hardware cord amount range. Drives Filter Freq, which is the morph axis, so a large amount sweeps the morph." },
+    { "filtenv", "release", "Filt Release",Scope::Layer, Type::Float, 0.0f, 1.0f, 0.251969f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env R",     "" },
+    { "filtenv", "amount",  "Filt Env Amt",Scope::Layer, Type::Int,-100.0f,100.0f,  0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env R",     "Cord amount, +-100 (ADR 0003 part 3: measured max |amount| is exactly 100.0000 over 3,864,764 corpus cords, and the manual's PatchCord screen shows +-100). Drives Filter Freq, which is the morph axis, so a large amount sweeps the morph." },
 
-    { "auxenv",  "attack",  "Aux Attack",  Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
-    { "auxenv",  "hold",    "Aux Hold",    Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
-    { "auxenv",  "decay",   "Aux Decay",   Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
+    { "auxenv",  "attack",  "Aux Attack",  Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
+    { "auxenv",  "hold",    "Aux Hold",    Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
+    { "auxenv",  "decay",   "Aux Decay",   Scope::Layer, Type::Float, 0.0f, 1.0f, 0.503937f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
     { "auxenv",  "sustain", "Aux Sustain", Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
-    { "auxenv",  "release", "Aux Release", Scope::Layer, Type::Int, 0.0f, 127.0f,  32.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "" },
-    { "auxenv",  "amount",  "Aux Env Amt", Scope::Layer, Type::Int,-128.0f,127.0f,  0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "Routed through the matrix, not hard-wired." },
+    { "auxenv",  "release", "Aux Release", Scope::Layer, Type::Float, 0.0f, 1.0f, 0.251969f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "" },
+    { "auxenv",  "amount",  "Aux Env Amt", Scope::Layer, Type::Int,-100.0f,100.0f,  0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "Cord amount, +-100 (ADR 0003 part 3). Routed through the matrix, not hard-wired." },
 
     { "lfo1", "rate",      "LFO 1 Rate",      Scope::Layer, Type::Int,    0.0f, 127.0f, 64.0f, kLinear, Unit::Raw,   Latch::Block,  "LFO 1", "" },
     { "lfo1", "shape",     "LFO 1 Shape",     Scope::Layer, Type::Choice, 0.0f,   7.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "LFO 1", "kLfoShapes. Latched because a shape change mid-cycle steps the output. Our decision." },
@@ -340,7 +349,7 @@ inline constexpr std::size_t kNumLayerSpecs = sizeof(kLayerSpecs) / sizeof(kLaye
 inline constexpr Spec kCordSpecs[] = {
     { "cord", "source", "Source", Scope::Cord, Type::Choice,  0.0f,  18.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "Cord", "kModSources. Latched: re-routing under a sounding voice jumps." },
     { "cord", "dest",   "Dest",   Scope::Cord, Type::Choice,  0.0f,  18.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "Cord", "kModDests. A cord whose destination is Filter Res only takes effect at note-on, whatever the source does." },
-    { "cord", "amount", "Amount", Scope::Cord, Type::Int,  -128.0f, 127.0f,  0.0f, kLinear, Unit::Raw,   Latch::Smooth, "Cord", "Hardware amount range." },
+    { "cord", "amount", "Amount", Scope::Cord, Type::Int,  -100.0f, 100.0f,  0.0f, kLinear, Unit::Raw,   Latch::Smooth, "Cord", "Hardware amount range, +-100 (ADR 0003 part 3). Every one of 3,755,844 layer cords and 108,920 preset cords in the corpus is inside it; the annotated -128..+127 was unreachable and cost knob resolution." },
 };
 inline constexpr std::size_t kNumCordSpecs = sizeof(kCordSpecs) / sizeof(kCordSpecs[0]);
 
@@ -483,6 +492,49 @@ inline constexpr int kMacroDefaultCc[kNumMacros] = { 21, 22, 23, 24, 0, 0 };
 /// Plugin state schema version, written into `getStateInformation`. Bump on any schema change;
 /// `setStateInformation` must keep loading every older value (docs/11-live-performance.md: a
 /// session that will not reload is a set that does not happen).
-inline constexpr int kStateVersion = 1;
+inline constexpr int kStateVersion = 2;
+
+/// State schema history, so a migration can be written against something other than memory.
+///   1  the original frozen contract (PR #2).
+///   2  ADR 0003: envelope rate parameters became normalised floats in [0,1] (were Int 0..127),
+///      and every cord-amount parameter became +-100 (was -128..+127). Version 1 values are
+///      converted on load; see `migrateEnvRateFromV1` and `migrateCordAmountFromV1`.
+inline constexpr int kStateVersionEnvRateFloat = 2;
+
+/// The envelope-rate display convention: the integer the hardware's front panel shows for a
+/// normalised stage rate. The panel shows 0..127, the record stores twice that resolution, and
+/// a third of factory values sit between even those steps -- so this ROUNDS and is for display
+/// only. Never store what this returns. (ADR 0003 part 2.)
+[[nodiscard]] inline constexpr int envRateDisplay(float rate01)
+{
+    const float clamped = rate01 < 0.0f ? 0.0f : (rate01 > 1.0f ? 1.0f : rate01);
+    return static_cast<int>(clamped * 127.0f + 0.5f);
+}
+
+/// Inverse of `envRateDisplay`, for a UI that edits the panel integer.
+[[nodiscard]] inline constexpr float envRateFromDisplay(int rate0to127)
+{
+    const int clamped = rate0to127 < 0 ? 0 : (rate0to127 > 127 ? 127 : rate0to127);
+    return static_cast<float>(clamped) / 127.0f;
+}
+
+/// Version 1 stored envelope rates as the panel integer 0..127. Reading one as a [0,1] float
+/// would clamp every value above 1 to "slowest", turning every saved attack into a 160-second
+/// ramp -- silent on stage, which is why this conversion exists rather than a tolerated
+/// mismatch. Values already inside [0,1] are passed through, so a v1 file whose rate happened
+/// to be 0 or 1 survives either reading.
+[[nodiscard]] inline constexpr float migrateEnvRateFromV1(float stored)
+{
+    if (stored <= 1.0f) return stored < 0.0f ? 0.0f : stored;
+    return envRateFromDisplay(static_cast<int>(stored + 0.5f));
+}
+
+/// Version 1 allowed cord amounts in -128..+127. Nothing in the corpus ever used the extra
+/// travel, but a player could have dialled it by hand, so it is clamped rather than rescaled:
+/// rescaling would move every amount they ever set, clamping moves only the unreachable ends.
+[[nodiscard]] inline constexpr float migrateCordAmountFromV1(float stored)
+{
+    return stored < -100.0f ? -100.0f : (stored > 100.0f ? 100.0f : stored);
+}
 
 }  // namespace proteus::params

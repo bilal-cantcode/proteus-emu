@@ -85,6 +85,10 @@
 #include <cstdint>
 
 #include "proteus/Envelope.h"
+#include "proteus/FilterTypeCode.h"
+#include "proteus/LayerProgram.h"
+#include "proteus/Lfo.h"
+#include "proteus/ModMatrix.h"
 #include "proteus/SamplePool.h"
 #include "proteus/ZPlaneFilter.h"
 
@@ -126,6 +130,29 @@ public:
     void start(int lane, const SampleRef* sample, std::uint8_t rootKey,
                std::uint8_t note, float velocityGain, const EnvShape& env) noexcept;
 
+    /// Starts a note from a compiled layer program: the preset's own three envelopes, two LFOs,
+    /// filter, amplifier and patch cords, instead of the engine's single default envelope and the
+    /// player's filter page.
+    ///
+    /// `program` may be null, in which case this is exactly `start()` with the default envelope —
+    /// which is what keeps a bank whose parameters did not parse playable.
+    ///
+    /// `velocity` is the raw MIDI 1..127, because the matrix needs the controller reading and not
+    /// only the gain it implies. `extraGain` is the engine's own headroom and crossfade factor;
+    /// the layer's own volume comes from the program.
+    ///
+    /// THE FILTER LATCH STILL HAPPENS HERE, and now it latches the preset's Q rather than the
+    /// page's: type, Q and the starting Freq are fixed for the note and only Freq moves after.
+    void startModulated(int lane, const SampleRef* sample, std::uint8_t rootKey,
+                        std::uint8_t note, std::uint8_t velocity, float extraGain,
+                        const LayerProgram* program, const EnvShape& fallbackEnv) noexcept;
+
+    /// The program `lane` started with, or null for a lane started through `start()`.
+    [[nodiscard]] const LayerProgram* program(int lane) const noexcept { return program_[lane]; }
+
+    /// The matrix, for tests and for the UI's cord page. Not for the audio path.
+    [[nodiscard]] const ModMatrix<Lanes>& modMatrix() const noexcept { return mod_; }
+
     // --- the voice filter ---------------------------------------------------
     //
     // MODEL AND Q ARE LATCHED AT NOTE-ON; FREQ IS THE ONLY LIVE AXIS. That split is
@@ -159,6 +186,17 @@ public:
     bool  active(int lane)   const noexcept { return active_[lane]; }
     bool  released(int lane) const noexcept { return env_.released(lane); }
     float level(int lane)    const noexcept { return env_.level(lane); }
+    /// The two modulation envelopes' current levels, for tests and telemetry.
+    float filterEnvLevel(int lane) const noexcept { return filtEnv_.level(lane); }
+    float auxEnvLevel(int lane)    const noexcept { return auxEnv_.level(lane); }
+    float lfoValue(int which, int lane) const noexcept {
+        return which == 0 ? lfo1_.value(lane) : lfo2_.value(lane);
+    }
+    /// The per-lane values modulation last produced. `laneFreq01` is what the filter is actually
+    /// tracking, which is the base Freq plus every cord into Filter Freq.
+    float laneFreq01(int lane) const noexcept { return laneFreq01_[lane]; }
+    float laneGainL(int lane)  const noexcept { return gainL_[lane]; }
+    float laneGainR(int lane)  const noexcept { return gainR_[lane]; }
     EnvStage stage(int lane) const noexcept { return env_.stage(lane); }
     bool  anyActive() const noexcept;
 
@@ -177,6 +215,12 @@ public:
 
 private:
     void renderChunk(int len) noexcept;
+    /// Advances every modulation source, re-evaluates the matrix and pushes the result into the
+    /// playback state. Once per chunk, which is once per 32 samples and once per filter control
+    /// block; see ModMatrix.h for why there is no per-sample path.
+    void updateModulation(int len) noexcept;
+    /// Applies one lane's note-on-latched destinations while the voice is being started.
+    void applyNoteOnModulation(int lane, const LayerProgram& program) noexcept;
     /// Runs the filter over the chunk pass 1 just produced. Returns with srcL_/srcR_
     /// holding the filtered block for every filtered lane and the untouched block for
     /// every bypassed one.
@@ -220,6 +264,35 @@ private:
     ZPlaneVoiceFilter<Lanes> filtL_{};
     ZPlaneVoiceFilter<Lanes> filtR_{};
 
+    // --- modulation ---------------------------------------------------------------------
+    //
+    // Lane-interleaved like everything else. The two extra envelope banks are the FILTER and
+    // AUXILIARY envelopes, which exist only as modulation sources: the hardware has three
+    // six-stage generators per layer and only the first drives the DCA.
+    ModMatrix<Lanes>    mod_{};
+    EnvelopeBank<Lanes> filtEnv_{};
+    EnvelopeBank<Lanes> auxEnv_{};
+    LfoBank<Lanes>      lfo1_{};
+    LfoBank<Lanes>      lfo2_{};
+
+    const LayerProgram* program_[Lanes]{};
+    /// The note and velocity the lane started with, kept because the matrix needs the controller
+    /// readings themselves and not only the gain they implied.
+    std::uint8_t noteNumber_[Lanes]{};
+    float        velocity01_[Lanes]{};
+    /// Set while any lane has a program, so a group of unmodulated voices does no matrix work at
+    /// all and behaves bit-for-bit as it did before this existed.
+    bool  anyModulated_ = false;
+
+    // The unmodulated values a lane started from. Modulation is an offset from these, recomputed
+    // every block, so a cord that returns to zero returns the voice exactly to the preset.
+    std::uint64_t baseInc_[Lanes]{};
+    float baseFreq01_[Lanes]{};
+    float baseGain_[Lanes]{};
+    float basePan_[Lanes]{};
+    float baseLfoIndex_[2][Lanes]{};
+    float laneFreq01_[Lanes]{};
+
     int   filterType_   = 0;      ///< what the next note-on latches; 0 == no filter
     float filterQ01_    = 0.0f;   ///< ditto
     float filterFreq01_ = 1.0f;   ///< live; 1.0 == wide open, the parameter's default
@@ -242,6 +315,14 @@ private:
     /// pointer stores against 32 samples of 12-pole filtering.
     float* filtPtrL_[Lanes]{};
     float* filtPtrR_[Lanes]{};
+    /// The two modulation envelopes write per-sample buffers like the amplitude envelope does —
+    /// `EnvelopeBank` has one `process()` and reusing it is cheaper and better tested than adding
+    /// a level-only path. Only the last sample of each chunk is read, because the matrix runs per
+    /// block.
+    float modEnvF_[Lanes][kChunk]{};
+    float modEnvA_[Lanes][kChunk]{};
+    float* modEnvPtrF_[Lanes]{};
+    float* modEnvPtrA_[Lanes]{};
 };
 
 extern template class VoiceGroup<1>;

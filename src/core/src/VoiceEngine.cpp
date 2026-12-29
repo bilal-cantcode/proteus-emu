@@ -123,11 +123,13 @@ int VoiceEngine::chooseVictim() const noexcept {
 }
 
 void VoiceEngine::startVoice(int voice, const SampleRef* sample, std::uint8_t rootKey,
-                             std::uint8_t note, float gain) noexcept {
+                             std::uint8_t note, std::uint8_t velocity, float gain,
+                             const LayerProgram* program) noexcept {
     note_[voice]  = note;
     order_[voice] = nextOrder_++;
     pending_[voice] = Pending{};
-    group(voice).start(laneOf(voice), sample, rootKey, note, gain, defaultEnv_);
+    group(voice).startModulated(laneOf(voice), sample, rootKey, note, velocity, gain, program,
+                                defaultEnv_);
 }
 
 void VoiceEngine::launchPending() noexcept {
@@ -139,7 +141,8 @@ void VoiceEngine::launchPending() noexcept {
         pending_[v] = Pending{};
         note_[v]  = p.note;
         order_[v] = nextOrder_++;
-        group(v).start(laneOf(v), p.sample, p.rootKey, p.note, p.gain, p.env);
+        group(v).startModulated(laneOf(v), p.sample, p.rootKey, p.note, p.velocity, p.gain,
+                                p.program, p.env);
     }
 }
 
@@ -175,9 +178,16 @@ void VoiceEngine::noteOn(std::uint8_t note, std::uint8_t velocity) noexcept {
             // zone.sample may be null — a dangling or missing id. That is normal
             // data in this corpus and still takes a voice, so the note-off has
             // something to release (docs/11, Bank.h).
+            // The layer's compiled program: its three envelopes, two LFOs, filter, amplifier
+            // and patch cords. Resolved once at load by `Bank`; the audio thread copies the
+            // pointer and nothing else. Null when the preset's parameter chunks did not read,
+            // which `startModulated` handles by playing the zone the old way.
+            const LayerProgram* program = bank.layerProgram(sel->firstLayer + li);
+            if (program != nullptr && !program->valid) program = nullptr;
+
             int voice = allocateVoice();
             if (voice >= 0) {
-                startVoice(voice, zone.sample, zone.rootKey, note, gain);
+                startVoice(voice, zone.sample, zone.rootKey, note, velocity, gain, program);
             } else {
                 voice = chooseVictim();
                 if (pending_[voice].valid) ++dropped_;
@@ -185,12 +195,14 @@ void VoiceEngine::noteOn(std::uint8_t note, std::uint8_t velocity) noexcept {
                 // Fade the victim, park the new note, start it when the fade ends.
                 group(voice).fadeOut(laneOf(voice), kStealFadeSeconds);
                 Pending& p = pending_[voice];
-                p.sample  = zone.sample;
-                p.env     = defaultEnv_;
-                p.rootKey = zone.rootKey;
-                p.note    = note;
-                p.gain    = gain;
-                p.valid   = true;
+                p.sample   = zone.sample;
+                p.env      = defaultEnv_;
+                p.rootKey  = zone.rootKey;
+                p.note     = note;
+                p.velocity = velocity;
+                p.gain     = gain;
+                p.program  = program;
+                p.valid    = true;
             }
             ++started;
         }
