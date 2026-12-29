@@ -1,23 +1,355 @@
 # Parameter contract (FROZEN — changes need an ADR)
 
-Every automatable value is an APVTS parameter with a **stable string ID**. IDs are the public
-contract: once a user saves a project, changing an ID silently breaks their session. Renaming a
-*label* is free; renaming an *ID* is a breaking change and needs an ADR plus a migration.
+<!-- GENERATED FILE. Do not edit by hand.
+     Source: src/core/include/proteus/ParameterIds.h
+     Regenerate: cmake --build build --target paramdoc && ./build/tools/paramdoc/paramdoc > docs/01-parameters.md -->
 
-Single source of truth: `src/core/include/proteus/ParameterIds.h` (TODO engineer-core, Phase 1).
-This document is generated from it — never edit by hand.
+Every automatable value is an APVTS parameter with a **stable string ID**. IDs are the
+public contract: once a player has saved a set, changing an ID silently empties that
+automation lane and there is no way to tell them. Renaming a *label* is free; renaming an
+*ID* is a breaking change and needs an ADR plus a state migration.
 
-Naming: `part<N>_<section>_<control>`, lower snake case.
-e.g. `part1_filter_cutoff`, `part1_filtenv_attack`, `global_master_volume`, `rt_knob_1`.
+Single source of truth: `src/core/include/proteus/ParameterIds.h`. This document is
+generated from it. `tools/paramdoc --check` fails CI if the two disagree.
 
-Grouping (hosts show these as pages, which is what makes generic-Pi hosts usable):
-`Global`, `Part N`, `Part N / Layer M`, `Sequencer`, `FX`.
+## Naming
 
-| Group | ID pattern | Range | Default | Notes |
-|---|---|---|---|---|
-| TODO Phase 1 | | | | fill before any UI work |
+`<scope>_<section>_<control>`, lower snake case.
 
-Rules:
-- Ranges and skews are defined once, here, and used by both the UI and the engine.
-- Anything the front-panel macros touch must exist as a parameter.
-- Plugin state version is written into `getStateInformation`; bump it on any schema change.
+| Scope | Shape | Example |
+|---|---|---|
+| Global | `global_<section>_<control>` | `global_master_volume` |
+| FX | `fx_<section>_<control>` | `fx_reverb_mix` |
+| Sequencer | `seq_<section>_<control>` | `seq_arp_mode` |
+| Part N | `part<N>_<section>_<control>` | `part3_mix_level` |
+| Part N / Layer M | `part<N>_l<M>_<section>_<control>` | `part1_l2_filter_freq` |
+| Patch cord K | `part<N>_l<M>_cord<KK>_<control>` | `part1_l2_cord07_amount` |
+| Macro K | `rt_knob<K>_<control>` | `rt_knob4_value` |
+
+The layer and cord infixes extend the original three-part scheme, which predates the
+decision to expose four layers per part. The extension is additive: no ID shape that was
+already published changes.
+
+## Value spaces
+
+Where the hardware has a field, the parameter uses the **hardware's own value space**:
+Freq 0-255, Q 0-127, Pan -64..+63, envelope rates 0-127, cord amounts -128..+127. Where
+the parameter is ours and has no hardware counterpart — master volume, the 16-part mixer,
+the effects — it uses musical units.
+
+This is deliberate. `docs/02-dsp-spec.md` says the envelope rate tables come from the
+manual and they are not transcribed yet. If envelope times were parameters in seconds,
+every saved session would shift on the day the real table lands. In the hardware's 0-127
+space the contract cannot move: only the engine's index-to-seconds mapping changes.
+
+## Modulation column
+
+| Value | Meaning |
+|---|---|
+| `smooth` | continuous, smoothed per block by the engine |
+| `block` | re-read once per control block, not interpolated |
+| `note-on` | **sampled when a voice starts and held for that voice's life** |
+
+`note-on` does not mean the host cannot automate it. A player changing Q between notes is
+a real and useful thing to do, and the hardware allows it. It means the value must not be
+smoothed or re-read per sample.
+
+**Filter Q is latched because the hardware latches it.** Stated twice in both manuals and
+confirmed by the modulation destination list, where `FiltFreq` is live and `FiltRes` is
+marked note-on (`docs/05-zplane-research.md`). If our Q were continuously modulatable we
+would be more modulatable than the machine, and wrong in a way nobody could diagnose from
+the sound. Its label carries the warning because a generic host UI shows nothing else.
+
+Filter type, LFO shape and the sample index are latched for a weaker reason: they
+re-initialise state, so changing them under a sounding voice is a discontinuity. That is
+an engineering decision where the manual is silent, and is marked as such in the header.
+
+## Grouping
+
+Hosts render `AudioProcessorParameterGroup` as pages, and that is what makes a generic
+Linux or Raspberry Pi host usable with no plugin window open at all. Groups are kept to
+**four parameters**, so one group is one page of four rotary encoders.
+
+The AHDSR envelopes are the deliberate exception in spirit: an envelope is one object to
+a player, so each is split A/H/D/S + R rather than cut at an arbitrary boundary. That
+gives a page of four and a page of one or two, and never splits attack from decay.
+
+## Counts
+
+| Scope | Instances | Parameters each | Total |
+|---|---|---|---|
+| Global | 1 | 6 | 6 |
+| FX | 1 | 12 | 12 |
+| Sequencer | 1 | 11 | 11 |
+| Part | 16 | 8 | 128 |
+| Layer | 4 | 35 | 140 |
+| Patch cord | 96 | 3 | 288 |
+| Macro | 6 | 2 | 12 |
+| **Total** | | | **597** |
+
+All 16 parts have a mixer strip. Only **part 1** currently exposes the per-layer deep edit. Giving all 16 parts the full set would be 6848 parameters, which no host handles gracefully and nobody can navigate on four encoders.
+The IDs already carry the part index, so raising `kDeepEditParts` adds parameters and
+renames nothing.
+
+## Global
+
+| ID | Name | Group | Type | Range | Centre | Default | Modulation |
+|---|---|---|---|---|---|---|---|
+| `global_master_volume` | Master Volume | Master | float | -60 .. 6 dB | centre -12 dB | 0 dB | smooth |
+| `global_master_tune` | Master Tune | Master | float | -100 .. 100 ct | linear | 0 ct | block |
+| `global_master_transpose` | Master Transpose | Master | int | -24 .. 24 st | - | 0 st | note-on |
+| `global_engine_voice_limit` | Voice Limit | Engine | int | 16 .. 64 | - | 32 | block |
+| `global_engine_midi_mode` | MIDI Mode | Engine | choice | 0..2 (3 options) | - | 0 | block |
+| `global_engine_velocity_curve` | Velocity Curve | Engine | choice | 0..4 (5 options) | - | 0 | note-on |
+
+## FX
+
+| ID | Name | Group | Type | Range | Centre | Default | Modulation |
+|---|---|---|---|---|---|---|---|
+| `fx_reverb_mix` | Reverb Mix | Reverb | float | 0 .. 100 % | linear | 18 % | smooth |
+| `fx_reverb_time` | Reverb Time | Reverb | float | 0.2 .. 20 s | centre 2 s | 2.2 s | block |
+| `fx_reverb_damping` | Reverb Damping | Reverb | float | 0 .. 100 % | linear | 40 % | block |
+| `fx_reverb_predelay` | Reverb Pre-Delay | Reverb | float | 0 .. 250 ms | centre 40 ms | 18 ms | block |
+| `fx_delay_mix` | Delay Mix | Delay | float | 0 .. 100 % | linear | 0 % | smooth |
+| `fx_delay_time` | Delay Time | Delay | float | 1 .. 2000 ms | centre 300 ms | 375 ms | block |
+| `fx_delay_feedback` | Delay Feedback | Delay | float | 0 .. 95 % | linear | 28 % | smooth |
+| `fx_delay_hf_damp` | Delay HF Damp | Delay | float | 0 .. 100 % | linear | 30 % | block |
+| `fx_chorus_mix` | Chorus Mix | Chorus | float | 0 .. 100 % | linear | 0 % | smooth |
+| `fx_chorus_rate` | Chorus Rate | Chorus | float | 0.02 .. 10 Hz | centre 0.5 Hz | 0.45 Hz | smooth |
+| `fx_chorus_depth` | Chorus Depth | Chorus | float | 0 .. 100 % | linear | 35 % | smooth |
+| `fx_chorus_feedback` | Chorus Feedback | Chorus | float | -95 .. 95 % | linear | 0 % | smooth |
+
+## Sequencer / arpeggiator — master state
+
+Every parameter here applies to the **whole pattern**, not to a step. The on-disk arp
+record holds exactly four editable fields per step (KEY, VEL, DUR, RPT); `ArpPattern.h`
+states that gate, mode, resolution, octave, sync and pre-delay are master parameters and
+are deliberately absent from that record. Presenting any of them per step would
+misrepresent the format to the player, so the UI labels this row as master state.
+
+| ID | Name | Group | Type | Range | Centre | Default | Modulation |
+|---|---|---|---|---|---|---|---|
+| `seq_arp_mode` | Arp Mode | Arp | choice | 0..7 (8 options) | - | 7 | block |
+| `seq_arp_pattern` | Arp Pattern | Arp | int | 0 .. 603 | - | 0 | block |
+| `seq_arp_octave_range` | Octave Range | Arp | int | 0 .. 3 | - | 0 | block |
+| `seq_arp_resolution` | Resolution | Arp | choice | 0..18 (19 options) | - | 6 | block |
+| `seq_feel_gate` | Note Length | Arp Feel | float | 1 .. 200 % | linear | 50 % | block |
+| `seq_feel_swing` | Swing | Arp Feel | float | 50 .. 75 % | linear | 50 % | block |
+| `seq_feel_hold` | Hold | Arp Feel | bool | off / on | - | off | block |
+| `seq_sync_source` | Sync Source | Arp Sync | choice | 0..1 (2 options) | - | 0 | block |
+| `seq_sync_tempo` | Internal Tempo | Arp Sync | float | 20 .. 300 BPM | linear | 120 BPM | block |
+| `seq_sync_midi_channel` | MIDI Out Channel | Arp Sync | choice | 0..16 (17 options) | - | 1 | block |
+| `seq_sync_route` | Arp Route | Arp Sync | choice | 0..2 (3 options) | - | 2 | block |
+
+### Per-step fields are not parameters
+
+KEY, VEL, DUR and RPT are **pattern data**, not automation. They are saved in the plugin
+state as the original 285-byte SysEx record (which `encodeArp` round-trips byte-for-byte
+across all 4,200 factory files), not as 128 parameters. The pattern *selection* is the parameter: `seq_arp_pattern`.
+
+| Field | Range | Notes |
+|---|---|---|
+| KEY | -48 .. +48 semitones, plus Tie / Rest / Skip / End | An **offset** from each held key, not a note. Polyphony comes from how many keys the player holds; the pattern itself is monophonic. Drawn bipolar around a centre line. |
+| VEL | `ply` (0) or 1..127 | `ply` uses the played velocity. Drawn as a dashed outline, because there is no fixed value to draw. |
+| DUR | 1..19, the 19-entry note-value table | Step **length**, not gate. Gate is master (`seq_feel_gate`). |
+| RPT | 1..32 | Stored on disk as rpt-1. |
+
+Pattern length is set by the **End** step. Steps past it keep their values and render
+dimmed; the declared count at offset 0x0C is unreliable and is ignored.
+
+## Part N — all 16 parts
+
+Shown with N = 1. Every part has the same 8.
+
+| ID | Name | Group | Type | Range | Centre | Default | Modulation |
+|---|---|---|---|---|---|---|---|
+| `part1_mix_level` | Level | Mix | float | -60 .. 6 dB | centre 3 dB | 0 dB | smooth |
+| `part1_mix_pan` | Pan | Mix | int | -64 .. 63 | - | 0 | smooth |
+| `part1_mix_send` | FX Send | Mix | float | 0 .. 100 % | linear | 25 % | smooth |
+| `part1_mix_mute` | Mute | Mix | bool | off / on | - | off | smooth |
+| `part1_setup_solo` | Solo | Setup | bool | off / on | - | off | smooth |
+| `part1_setup_channel` | MIDI Channel | Setup | choice | 0..16 (17 options) | - | 0 | block |
+| `part1_setup_bend_range` | Bend Range | Setup | int | 0 .. 24 st | - | 2 st | block |
+| `part1_setup_transpose` | Transpose | Setup | int | -24 .. 24 st | - | 0 st | note-on |
+
+## Part N / Layer M
+
+Shown with N = 1, M = 1.
+
+| ID | Name | Group | Type | Range | Centre | Default | Modulation |
+|---|---|---|---|---|---|---|---|
+| `part1_l1_sample_index` | Sample | Sample | int | 0 .. 4095 | - | 0 | note-on |
+| `part1_l1_sample_coarse` | Coarse Tune | Sample | int | -36 .. 36 st | - | 0 st | note-on |
+| `part1_l1_sample_fine` | Fine Tune | Sample | int | -50 .. 50 ct | - | 0 ct | block |
+| `part1_l1_sample_delay` | Start Delay | Sample | float | 0 .. 2000 ms | centre 100 ms | 0 ms | note-on |
+| `part1_l1_layer_level` | Layer Level | Layer Mix | int | 0 .. 127 | - | 127 | smooth |
+| `part1_l1_layer_pan` | Layer Pan | Layer Mix | int | -64 .. 63 | - | 0 | smooth |
+| `part1_l1_layer_enable` | Layer On | Layer Mix | bool | off / on | - | on | smooth |
+| `part1_l1_filter_type` | Filter Type | Filter | choice | 0..49 (50 options) | - | 1 | note-on |
+| `part1_l1_filter_freq` | Filter Freq | Filter | float | 0 .. 255 | linear | 255 | smooth |
+| `part1_l1_filter_q` | Filter Q (note-on) | Filter | float | 0 .. 127 | linear | 0 | note-on |
+| `part1_l1_volenv_attack` | Vol Attack | Volume Env AHDS | int | 0 .. 127 | - | 0 | note-on |
+| `part1_l1_volenv_hold` | Vol Hold | Volume Env AHDS | int | 0 .. 127 | - | 0 | note-on |
+| `part1_l1_volenv_decay` | Vol Decay | Volume Env AHDS | int | 0 .. 127 | - | 64 | note-on |
+| `part1_l1_volenv_sustain` | Vol Sustain | Volume Env AHDS | int | 0 .. 127 | - | 127 | note-on |
+| `part1_l1_volenv_release` | Vol Release | Volume Env R | int | 0 .. 127 | - | 32 | note-on |
+| `part1_l1_filtenv_attack` | Filt Attack | Filter Env AHDS | int | 0 .. 127 | - | 0 | note-on |
+| `part1_l1_filtenv_hold` | Filt Hold | Filter Env AHDS | int | 0 .. 127 | - | 0 | note-on |
+| `part1_l1_filtenv_decay` | Filt Decay | Filter Env AHDS | int | 0 .. 127 | - | 64 | note-on |
+| `part1_l1_filtenv_sustain` | Filt Sustain | Filter Env AHDS | int | 0 .. 127 | - | 64 | note-on |
+| `part1_l1_filtenv_release` | Filt Release | Filter Env R | int | 0 .. 127 | - | 32 | note-on |
+| `part1_l1_filtenv_amount` | Filt Env Amt | Filter Env R | int | -128 .. 127 | - | 0 | note-on |
+| `part1_l1_auxenv_attack` | Aux Attack | Aux Env AHDS | int | 0 .. 127 | - | 0 | note-on |
+| `part1_l1_auxenv_hold` | Aux Hold | Aux Env AHDS | int | 0 .. 127 | - | 0 | note-on |
+| `part1_l1_auxenv_decay` | Aux Decay | Aux Env AHDS | int | 0 .. 127 | - | 64 | note-on |
+| `part1_l1_auxenv_sustain` | Aux Sustain | Aux Env AHDS | int | 0 .. 127 | - | 64 | note-on |
+| `part1_l1_auxenv_release` | Aux Release | Aux Env R | int | 0 .. 127 | - | 32 | note-on |
+| `part1_l1_auxenv_amount` | Aux Env Amt | Aux Env R | int | -128 .. 127 | - | 0 | note-on |
+| `part1_l1_lfo1_rate` | LFO 1 Rate | LFO 1 | int | 0 .. 127 | - | 64 | block |
+| `part1_l1_lfo1_shape` | LFO 1 Shape | LFO 1 | choice | 0..7 (8 options) | - | 0 | note-on |
+| `part1_l1_lfo1_delay` | LFO 1 Delay | LFO 1 | int | 0 .. 127 | - | 0 | note-on |
+| `part1_l1_lfo1_variation` | LFO 1 Variation | LFO 1 | int | 0 .. 127 | - | 0 | note-on |
+| `part1_l1_lfo2_rate` | LFO 2 Rate | LFO 2 | int | 0 .. 127 | - | 64 | block |
+| `part1_l1_lfo2_shape` | LFO 2 Shape | LFO 2 | choice | 0..7 (8 options) | - | 0 | note-on |
+| `part1_l1_lfo2_delay` | LFO 2 Delay | LFO 2 | int | 0 .. 127 | - | 0 | note-on |
+| `part1_l1_lfo2_variation` | LFO 2 Variation | LFO 2 | int | 0 .. 127 | - | 0 | note-on |
+
+## Patch cords — 24 per layer
+
+Shown with N = 1, M = 1, K = 1.
+
+| ID | Name | Group | Type | Range | Centre | Default | Modulation |
+|---|---|---|---|---|---|---|---|
+| `part1_l1_cord01_source` | Source | Cord | choice | 0..18 (19 options) | - | 0 | note-on |
+| `part1_l1_cord01_dest` | Dest | Cord | choice | 0..18 (19 options) | - | 0 | note-on |
+| `part1_l1_cord01_amount` | Amount | Cord | int | -128 .. 127 | - | 0 | smooth |
+
+## Macros — 6
+
+Shown with K = 1. A macro has no destination of its own: it appears in the modulation
+source list as `RT Knob N` and the player routes it in the matrix. That is how the
+hardware does it, and it keeps the macro count out of the routing logic.
+
+| ID | Name | Group | Type | Range | Centre | Default | Modulation |
+|---|---|---|---|---|---|---|---|
+| `rt_knob1_value` | Value | Macro | float | 0 .. 127 | linear | 64 | smooth |
+| `rt_knob1_cc` | CC | Macro | int | 0 .. 127 | - | 0 | block |
+
+Default CC numbers: knob 1 = CC 21, knob 2 = CC 22, knob 3 = CC 23, knob 4 = CC 24, knob 5 = unassigned, knob 6 = unassigned. The hardware has four real-time controllers; macros 5 and 6 are ours and start
+unassigned. `docs/03-midi-spec.md` lists the CC map as an open question and asks for the
+controllers to be user-remappable, which `rt_knob<K>_cc` is.
+
+## Choice option lists
+
+Choice parameters are stored by **index**, so these lists are **append-only**. Adding an
+option at the end is safe; inserting or reordering silently rewrites every saved preset.
+
+**Modulation sources** (19, append-only) — incomplete. This is the subset our own documents name; the hardware's full source table is in the XL-7 manual and is not transcribed. The gap is that there are more, not that these are wrong.
+
+0. Off
+1. Velocity
+2. Key Number
+3. Mod Wheel
+4. Pitch Wheel
+5. Channel Pressure
+6. Poly Pressure
+7. RT Knob 1
+8. RT Knob 2
+9. RT Knob 3
+10. RT Knob 4
+11. RT Knob 5
+12. RT Knob 6
+13. LFO 1
+14. LFO 2
+15. Volume Env
+16. Filter Env
+17. Aux Env
+18. Note-On Random
+
+**Modulation destinations** (19, append-only) — incomplete, as the sources. `Filter Res` is the one destination the manual marks note-on, which is the same fact that makes `..._filter_q` latched; the UI marks cord rows pointing at it.
+
+0. Off
+1. Pitch
+2. Volume
+3. Pan
+4. Filter Freq
+5. Filter Res (note-on)
+6. Vol Env Attack
+7. Vol Env Decay
+8. Vol Env Release
+9. Filt Env Attack
+10. Filt Env Decay
+11. Filt Env Release
+12. Aux Env Attack
+13. Aux Env Decay
+14. Aux Env Release
+15. LFO 1 Rate
+16. LFO 2 Rate
+17. Sample Start
+18. FX Send
+
+**LFO shapes** (8, append-only) — a GENERIC set. The manual's own shape table is not transcribed, so these names are ours. Replacing them means appending the missing ones and relabelling, never reordering.
+
+0. Triangle
+1. Sine
+2. Sawtooth
+3. Square
+4. Pulse 33%
+5. Pulse 25%
+6. Random S&H
+7. Random Smooth
+
+**Arp modes** (8, append-only) — `Pattern` plays a factory pattern's key offsets; the others are generated modes.
+
+0. Off
+1. Up
+2. Down
+3. Up/Down
+4. Forward Assign
+5. Backward Assign
+6. Random
+7. Pattern
+
+**Arp route** (3, append-only) — `docs/03-midi-spec.md` asks for this to be decided: both, selectable, is the answer. `Internal + MIDI` is the default because a player who has configured nothing expects to hear the plugin.
+
+0. Internal
+1. MIDI Out
+2. Internal + MIDI
+
+**Sync source** (2, append-only)
+
+0. Host
+1. Internal
+
+**MIDI mode** (3, append-only)
+
+0. Omni
+1. Single
+2. Multi
+
+**Velocity curve** (5, append-only)
+
+0. Linear
+1. Soft
+2. Hard
+3. Compress
+4. Expand
+
+**Arp resolution** and the per-step DUR field share the hardware's 19-entry note-value table. It is not duplicated here: the
+authoritative table, with its tick values and its one open question at index 14, is
+`kArpDurationNames` in `proteus/ArpPattern.h`.
+
+**Filter types**: 50, listed with their pole order, class and build-confidence tier in
+`docs/07-filter-types.md`.
+
+## Rules
+
+- Ranges, skews and defaults are defined once, in the header, and used by both the UI and
+  the engine. Nothing re-derives them.
+- Anything the front-panel macros can reach exists as a parameter.
+- Choice option lists are append-only.
+- Plugin state version is `1`, written into
+  `getStateInformation`. Bump it on any schema change, and keep `setStateInformation`
+  loading every older version: a session that will not reload is a set that does not
+  happen (`docs/11-live-performance.md`).
+- An unknown field in saved state is skipped, never a load failure.
