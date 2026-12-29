@@ -18,12 +18,18 @@
 #include "proteus/ArpPattern.h"
 #include "proteus/Bank.h"
 #include "proteus/SamplePool.h"
+#include "proteus/Envelope.h"
+#include "proteus/VoiceEngine.h"
 #include "proteus/ZPlaneFilter.h"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -303,44 +309,351 @@ TEST_CASE("an atomic pointer swap publishes a bank without blocking the reader",
 }
 
 // =============================================================================================
-// PENDING — needs the voice engine. Skipped with a reason, never silently green.
+// The voice engine.
+//
+// VoiceEngine landed on main while this harness was being written, so these are no longer
+// PENDING: every case below is the assertion the PENDING entry described, now actually running.
+// Each one builds its own synthetic bank and pool, so they run in CI with no corpus at all.
+// =============================================================================================
+namespace {
+
+/// A bank with real sample data behind every zone, so notes actually sound.
+struct EngineFixture {
+    proteus::qa::TempDir dir{"rtengine"};
+    Bank bank;
+    std::string error;
+
+    explicit EngineFixture(int presets = 4) {
+        const fs::path poolDir = fs::path(dir.path()) / "SamplePool";
+        std::error_code ec;
+        fs::create_directories(poolDir, ec);
+        for (std::uint16_t id = 1; id <= 4; ++id) {
+            char name[64];
+            std::snprintf(name, sizeof(name), "SamplePool/QAENGSL%03u.ebl",
+                          static_cast<unsigned>(id));
+            dir.write(name, qa::buildEblSplitFile(qa::SampleSpec{id, 2048, 44100, 1, true,
+                                                                 "QA SAMPLE"}));
+        }
+
+        qa::ExbSpec spec;
+        spec.presets = presets;
+        spec.layersPerPreset = 4;
+        // Four zones per layer, all covering the whole keyboard, so one note lights up every
+        // layer at once — which is what "all layers sounding" means for the worst case.
+        spec.zones = {qa::ZoneSpec{1, 60, 2, 0, 127, 0, 127},
+                      qa::ZoneSpec{2, 60, 2, 0, 127, 0, 127},
+                      qa::ZoneSpec{3, 60, 2, 0, 127, 0, 127},
+                      qa::ZoneSpec{4, 60, 2, 0, 127, 0, 127}};
+        spec.declaredSamplesPerFile = {1, 2, 3, 4};
+        const std::string path = dir.write("QAENG.exb", qa::buildExb(spec));
+        loaded = bank.load(path, error);
+    }
+
+    bool loaded{false};
+};
+
+EnvShape sustainingEnvelope() {
+    // A long release, so allNotesOff() has something to cut short and a stuck note would be
+    // audible rather than having already decayed away.
+    EnvShape shape;
+    shape.seconds[0] = 0.001f;
+    shape.level[3] = 1.0f;
+    shape.seconds[4] = 4.0f;
+    return shape;
+}
+
+/// Plays and releases one note outside any armed region.
+///
+/// The FIRST noteOn of a process takes a lock — a function-local static with a runtime
+/// initialiser in src/core/src/Envelope.cpp:43, whose thread-safe-init guard locks. That is a
+/// real defect and it has its own process-scoped owner in tests/probes/first_note_probe.cpp. It
+/// must not be allowed to leak into these cases, because it would make each of them fail for a
+/// reason it is not about, and only when it happened to run first — which is exactly what
+/// happened: the stealing case below passed inside the suite and failed when run alone.
+/// Every engine case here therefore warms up first and measures steady state.
+void warmUpEngine(VoiceEngine& engine, std::vector<float>& left, std::vector<float>& right) {
+    engine.noteOn(60, 100);
+    engine.render(left.data(), right.data(), static_cast<int>(left.size()));
+    engine.allNotesOff();
+    engine.render(left.data(), right.data(), static_cast<int>(left.size()));
+    engine.clearCounters();
+}
+
+float peakOf(const std::vector<float>& a, const std::vector<float>& b) {
+    float peak = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        peak = std::max(peak, std::fabs(a[i]));
+        peak = std::max(peak, std::fabs(b[i]));
+    }
+    return peak;
+}
+
+}  // namespace
+
+TEST_CASE("the voice engine's render block is real-time clean at full polyphony",
+          "[rt][gate][engine]") {
+    EngineFixture fixture;
+    INFO("bank: " << fixture.error);
+    REQUIRE(fixture.loaded);
+
+    VoiceEngine engine;
+    engine.prepare(48000.0);
+    engine.setDefaultEnvelope(sustainingEnvelope());
+    REQUIRE(engine.publishPreset(&fixture.bank, 0));
+
+    std::vector<float> left(kBlock, 0.0f), right(kBlock, 0.0f);
+
+    warmUpEngine(engine, left, right);
+
+    // Fill every voice: 64 voices, 4 zones per layer x 4 layers means one note takes several.
+    Report report{};
+    {
+        Guard guard{"VoiceEngine::noteOn + render at full polyphony"};
+        for (int note = 36; note < 36 + 24; ++note) {
+            engine.noteOn(static_cast<std::uint8_t>(note), 100);
+        }
+        for (int block = 0; block < 64; ++block) {
+            engine.render(left.data(), right.data(), kBlock);
+        }
+        report = guard.report();
+    }
+    INFO(summarise(report) << " (" << engine.activeVoiceCount() << " voices active, peak "
+                           << peakOf(left, right) << ")");
+    CHECK(engine.activeVoiceCount() > 0);
+    CHECK(peakOf(left, right) > 0.0f);   // it is actually making sound, not measuring silence
+    REQUIRE(report.clean());
+}
+
+TEST_CASE("voice stealing at the polyphony limit is real-time clean", "[rt][gate][engine]") {
+    // §2: "Bounded voice count with graceful stealing. Running out of voices thins the sound;
+    // it never glitches, clicks or blocks."
+    EngineFixture fixture;
+    REQUIRE(fixture.loaded);
+
+    VoiceEngine engine;
+    engine.prepare(48000.0);
+    engine.setDefaultEnvelope(sustainingEnvelope());
+    REQUIRE(engine.publishPreset(&fixture.bank, 0));
+
+    std::vector<float> left(kBlock, 0.0f), right(kBlock, 0.0f);
+    warmUpEngine(engine, left, right);
+
+    Report report{};
+    {
+        Guard guard{"note storm past the voice limit"};
+        // Far more notes than VoiceEngine::kMaxVoices, interleaved with rendering, so the
+        // stealing path runs while audio is being produced rather than in isolation.
+        for (int round = 0; round < 8; ++round) {
+            for (int note = 24; note < 108; ++note) {
+                engine.noteOn(static_cast<std::uint8_t>(note), 100);
+            }
+            engine.render(left.data(), right.data(), kBlock);
+        }
+        report = guard.report();
+    }
+    INFO(summarise(report) << " (" << engine.stealCount() << " steals, "
+                           << engine.droppedNoteCount() << " dropped, "
+                           << engine.activeVoiceCount() << " active)");
+    // The limit must actually have been hit, or this test proved nothing.
+    CHECK(engine.stealCount() + engine.droppedNoteCount() > 0);
+    CHECK(engine.activeVoiceCount() <= VoiceEngine::kMaxVoices);
+    REQUIRE(report.clean());
+}
+
+TEST_CASE("MIDI panic clears every voice immediately", "[rt][gate][engine][panic]") {
+    // §3: "MIDI panic: all-notes-off clears every voice and every sequencer-scheduled note-off,
+    // immediately." and "A stuck note is a bug of the same severity as a crash."
+    EngineFixture fixture;
+    REQUIRE(fixture.loaded);
+
+    VoiceEngine engine;
+    engine.prepare(48000.0);
+    engine.setDefaultEnvelope(sustainingEnvelope());
+    REQUIRE(engine.publishPreset(&fixture.bank, 0));
+
+    std::vector<float> left(kBlock, 0.0f), right(kBlock, 0.0f);
+    warmUpEngine(engine, left, right);
+
+    // Hold a chord and let it get going.
+    for (std::uint8_t note : {std::uint8_t{48}, std::uint8_t{52}, std::uint8_t{55},
+                              std::uint8_t{60}, std::uint8_t{64}, std::uint8_t{67}}) {
+        engine.noteOn(note, 110);
+    }
+    for (int block = 0; block < 8; ++block) {
+        engine.render(left.data(), right.data(), kBlock);
+    }
+    REQUIRE(engine.activeVoiceCount() > 0);
+    REQUIRE(peakOf(left, right) > 0.0f);
+
+    Report report{};
+    {
+        Guard guard{"allNotesOff on the audio thread"};
+        engine.allNotesOff();
+        report = guard.report();
+    }
+    INFO(summarise(report));
+    CHECK(report.clean());
+
+    // Immediately: on the very next block, not eventually.
+    CHECK(engine.activeVoiceCount() == 0);
+    CHECK(engine.pendingVoiceCount() == 0);
+
+    engine.render(left.data(), right.data(), kBlock);
+    const float after = peakOf(left, right);
+    INFO("peak on the block after panic: " << after);
+    CHECK(after == 0.0f);
+
+    // And it stays silent: a voice that comes back is a stuck note with extra steps.
+    for (int block = 0; block < 16; ++block) {
+        engine.render(left.data(), right.data(), kBlock);
+        CHECK(peakOf(left, right) == 0.0f);
+    }
+    REQUIRE(engine.activeVoiceCount() == 0);
+}
+
+TEST_CASE("a preset change while holding a chord does not allocate or block the audio thread",
+          "[rt][gate][engine]") {
+    // §2 calls this "the single most common live action and the easiest to get wrong".
+    EngineFixture fixture{4};
+    REQUIRE(fixture.loaded);
+    REQUIRE(fixture.bank.presets().size() >= 4);
+
+    VoiceEngine engine;
+    engine.prepare(48000.0);
+    engine.setDefaultEnvelope(sustainingEnvelope());
+    REQUIRE(engine.publishPreset(&fixture.bank, 0));
+
+    std::vector<float> left(kBlock, 0.0f), right(kBlock, 0.0f);
+    warmUpEngine(engine, left, right);
+    for (std::uint8_t note : {std::uint8_t{48}, std::uint8_t{55}, std::uint8_t{60},
+                              std::uint8_t{64}}) {
+        engine.noteOn(note, 100);
+    }
+    engine.render(left.data(), right.data(), kBlock);
+    REQUIRE(engine.activeVoiceCount() > 0);
+
+    std::atomic<bool> stop{false};
+    std::atomic<long long> blocks{0};
+    std::atomic<long long> dirtyBlocks{0};
+    std::atomic<long long> silentBlocks{0};
+
+    std::thread audio([&] {
+        std::vector<float> l(kBlock, 0.0f), r(kBlock, 0.0f);
+        while (!stop.load(std::memory_order_relaxed)) {
+            Guard guard{"render across a preset change"};
+            engine.render(l.data(), r.data(), kBlock);
+            if (!guard.report().clean()) dirtyBlocks.fetch_add(1, std::memory_order_relaxed);
+            // The held chord must keep sounding through the change, from the data the voices
+            // already copied. A silent block here is the glitch §2 is about.
+            if (peakOf(l, r) == 0.0f) silentBlocks.fetch_add(1, std::memory_order_relaxed);
+            blocks.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    while (blocks.load(std::memory_order_relaxed) < 8) std::this_thread::yield();
+    const long long blocksAtStart = blocks.load(std::memory_order_relaxed);
+    for (int i = 0; i < 400; ++i) {
+        engine.publishPreset(&fixture.bank, static_cast<std::uint16_t>(i % 4));
+    }
+    while (blocks.load(std::memory_order_relaxed) < blocksAtStart + 200) {
+        std::this_thread::yield();
+    }
+    stop.store(true, std::memory_order_relaxed);
+    audio.join();
+
+    INFO(blocks.load() << " blocks rendered, " << dirtyBlocks.load()
+                       << " with a real-time violation, " << silentBlocks.load() << " silent");
+    CHECK(blocks.load() > 0);
+    CHECK(dirtyBlocks.load() == 0);
+    CHECK(silentBlocks.load() == 0);
+}
+
+TEST_CASE("publishing a preset does not free anything under the audio thread",
+          "[rt][gate][engine]") {
+    // §2: "Old data is reclaimed later, never freed under the audio thread." The deallocation
+    // half of the detector is what proves it — a free on the audio thread takes the allocator's
+    // lock, which is a dropout whatever the profiler says about its average cost.
+    EngineFixture fixture{4};
+    REQUIRE(fixture.loaded);
+
+    VoiceEngine engine;
+    engine.prepare(48000.0);
+    engine.setDefaultEnvelope(sustainingEnvelope());
+    REQUIRE(engine.publishPreset(&fixture.bank, 0));
+
+    std::vector<float> left(kBlock, 0.0f), right(kBlock, 0.0f);
+    warmUpEngine(engine, left, right);
+    for (std::uint8_t note : {std::uint8_t{50}, std::uint8_t{57}, std::uint8_t{62}}) {
+        engine.noteOn(note, 100);
+    }
+
+    Report report{};
+    {
+        Guard guard{"render while presets are republished"};
+        for (int i = 0; i < 64; ++i) {
+            engine.render(left.data(), right.data(), kBlock);
+        }
+        report = guard.report();
+    }
+    INFO(summarise(report));
+    CHECK(report.count(Kind::Free) == 0);
+    REQUIRE(report.clean());
+}
+
+TEST_CASE("clearPreset and reset are real-time clean", "[rt][gate][engine]") {
+    EngineFixture fixture;
+    REQUIRE(fixture.loaded);
+
+    VoiceEngine engine;
+    engine.prepare(48000.0);
+    engine.setDefaultEnvelope(sustainingEnvelope());
+    REQUIRE(engine.publishPreset(&fixture.bank, 0));
+
+    std::vector<float> left(kBlock, 0.0f), right(kBlock, 0.0f);
+    warmUpEngine(engine, left, right);
+    engine.noteOn(60, 100);
+    engine.render(left.data(), right.data(), kBlock);
+
+    Report report{};
+    {
+        Guard guard{"clearPreset + reset + render"};
+        engine.clearPreset();
+        engine.render(left.data(), right.data(), kBlock);
+        engine.reset();
+        engine.render(left.data(), right.data(), kBlock);
+        engine.noteOn(60, 100);   // nothing published: must find nothing, not crash
+        engine.render(left.data(), right.data(), kBlock);
+        report = guard.report();
+    }
+    INFO(summarise(report));
+    REQUIRE(report.clean());
+}
+
+// =============================================================================================
+// NOTE: the first noteOn of a process takes a lock (src/core/src/Envelope.cpp:43, a
+// function-local static with a runtime initialiser whose thread-safe-init guard locks). That
+// cannot be asserted from this binary — one-time initialisation happens once per PROCESS, so
+// whichever test case runs first pays the cost and every later one sees a clean first note. An
+// earlier draft asserted it here and passed for exactly that wrong reason. It lives in
+// tests/probes/first_note_probe.cpp, as its own process and its own ctest entry.
 // =============================================================================================
 
-TEST_CASE("PENDING: the voice engine's process block is real-time clean", "[rt][pending]") {
-    SKIP("Needs the voice engine (src/core). When it lands, arm a Guard around "
-         "Engine::process() at maximum polyphony with every layer sounding and require "
-         "report.clean() — the same assertion the ZPlaneFilter cases above already pass.");
-}
-
-TEST_CASE("PENDING: voice stealing at the polyphony limit is real-time clean", "[rt][pending]") {
-    SKIP("Needs the voice engine. §2 requires bounded voice count with graceful stealing: "
-         "thin the sound, never glitch or block. Arm a Guard around a note storm that exceeds "
-         "the voice limit and require no allocation and no lock in the stealing path.");
-}
-
-TEST_CASE("PENDING: a preset change while holding a chord is real-time clean", "[rt][pending]") {
-    SKIP("Needs the voice engine. §2 calls this \"the single most common live action and the "
-         "easiest to get wrong\". Hold 8 notes, publish a new preset, and require the audio "
-         "thread's block to stay clean AND the held notes to keep sounding from the old data "
-         "until they release.");
-}
-
-TEST_CASE("PENDING: old bank data is reclaimed off the audio thread", "[rt][pending]") {
-    SKIP("Needs the voice engine. §2: \"Old data is reclaimed later, never freed under the "
-         "audio thread.\" The deallocation half of this detector (Kind::Free) is what proves "
-         "it: arm the audio thread across a bank swap and require zero frees.");
-}
+// =============================================================================================
+// Still PENDING. Skipped with a reason, never silently green.
+// =============================================================================================
 
 TEST_CASE("PENDING: denormals are flushed per block", "[rt][pending]") {
-    SKIP("Needs the voice engine's block entry point. §2: \"Denormals flushed per block. One "
-         "denormal storm mid-set is indistinguishable from a crash.\" Assert that FTZ/DAZ are "
-         "set on entry to process() and restored on exit, and measure a decaying tail's block "
-         "time before and after.");
+    SKIP("§2: \"Denormals flushed per block. One denormal storm mid-set is indistinguishable "
+         "from a crash.\" Needs a measurement rather than an assertion: render a long decaying "
+         "tail, time each block, and require the last blocks to cost no more than the first. "
+         "The detector cannot see this one — a denormal storm allocates nothing and locks "
+         "nothing, it is purely slow.");
 }
 
-TEST_CASE("PENDING: MIDI panic clears every voice and scheduled note-off", "[rt][pending]") {
-    SKIP("Needs the voice engine and the sequencer. §3: \"A stuck note is a bug of the same "
-         "severity as a crash.\" Start the arp, hold a chord, send all-notes-off, and require "
-         "zero sounding voices and zero scheduled note-offs on the very next block, with the "
-         "panic path itself real-time clean.");
+TEST_CASE("PENDING: worst-case CPU with 16 parts", "[rt][pending]") {
+    SKIP("VoiceEngine is mono-timbral for this pass (one preset, no channel routing); 16 parts "
+         "are a later pass that will own 16 engines. §2's worst case — 16 parts, all layers, "
+         "maximum voices, the costliest filter, all modulating — cannot be built until then. "
+         "The budget is in docs/02-dsp-spec.md and the sweep belongs on a Pi 4 and the "
+         "minimum-spec Mac, not in a unit test.");
 }

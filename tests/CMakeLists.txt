@@ -113,6 +113,24 @@ add_test(NAME "KNOWN DEFECT: nested LIST chunks overflow the stack at some depth
 set_tests_properties("KNOWN DEFECT: nested LIST chunks overflow the stack at some depth"
                      PROPERTIES WILL_FAIL TRUE TIMEOUT 300 LABELS "malformed;known-defect")
 
+# "Is the FIRST note of the process real-time clean?" needs its own process: one-time lazy
+# initialisation is paid once, so inside a shared test binary whichever case runs first hides it.
+add_executable(proteus_first_note_probe
+    "${CMAKE_CURRENT_SOURCE_DIR}/probes/first_note_probe.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/support/RtCheckNewDelete.cpp")
+target_link_libraries(proteus_first_note_probe PRIVATE proteus_rtcheck proteus_qa_support)
+target_compile_options(proteus_first_note_probe PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra>)
+
+# KNOWN DEFECT, reported not fixed. VoiceEngine::noteOn reaches a function-local static with a
+# runtime initialiser (src/core/src/Envelope.cpp:43); its thread-safe-init guard takes a lock on
+# the audio thread, twice, on the first note of the process and never again. WILL_FAIL means this
+# entry passes while that stands and starts failing when it is fixed, which is when to delete it.
+add_test(NAME "KNOWN DEFECT: the first noteOn of a process takes a lock"
+         COMMAND proteus_first_note_probe)
+set_tests_properties("KNOWN DEFECT: the first noteOn of a process takes a lock"
+                     PROPERTIES WILL_FAIL TRUE TIMEOUT 120 LABELS "rt;known-defect")
+
 add_executable(proteus_soak_probe "${CMAKE_CURRENT_SOURCE_DIR}/probes/soak_probe.cpp")
 target_link_libraries(proteus_soak_probe PRIVATE proteus_qa_support)
 target_compile_options(proteus_soak_probe PRIVATE

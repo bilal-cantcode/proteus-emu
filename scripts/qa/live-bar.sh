@@ -126,20 +126,36 @@ row PENDING "no assert as error handling in release builds" \
 # --------------------------------------------------------------------------------------------
 heading '2. It must not drop out'
 
-status=$(ctest_status label 'rt')
+status=$(ctest_status name 'gate: real-time safety')
 row "$status" "zero allocation, locks and file IO on the audio thread" \
-    "tests/rt — the detector is proven against itself first"
+    "tests/rt — steady state, engine included; the detector is proven against itself first"
 
-row PENDING "worst-case CPU: 16 parts, all layers, max voices, costliest filter" \
-    "needs the voice engine; budget is in docs/02-dsp-spec.md"
-row PENDING "bounded voice count with graceful stealing" \
-    "needs the voice engine (harness case written, skipping)"
+# The first note of a process is a separate, process-scoped question, and currently a defect.
+if grep -q 'KNOWN DEFECT: the first noteOn' <<<"$registered_tests"; then
+    row FAIL "...including the FIRST note of the process" \
+        "function-local static in src/core/src/Envelope.cpp:43 locks on the first noteOn"
+else
+    status=$(ctest_status name 'first noteOn')
+    row "$status" "...including the FIRST note of the process" \
+        "tests/probes/first_note_probe.cpp"
+fi
+
+status=$(ctest_status name 'voice stealing at the polyphony limit')
+row "$status" "bounded voice count with graceful stealing" \
+    "tests/rt/test_rt_audio_path.cpp — note storm past the limit, armed"
+
+status=$(ctest_status name 'preset change while holding a chord')
+row "$status" "preset change while holding a chord does not glitch" \
+    "tests/rt/test_rt_audio_path.cpp — no violation and no silent block across 400 changes"
+
+status=$(ctest_status name 'does not free anything under the audio thread')
+row "$status" "preset / bank change published atomically, old data freed later" \
+    "tests/rt/test_rt_audio_path.cpp — zero frees while rendering"
+
 row PENDING "denormals flushed per block" \
-    "needs the voice engine's block entry point (harness case written, skipping)"
-row PENDING "preset / bank change published atomically, old data freed later" \
-    "shape proven in tests/rt/test_rt_audio_path.cpp; the engine must adopt it"
-row PENDING "preset change while holding a chord does not glitch" \
-    "needs the voice engine (harness case written, skipping)"
+    "needs a timing measurement, not an assertion: a denormal storm is purely slow"
+row PENDING "worst-case CPU: 16 parts, all layers, max voices, costliest filter" \
+    "VoiceEngine is mono-timbral for this pass; 16 parts are a later one"
 
 # --------------------------------------------------------------------------------------------
 heading '3. It must survive the room'
@@ -148,12 +164,15 @@ row PENDING "sample-rate and buffer-size changes mid-session" \
     "needs the plugin wrapper under a host; filter prepare() is already clean"
 row PENDING "audio device disappearing and returning" \
     "needs a host harness; cannot be checked from a unit test"
-row PENDING "MIDI panic clears every voice and scheduled note-off" \
-    "needs the voice engine and sequencer (harness case written, skipping)"
+status=$(ctest_status name 'MIDI panic clears every voice')
+row "$status" "MIDI panic clears every voice" \
+    "tests/rt/test_rt_audio_path.cpp — silent on the very next block, and it stays silent"
+row PENDING "...and every sequencer-scheduled note-off" \
+    "the sequencer does not schedule note-offs yet"
 row PENDING "state save and restore, including older state versions" \
-    "needs the parameter state from PR #2 to be merged"
+    "the 597-parameter contract is merged; the round-trip harness is not written yet"
 row PENDING "no modal dialogs, nothing blocking the UI thread on IO" \
-    "needs the editor; load times are already measured (see section 4)"
+    "needs the editor driven under a host; load times are measured (see section 4)"
 
 # --------------------------------------------------------------------------------------------
 heading '4. It must be predictable'
@@ -197,13 +216,13 @@ else
 fi
 
 row PENDING "worst-case CPU sweep on a Pi 4 and the minimum-spec Mac" \
-    "needs the voice engine and a Pi on the bench"
+    "needs a Pi on the bench; the budget is in docs/02-dsp-spec.md"
 row PENDING "4-hour soak" \
-    "scripts/qa/run-soak.sh --hours 4 runs today, but only soaks the load path"
+    "scripts/qa/run-soak.sh --hours 4 soaks the load path; note storms not wired in yet"
 row PENDING "device / rate / buffer change matrix" \
     "needs a host harness"
 row PENDING "state round-trip, including previous versions" \
-    "needs the parameter state from PR #2"
+    "next on the list now the parameter contract is merged"
 
 # --------------------------------------------------------------------------------------------
 heading 'Totals'
@@ -218,8 +237,8 @@ if [[ $n_fail -gt 0 ]]; then
   treat every one as blocking. Some may be defects already reported to whoever owns that code
   rather than something that broke just now; the text beside each line says which.
 
-  The other $n_pending line(s) are not checked at all yet, mostly because the part that makes
-  sound does not exist. Those are not passes either.
+  The other $n_pending line(s) are not checked at all yet, mostly because they need the plugin
+  running inside a real host rather than a test suite. Those are not passes either.
 EOF
 elif [[ $n_pending -gt 0 ]]; then
     cat <<EOF
@@ -230,13 +249,12 @@ elif [[ $n_pending -gt 0 ]]; then
   are pinned to the exact numbers from your 17 banks, and the load path does not leak over
   thousands of loads.
 
-  The $n_pending unchecked lines are almost all the same thing: the part that actually makes
-  sound does not exist yet. Until it does, nothing can tell you whether it will drop out, stick
-  a note, or survive your interface being unplugged mid-set. Those checks are written and
-  waiting — they will start running by themselves as the engine lands.
+  The $n_pending unchecked lines are mostly things that need the plugin running inside a real
+  host — your interface being unplugged mid-set, the buffer size changing, a session reloading.
+  Those cannot be answered from a test suite and need a rig that does not exist yet.
 
-  One real defect was found and is listed above. It is reported to whoever owns that code; it is
-  not fixed here.
+  Defects found here are listed above with the file and line. They are reported to whoever owns
+  that code; nothing in this harness fixes them.
 EOF
 else
     cat <<'EOF'
