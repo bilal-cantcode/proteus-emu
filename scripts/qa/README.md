@@ -46,7 +46,30 @@ change the sample rate in the middle of a held chord, pull the audio device away
 blocks and give back a different one, load a state file that claims a schema version seven ahead
 of this build, hold 64 voices down and panic, or play for four hours while sampling CPU and RSS.
 
-Neither replaces the other. A release needs both, and CI runs both.
+Neither replaces the other. A release needs both, and CI runs both:
+`.github/workflows/host-harness.yml` has one job per platform that builds the plugin and the rig
+once, then runs `pluginval`, `auval` and the whole rig against that build. One job rather than two
+because a macOS runner minute costs ten times a Linux one and this plugin is not quick to compile.
+
+### Writing scripts here: macOS ships bash 3.2
+
+Not 4, not 5 — `/bin/bash --version` says **3.2.57**, on a current macOS and on GitHub's macOS
+runners. So no `mapfile`, no `readarray`, no `declare -A`, no `${var^^}`. And under `set -u`,
+`${arr[@]}` on an *empty* array is an unbound-variable error, which is the half people miss.
+
+This is not hypothetical. `run-pluginval.sh` used `mapfile` and therefore could never have worked
+on the primary platform; it sat in the repository looking complete for as long as nobody had
+pluginval installed, because every run stopped at the "pluginval is not installed" line before
+reaching the broken part. The first CI job that ever executed it found it immediately.
+
+`auval -a` is the other trap. It lists and *opens* every Audio Unit on the machine, which on a
+musician's Mac is hundreds of plug-ins; measured here it ran past ten minutes without finishing.
+Read the type/subtype/manufacturer out of the component's own `Info.plist` with `plutil -extract`
+instead — instant, equally drift-proof, and it touches nothing but our own bundle.
+
+Note that running `run-pluginval.sh` on macOS **installs the built `.component` into
+`~/Library/Audio/Plug-Ins/Components/`**. It has to: auval cannot see a component anywhere else.
+The script prints the full destination path when it does.
 
 ## The host rig
 
