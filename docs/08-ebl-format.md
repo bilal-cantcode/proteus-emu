@@ -96,13 +96,20 @@ two sibling `ETW` chunks, **never** the zone header — exactly 2 per zone, 235,
 
 ## Known data problems in this corpus
 
-- **Mo'Phatt is missing 45 `.ebl` files; Orbit-3 is missing 156.** Those zones play silence.
-  Diagnostic, never a load failure. Re-downloading both would be worthwhile.
+- **Mo'Phatt and Orbit-3 have renumbered pool files — nothing is missing.** An earlier version of
+  this document said 45 and 156 files were absent and advised re-downloading both banks. That was
+  wrong. Those files are present; their *filenames* carry sequential low numbers (`SL001` upward)
+  instead of the ids the `.exb` asks for, and their internal `E5S1` header reports index 0, so the
+  id cannot be recovered from inside the file. But the **name** is correct, and the TOC holds a
+  name for every id it requests. The match is exact and total: 45 of 45 and 156 of 156. The loader
+  therefore falls back to a name lookup among unclaimed pool files when `<stem>SL<id>.ebl` is
+  absent, building that index lazily so the 15 clean banks pay nothing. An ambiguous name is left
+  missing rather than guessed. No re-download is needed and no audio was ever lost.
 - Dangling sample ids, expected and benign: SP-1200 {335,336,337,338}, Mo'Phatt {371},
   Composer {1997}.
-- **Every count here is measured over the files present.** If those 201 downloads are completed,
-  the resolvable totals move and the golden tests will fail — correctly. The test file names which
-  constants are corpus-dependent.
+- **Counts are measured over this corpus.** The test file names which constants are
+  corpus-dependent, so a bank that is genuinely replaced or completed fails loudly rather than
+  drifting quietly.
 
 ## Still unexplained
 
