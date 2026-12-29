@@ -91,16 +91,67 @@ if [[ -z "$PLUGINVAL" ]]; then
     say "         or set PLUGINVAL=/path/to/pluginval"
 else
     say "using pluginval: $PLUGINVAL (strictness $STRICTNESS)"
+fi
+
+# ---- can it actually run here? -------------------------------------------------------------
+# The install step fetches a RELEASE BINARY, and upstream publishes x86_64 only. On arm64 Linux
+# the file exists, is executable, and dies with:
+#
+#   cannot execute binary file: Exec format error
+#
+# which the loop below would otherwise report as a failing plugin. It is the same class of thing
+# as the note at the top of this file -- a validator that cannot run is not a broken plugin --
+# but it is not one of the "cannot host this format" messages either, because it never gets far
+# enough to look at a format. Probed once, here, rather than being misread once per format.
+if [[ -n "$PLUGINVAL" && -x "$PLUGINVAL" ]]; then
+    if ! "$PLUGINVAL" --version >/dev/null 2>&1; then
+        pending "pluginval will not execute on this machine ($(uname -m)): upstream publishes an"
+        say "         x86_64 build only, so there is nothing to run on arm64. The VST3 and LV2"
+        say "         built here are still gated by the artefact check above; what is missing is"
+        say "         pluginval's own verdict on this architecture."
+        PLUGINVAL=""
+    fi
+fi
+
+if [[ -n "$PLUGINVAL" && -x "$PLUGINVAL" ]]; then
     while IFS= read -r plugin; do
         [[ -n "$plugin" && -e "$plugin" ]] || continue
         say "--- $plugin"
         # --validate-in-process gives a usable stack when it crashes; without it a crash is
         # reported as a bare non-zero exit and tells you nothing.
         pv_log="$(mktemp)"
+
+        # AN LV2 BUNDLE IS ADDRESSED AS A URI, AND THIS PRODUCT'S NAME HAS A SPACE IN IT.
+        # lilv cannot map a path containing one, so every LV2 bundle this project builds fails
+        # the scan before the plugin is even loaded:
+        #
+        #   error: attempt to map invalid URI `.../LV2/Proteus Emu.lv2'
+        #   !!! Test 1 failed: No types found.
+        #
+        # That is not a broken plugin and it must not be reported as one -- but it is not
+        # "pluginval cannot host this format" either, so widening the cannot-host patterns below
+        # would hide a real LV2 failure for ever after. Validate a space-free COPY instead: a
+        # bundle's manifest references its binary relatively, so a renamed bundle is the same
+        # plugin, and an LV2 failure after this is a real one.
+        target="$plugin"
+        lv2_tmp=""
+        case "$plugin" in
+            *.lv2)
+                if [[ "$plugin" == *" "* ]]; then
+                    lv2_tmp="$(mktemp -d)"
+                    safe="$(basename "$plugin" | tr ' ' '_')"
+                    cp -R "$plugin" "$lv2_tmp/$safe"
+                    target="$lv2_tmp/$safe"
+                    say "    LV2 path contains a space, which is not a mappable URI;"
+                    say "    validating a copy at $target"
+                fi
+                ;;
+        esac
+
         if "$PLUGINVAL" --strictness-level "$STRICTNESS" \
                         --validate-in-process \
                         --skip-gui-tests \
-                        --validate "$plugin" 2>&1 | tee "$pv_log"; then
+                        --validate "$target" 2>&1 | tee "$pv_log"; then
             pass "pluginval strictness $STRICTNESS: $plugin"
         elif grep -qiE 'unable to load|no plug-?ins found|not a valid|unknown format|could not open' \
                   "$pv_log"; then
@@ -111,6 +162,7 @@ else
             STATUS=1
         fi
         rm -f "$pv_log"
+        [[ -n "$lv2_tmp" ]] && rm -rf "$lv2_tmp"
     done <<<"$ALL_LIST"
 fi
 
