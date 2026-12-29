@@ -59,6 +59,53 @@ clock.
   part cannot silence a lead mid-set? The hardware's answer should be checked in the manual before
   anyone invents one.
 
+## What the manual says, read late
+
+These were found by reading the manuals *after* the decisions above were taken, which is the
+wrong order. Several contradict what the project currently assumes, and they are recorded here
+because the hardware's own answer should outrank anyone's inference.
+
+**Polyphony is 128 voices, not 64.** The manual's opening line: "128 voice polyphony… 128
+different instrument lines can be played at once". `VoiceEngine::kMaxVoices` is 64 and
+`docs/00-spec.md` says 32-64. **Action: raise to 128.** This also largely dissolves the voice-
+priority question below — starvation across 16 parts is far less pressing at 128 than at 64.
+
+**There is no voice-priority or reservation scheme, and we should not invent one.** Searching both
+manuals returns nothing for voice stealing, voice priority, channel priority or voice allocation.
+The twelve "note priority" hits are all solo and mono modes within a layer — last-note and
+low-note priority — not allocation across parts. Plain shared allocation with well-behaved
+stealing is the faithful answer.
+
+**The hardware offers 32 MIDI channels, not 16.** A second MIDI input jack doubles it. The 16-part
+decision above is therefore a subset of what the machine did, which may be the right scope, but it
+should be a choice rather than an oversight.
+
+**The hardware's routing is three stereo pairs: Main, Sub 1 and Sub 2.** Each preset, or each MIDI
+channel, is directed to one of them, and the Sub jacks double as effect sends and returns. The
+decision above — main plus 16 individual outs — is more capable than the hardware, which is fine,
+but **the preset data carries a Main/Sub1/Sub2 assignment and that field must map onto something
+rather than being silently dropped.**
+
+**Chorus doubles the polyphony used by a layer.** The voice budget is not a simple note count.
+
+**64 modulation sources and 64 destinations.** If our enums are smaller, they are incomplete.
+
+**Two effects processors, FXA and FXB, with FxB feeding FxA.** Not one master bus.
+
+## Two unresolved contradictions, flagged not guessed
+
+**Cord counts.** The manual: "24 cords per layer, (and 12 more cords per preset)". The parsed data:
+36 `E5Cd` entries per layer and 16 at preset level. Neither 36 nor 16 matches 24 or 12. An earlier
+brief asserted "36 per layer, 12 of them hardwired" — that was inference presented as fact and it
+has been retracted. **Settle against the corpus before building on either number.**
+
+**Filter order.** `docs/07-filter-types.md`, extracted from the XL-7 manual's table, records 33
+types at order 12 and the Z-plane architecture rests on "the 12-pole types are the real Z-plane
+filters". The Proteus 2000 manual states "2nd to 6th order resonant & modeling filters" and
+"selectable 2, 4, and 6-pole low-pass filters". These cannot both describe the same thing. Either
+the two machines genuinely differ, the XL-7 table's Order column means something other than poles,
+or the extraction misread it. This is load-bearing for the filter DSP and needs resolving.
+
 ## Consequences
 
 The parameter contract becomes part-aware, which is a breaking change: `part<N>_` prefixes, a
