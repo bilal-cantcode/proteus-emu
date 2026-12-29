@@ -38,9 +38,21 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// PROTEUS_TEST_BANKS is shared with the .syx reader's tests. The documented convention
+// (docs/04) is that it names the banks/ ROOT, which holds exb/ and syx/ — but it was also
+// briefed as banks/exb, so accept either and resolve our own subdirectory from it. A suite
+// that silently finds nothing looks identical to a suite that passes.
 #ifdef PROTEUS_TEST_BANKS
-constexpr bool kHaveBanks = true;
-const std::string kBanksDir = PROTEUS_TEST_BANKS;
+const std::string kBanksDir = [] {
+    std::error_code ec;
+    const std::filesystem::path given{PROTEUS_TEST_BANKS};
+    // given may already be the exb dir, or the root holding it.
+    for (const std::filesystem::path& c : {given, given / "exb", given.parent_path() / "exb"})
+        if (!c.empty() && std::filesystem::is_directory(c / "Xtreme Lead-1", ec))
+            return c.string();
+    return given.string();
+}();
+const bool kHaveBanks = !kBanksDir.empty();
 #else
 constexpr bool kHaveBanks = false;
 const std::string kBanksDir;
