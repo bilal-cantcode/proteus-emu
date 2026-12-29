@@ -39,11 +39,27 @@ fail()    { printf 'FAIL     %s\n' "$*"; }
 say "=== pluginval / auval ==========================================================="
 
 # ---- locate the plugin binaries ---------------------------------------------------------
-mapfile -t VST3 < <(find "$BUILD_DIR" -name '*.vst3' -maxdepth 6 2>/dev/null || true)
-mapfile -t AU   < <(find "$BUILD_DIR" -name '*.component' -maxdepth 6 2>/dev/null || true)
-mapfile -t LV2  < <(find "$BUILD_DIR" -name '*.lv2' -maxdepth 6 2>/dev/null || true)
+#
+# NOT `mapfile`. macOS ships bash 3.2 — `/bin/bash --version` on a current macOS runner says
+# 3.2.57 — and `mapfile` arrived in bash 4, so on the primary platform it is "command not found",
+# all three arrays stay unset, and `set -u` then dies on `${VST3[@]}`. That is exactly how this
+# script failed the first time it was ever run, which was in the CI job that introduced
+# pluginval: it had been sitting here looking complete because nothing had executed it.
+#
+# `${arr[@]}` on an EMPTY array is also an unbound-variable error in bash 3.2, which is the second
+# half of the same trap, so the plugins are collected into one plain newline-delimited string and
+# the loop below reads it with `read`. No arrays, no bash-4 builtins, works on both.
+collect() {
+    find "$BUILD_DIR" -maxdepth 6 -name "$1" 2>/dev/null | sort || true
+}
+VST3_LIST="$(collect '*.vst3')"
+AU_LIST="$(collect '*.component')"
+LV2_LIST="$(collect '*.lv2')"
+ALL_LIST="$(printf '%s\n%s\n%s\n' "$VST3_LIST" "$AU_LIST" "$LV2_LIST" | grep -v '^$' || true)"
 
-if [[ ${#VST3[@]} -eq 0 && ${#AU[@]} -eq 0 && ${#LV2[@]} -eq 0 ]]; then
+count_of() { printf '%s' "$1" | grep -c . || true; }
+
+if [[ -z "$ALL_LIST" ]]; then
     pending "no plugin binary under $BUILD_DIR."
     say "         Build one with:  cmake -B $BUILD_DIR -DCMAKE_BUILD_TYPE=Release && \\"
     say "                          cmake --build $BUILD_DIR -j"
@@ -65,6 +81,8 @@ if [[ -z "$PLUGINVAL" ]]; then
     done
 fi
 
+say "found $(count_of "$VST3_LIST") VST3, $(count_of "$AU_LIST") AU, $(count_of "$LV2_LIST") LV2"
+
 STATUS=0
 
 if [[ -z "$PLUGINVAL" ]]; then
@@ -73,8 +91,8 @@ if [[ -z "$PLUGINVAL" ]]; then
     say "         or set PLUGINVAL=/path/to/pluginval"
 else
     say "using pluginval: $PLUGINVAL (strictness $STRICTNESS)"
-    for plugin in "${VST3[@]}" "${AU[@]}" "${LV2[@]}"; do
-        [[ -e "$plugin" ]] || continue
+    while IFS= read -r plugin; do
+        [[ -n "$plugin" && -e "$plugin" ]] || continue
         say "--- $plugin"
         # --validate-in-process gives a usable stack when it crashes; without it a crash is
         # reported as a bare non-zero exit and tells you nothing.
@@ -93,44 +111,65 @@ else
             STATUS=1
         fi
         rm -f "$pv_log"
-    done
+    done <<<"$ALL_LIST"
 fi
 
 # ---- auval, macOS only ---------------------------------------------------------------------
 if [[ "$(uname -s)" == "Darwin" ]]; then
-    if [[ ${#AU[@]} -eq 0 ]]; then
+    if [[ -z "$AU_LIST" ]]; then
         pending "no .component built, so auval has nothing to check."
     elif ! command -v auval >/dev/null 2>&1; then
         fail "auval is missing from a macOS machine, which should not happen."
         STATUS=1
     else
-        # auval only sees a component that is installed where the system scans for them.
-        for component in "${AU[@]}"; do
+        # auval only sees a component that is installed where the system scans for them, so this
+        # step DOES install into the user's own plug-ins folder. Said out loud rather than done
+        # quietly: somebody running this on their studio machine should know a component appeared
+        # in it.
+        while IFS= read -r component; do
+            [[ -n "$component" ]] || continue
             name="$(basename "$component")"
             dest="$HOME/Library/Audio/Plug-Ins/Components/$name"
-            say "--- installing $name for auval"
+            say "--- installing $name into $dest (so auval can see it)"
             mkdir -p "$(dirname "$dest")"
             rm -rf "$dest"
             cp -R "$component" "$dest"
-        done
+        done <<<"$AU_LIST"
         killall -9 AudioComponentRegistrar 2>/dev/null || true
-        say "--- auval -a (looking for the Proteus component)"
-        if auval -a 2>/dev/null | grep -i proteus; then
-            # The type/subtype/manufacturer come from the plugin's own CMake; read them from
-            # auval's listing rather than hard-coding and drifting.
-            while read -r type subtype manu _; do
-                say "--- auval -v $type $subtype $manu"
-                if auval -v "$type" "$subtype" "$manu"; then
-                    pass "auval: $type $subtype $manu"
-                else
-                    fail "auval: $type $subtype $manu"
-                    STATUS=1
-                fi
-            done < <(auval -a 2>/dev/null | grep -i proteus | awk '{print $1, $2, $3}')
-        else
-            fail "auval does not list the Proteus component after installing it."
-            STATUS=1
-        fi
+
+        # The type/subtype/manufacturer come from the component's OWN Info.plist, not from
+        # `auval -a`.
+        #
+        # `auval -a` lists every Audio Unit on the machine, and on a musician's Mac that is
+        # hundreds of plug-ins, each of which gets opened. It was measured here taking over ten
+        # minutes without finishing and had to be killed — on a CI runner it would simply eat the
+        # job timeout, and on a studio machine it is a rude thing to do to somebody's afternoon.
+        # Reading the codes from the plist is instant, is just as drift-proof (it is generated
+        # from the same CMake that defines them) and touches nothing but our own bundle.
+        while IFS= read -r component; do
+            [[ -n "$component" ]] || continue
+            plist="$component/Contents/Info.plist"
+            if [[ ! -f "$plist" ]]; then
+                fail "no Info.plist inside $component"
+                STATUS=1
+                continue
+            fi
+            type="$(plutil -extract AudioComponents.0.type raw -o - "$plist" 2>/dev/null || true)"
+            subtype="$(plutil -extract AudioComponents.0.subtype raw -o - "$plist" 2>/dev/null || true)"
+            manu="$(plutil -extract AudioComponents.0.manufacturer raw -o - "$plist" 2>/dev/null || true)"
+            if [[ -z "$type" || -z "$subtype" || -z "$manu" ]]; then
+                fail "could not read the AudioComponents codes out of $plist"
+                STATUS=1
+                continue
+            fi
+            say "--- auval -v $type $subtype $manu"
+            if auval -v "$type" "$subtype" "$manu"; then
+                pass "auval: $type $subtype $manu"
+            else
+                fail "auval: $type $subtype $manu"
+                STATUS=1
+            fi
+        done <<<"$AU_LIST"
     fi
 fi
 

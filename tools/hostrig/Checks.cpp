@@ -167,10 +167,18 @@ void checkRatesAndBuffers(Report& report, const Options& opt)
                         "%d subnormal output samples",
                         combos, nonFinite, silentWhenItShouldSound, subnormal));
     } else {
+        // The gate for this line is functional — docs/11 §3 asks for "no dropout, no crash" at
+        // every rate and buffer size a host can ask for, and that is what the three counts above
+        // answer. The load figure is an observation beside it, not the gate, and the corner it
+        // comes from matters: 192 kHz with a 16-sample buffer is an 83 microsecond callback that
+        // no host asks for and no interface offers. The CPU budget is measured separately, at the
+        // rates docs/02-dsp-spec.md actually budgets for.
         report.pass("rate-buffer-matrix",
                     fmt("%d sample-rate x buffer-size combinations, 44.1-192 kHz and 16-2048 "
-                        "samples: audible, finite, zero subnormal output samples. Worst block "
-                        "%.1f%% of real time (at %s)",
+                        "samples: audible with a chord held, finite, zero subnormal output "
+                        "samples, no crash. (The dearest block of the whole matrix was %.0f%% of "
+                        "real time, at %s — an 83 microsecond callback at the extreme corner; the "
+                        "budget figure is the separate 48 kHz sweep.)",
                         combos, worstLoad * 100.0, worstWhere.c_str()));
     }
 
@@ -928,7 +936,7 @@ void checkWorstCaseCpu(Report& report, const Options& opt)
         rig.renderBlocks(4);
     }
 
-    const auto cpu = juce::SystemStats::getCpuModel();
+    const auto cpu = machineDescription();
     // Above this the machine's own scheduling spread is wider than the thing being measured, so
     // no worst-single-block verdict from it can be trusted either way.
     constexpr double kNoisyMachine = 4.0;
@@ -947,20 +955,23 @@ void checkWorstCaseCpu(Report& report, const Options& opt)
                            worstGatedP99 * 100.0, cpu.toRawUTF8(), jitter,
                            worstGatedLine.c_str()));
     } else {
-        const std::string caveat =
-            jitter >= kNoisyMachine
-                ? fmt(" The worst-single-block column is this machine's scheduling (%.1fx spread "
-                      "on a block that renders nothing), not the plugin; the p99 is the figure to "
-                      "quote.", jitter)
-                : fmt(" Do-nothing jitter %.1fx, so the worst-single-block column is the plugin "
-                      "and not the machine.", jitter);
+        // Do NOT claim which side of the line the worst single block came from. A do-nothing
+        // block is too short to be descheduled the way a 64-voice block is, so the jitter figure
+        // above is a floor on this machine's timer noise and not a ceiling on its scheduling: a
+        // run of this check alongside an hour-long soak on the same Mac reported 1.6x jitter and
+        // a 278% worst block, which was the other process and nothing to do with the plugin.
+        // What CAN be said is how far the worst block sits above the 99th percentile, and a large
+        // gap there is the signature of one outlier rather than of work the plugin is doing.
+        const double outlier = worstGatedP99 > 0.0 ? worstGatedMax / worstGatedP99 : 0.0;
         report.pass("worst-case-cpu",
                     fmt("64 voices sounding continuously, filter \"%s\" (the dearest of %d, "
                         "measured not assumed), Q and frequency swept every block, on %s. "
-                        "Worst of the 48 kHz budget points — %s.%s",
+                        "Worst of the 48 kHz budget points — %s. The verdict is the p99; the "
+                        "worst single block is %.1fx it, and a large gap there is one "
+                        "descheduled block rather than the plugin (do-nothing timer noise on "
+                        "this machine: %.1fx).",
                         ui::kFilterTypeNames[costliest], numTypes, cpu.toRawUTF8(),
-                        worstGatedLine.c_str(), caveat.c_str()));
-        juce::ignoreUnused(worstGatedMax);
+                        worstGatedLine.c_str(), outlier, jitter));
     }
 
     // The bar asks for 16 parts and a Pi. Neither exists here, and saying so is the point.

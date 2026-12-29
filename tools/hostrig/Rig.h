@@ -174,4 +174,12 @@ private:
 /// tests/probes/soak_probe.cpp, deliberately: the two numbers have to be comparable.
 [[nodiscard]] std::size_t residentBytes();
 
+/// What machine this is, for the record beside every CPU figure.
+///
+/// `juce::SystemStats::getCpuModel()` returns an EMPTY STRING on Linux ARM — the first CI run of
+/// the rig reported "measured on  only" and "exceeded real time on ." on the linux-arm64 job. A
+/// CPU number whose machine is a blank is a CPU number nobody can act on, so this falls back to
+/// the OS name and the architecture.
+[[nodiscard]] juce::String machineDescription();
+
 }  // namespace proteus::rig

@@ -120,9 +120,8 @@ int main(int argc, char** argv)
 
     std::printf("================================================================================\n");
     std::printf(" proteus-hostrig: %s\n", command.c_str());
-    std::printf(" %s, %d cores, %s\n",
-                juce::SystemStats::getCpuModel().toRawUTF8(),
-                juce::SystemStats::getNumCpus(),
+    std::printf(" %s, %s\n",
+                proteus::rig::machineDescription().toRawUTF8(),
                 juce::SystemStats::getOperatingSystemName().toRawUTF8());
     std::printf(" state schema version in this build: %d\n", proteus::params::kStateVersion);
     std::printf("================================================================================\n");

@@ -332,6 +332,27 @@ int Rig::activeVoices() const
     return proc_->getTelemetry().activeVoices.load(std::memory_order_relaxed);
 }
 
+juce::String machineDescription()
+{
+    auto model = juce::SystemStats::getCpuModel().trim();
+    if (model.isEmpty()) model = juce::SystemStats::getCpuVendor().trim();
+    if (model.isEmpty()) {
+        // Nothing usable from JUCE on this target. The OS name plus the architecture is still
+        // enough to tell an arm64 Linux figure from an x86_64 one, which is the distinction that
+        // matters when somebody is deciding whether a number applies to their Pi.
+        model = juce::SystemStats::getOperatingSystemName() + " "
+              + (juce::SystemStats::isOperatingSystem64Bit() ? "64-bit" : "32-bit")
+#if defined(__aarch64__) || defined(_M_ARM64)
+              + " arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+              + " x86_64";
+#else
+              + " (unknown architecture)";
+#endif
+    }
+    return model + ", " + juce::String(juce::SystemStats::getNumCpus()) + " cores";
+}
+
 // ---------------------------------------------------------------------------------------------
 std::size_t residentBytes()
 {
