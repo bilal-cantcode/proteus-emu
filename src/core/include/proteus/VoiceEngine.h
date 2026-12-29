@@ -100,6 +100,30 @@ public:
 
     // ---------------- audio thread ----------------
 
+    /// The voice filter, for every voice in the pool.
+    ///
+    /// THE LATCH IS THE HARDWARE'S, NOT A SIMPLIFICATION. Type and Q are latched into
+    /// a voice at its note-on and never move under it; Freq is the single live axis
+    /// and drives both the morph position and the frequency shift (docs/05, and
+    /// `ZPlaneFilter.h` has no setQ() so nothing can get this wrong quietly). Calling
+    /// the first two mid-note is correct and does nothing audible until the next key.
+    ///
+    /// `modelIndex` is 1..50 as docs/07 numbers the types; 0 is no filter, which is a
+    /// real state and the pool's default. WHAT IT IS NOT: it is not the code a preset
+    /// stores. ADR 0003 measured 54 distinct stored codes running to 163, half of them
+    /// the bypass code, and deliberately left the code-to-type mapping open until it
+    /// can be closed against Proteus VX. Nothing here invents one.
+    ///
+    /// Freq is routed per block — the filter recomputes coefficients once per
+    /// 32-sample control block — so call it once per render block, not per sample.
+    void setFilterType(int modelIndex) noexcept;
+    void setFilterQ01(float q01) noexcept;
+    void setFilterFreq01(float freq01) noexcept;
+
+    int   filterType() const noexcept { return filterType_; }
+    float filterQ01() const noexcept { return filterQ01_; }
+    float filterFreq01() const noexcept { return filterFreq01_; }
+
     /// Mono-timbral for this pass: one preset, no channel routing. 16 parts are a
     /// later pass and will own 16 of these, which is why nothing here is static.
     void noteOn(std::uint8_t note, std::uint8_t velocity) noexcept;
@@ -116,7 +140,10 @@ public:
     int pendingVoiceCount() const noexcept;
     unsigned long long stealCount() const noexcept { return steals_; }
     unsigned long long droppedNoteCount() const noexcept { return dropped_; }
-    void clearCounters() noexcept { steals_ = 0; dropped_ = 0; }
+    /// Chunks in which the filter produced a non-finite sample, over the whole pool.
+    /// Expected to be zero; see VoiceGroup::filterFaults().
+    unsigned long long filterFaultCount() const noexcept;
+    void clearCounters() noexcept;
     bool hasPreset() const noexcept { return live_.load(std::memory_order_acquire) != nullptr; }
     std::uint16_t presetIndex() const noexcept;
 
@@ -163,6 +190,12 @@ private:
     PresetSelection slots_[kPublishSlots]{};
     unsigned nextSlot_ = 0;                             ///< loader thread only
     std::atomic<const PresetSelection*> live_{nullptr};
+
+    // Filter selection, mirrored into every group. Held here as well so the engine can
+    // answer what it is set to without reaching into a group.
+    int   filterType_   = 0;
+    float filterQ01_    = 0.0f;
+    float filterFreq01_ = 1.0f;
 
     unsigned long long steals_ = 0;
     unsigned long long dropped_ = 0;

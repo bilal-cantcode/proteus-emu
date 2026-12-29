@@ -17,10 +17,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "proteus/Envelope.h"
+#include "proteus/FilterModel.h"
 #include "proteus/ParameterIds.h"
 
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 namespace {
@@ -167,4 +169,87 @@ TEST_CASE("the master volume spec's floor is a real floor", "[processor][paramet
     std::printf("[processor] master volume: %.1f .. %.1f dB, default %.1f dB\n",
                 static_cast<double>(spec->minValue), static_cast<double>(spec->maxValue),
                 static_cast<double>(spec->defaultValue));
+}
+
+// ===========================================================================
+// THE FILTER PARAMETERS
+//
+// Same shape as the envelope tests above, and the same stated weakness: the mapping
+// is written twice, once in `PluginProcessor::latchParameters` and once here, because
+// there is no JUCE-free home to share it from yet. Three lines each time.
+//
+//   type -> engine model index   choice index 0..49, plus one
+//   freq -> freq01               raw 0..255, divided by 255
+//   q    -> q01                  raw 0..127, divided by 127
+//
+// The +1 is the only part with any content, so it is checked against the model table
+// by NAME rather than restated as arithmetic: the parameter's choice list is docs/07's
+// order and `filterModel()` numbers docs/07's table from 1, and if those two ever come
+// apart, every preset selects the wrong filter and nothing else notices.
+// ===========================================================================
+
+TEST_CASE("the filter-type choice index selects the model the player read off the list",
+          "[processor][filter][parameters]")
+{
+    const params::Spec* spec = params::findSpec(params::kLayerSpecs, params::kNumLayerSpecs,
+                                                "filter", "type");
+    REQUIRE(spec != nullptr);
+    CHECK(spec->minValue == Catch::Approx(0.0f));
+    CHECK(spec->maxValue == Catch::Approx(static_cast<float>(params::kFilterTypeCount - 1)));
+    CHECK(static_cast<int>(params::kFilterTypeCount) == numFilterModels());
+    CHECK(spec->latch == params::Latch::NoteOn);   // the hardware latches it; so must we
+
+    // Index + 1, checked by name at both ends of the list and at the vowel block, which
+    // is where tier A stops and tier B starts.
+    struct Known { int index; const char* name; };
+    const Known known[] = {
+        { 0,  "Smooth" }, { 1, "Classic" }, { 12, "ContraBand" },
+        { 24, "AahAyEeh" }, { 27, "Ooh-To-Eee" }, { 49, "KlangKling" },
+    };
+    for (const Known& k : known) {
+        INFO("choice index " << k.index);
+        CHECK(std::string(filterModel(k.index + 1).name) == std::string(k.name));
+    }
+
+    int implemented = 0;
+    for (int i = 1; i <= numFilterModels(); ++i)
+        if (filterModelImplemented(i)) ++implemented;
+    std::printf("\n[processor] filter type: choice 0..%d over %d models, index + 1; "
+                "%d of them have designed frames and %d are exact pass-through\n",
+                static_cast<int>(spec->maxValue), numFilterModels(), implemented,
+                numFilterModels() - implemented);
+    CHECK(implemented == 16);
+}
+
+TEST_CASE("the filter contract's defaults are connected but open", "[processor][filter]")
+{
+    // What a player hears on a fresh instance, before touching anything. It must be a
+    // real filter — the point of this pass — and it must also be close to transparent,
+    // or every factory preset arrives sounding wrong for a reason no one can see.
+    const int typeIndex = layerDefault("filter", "type");
+    const int freqRaw   = layerDefault("filter", "freq");
+    const int qRaw      = layerDefault("filter", "q");
+
+    const int model = typeIndex + 1;
+    const float freq01 = static_cast<float>(freqRaw) / 255.0f;
+    const float q01    = static_cast<float>(qRaw) / 127.0f;
+
+    const FilterModel& m = filterModel(model);
+    // The cutoff those defaults land on, by the model's own axis.
+    const double baseHz = static_cast<double>(m.refHz)
+                          * std::pow(2.0, static_cast<double>(m.freqSpanOct)
+                                              * static_cast<double>(freq01 - m.freqCenter01));
+    std::printf("[processor] defaults: type %d -> model %d '%s' (%d poles), freq %d -> %.3f "
+                "-> %.0f Hz before the Nyquist clamp, q %d -> %.3f\n",
+                typeIndex, model, m.name, static_cast<int>(m.poles), freqRaw,
+                static_cast<double>(freq01), baseHz, qRaw, static_cast<double>(q01));
+
+    CHECK(model >= 1);
+    CHECK(model <= numFilterModels());
+    CHECK(filterModelImplemented(model));          // a default that does nothing is not a default
+    CHECK(freq01 == Catch::Approx(1.0f));          // wide open
+    CHECK(q01 == Catch::Approx(0.0f));             // the designed alignment, no added resonance
+    // At 48 kHz this clamps to 0.45*fs = 21.6 kHz, so the default is a lowpass above the
+    // top of hearing: connected, and inaudible until the player moves Freq.
+    CHECK(baseHz > 20000.0);
 }

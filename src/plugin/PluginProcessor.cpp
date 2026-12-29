@@ -12,12 +12,26 @@
 //                               every zone until the per-layer E5Am block is parsed, so layer 1's
 //                               envelope is what every voice gets. That is the engine's own
 //                               documented interim shape, not a choice made here.
+//   part1_l1_filter_type        the Z-plane model, as a 0..49 choice index over the same table
+//                               docs/07 numbers from 1, so the engine's model index is this + 1.
+//                               Latched per voice at note-on, as the hardware latches it.
+//   part1_l1_filter_freq        THE MORPH AXIS, 0..255. One control driving both morph position
+//                               and frequency shift, per model. The only live filter axis, routed
+//                               once per block.
+//   part1_l1_filter_q           0..127, LATCHED AT NOTE-ON and never smoothed, because the
+//                               hardware says "the Q parameter can be modulated only at note-on
+//                               time" and the filter has no setQ() to break that with.
 //
-// Everything else is inert, and deliberately so. The filter parameters have no filter behind them
-// (`Voice.h`: "The filter is bypassed in this pass"); the 16-part mixer has no 16 parts
-// (VoiceEngine is mono-timbral for this pass and says so); the cords have no modulation matrix;
-// the arp produces no notes. Each of those is a real engine feature somebody is writing, and
-// faking a connection would make its absence harder to find, not easier.
+// Everything else is inert, and deliberately so: the 16-part mixer has no 16 parts (VoiceEngine
+// is mono-timbral for this pass and says so); the cords have no modulation matrix; the arp
+// produces no notes. Each of those is a real engine feature somebody is writing, and faking a
+// connection would make its absence harder to find, not easier.
+//
+// WHAT IS STILL NOT CONNECTED ABOUT THE FILTER, stated plainly: a loaded preset's own filter
+// settings do not reach it. The stored type is a code, not an index (ADR 0003 — 54 codes running
+// to 163, half of them bypass), and that mapping is deliberately unresolved until it can be closed
+// against Proteus VX. So the filter plays what the player selects on the filter page, for every
+// preset. The filter itself is real; which filter a preset asks for is the open question.
 //
 // BANK AND PRESET SELECTION have no parameter yet, on purpose: adding one would change the frozen
 // contract. Until a browser exists the bank comes from the player's banks folder (the same folder
@@ -118,6 +132,9 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     engineParams.volDecay        = raw(layerParamId(1, 1, "volenv", "decay"));
     engineParams.volSustain      = raw(layerParamId(1, 1, "volenv", "sustain"));
     engineParams.volRelease      = raw(layerParamId(1, 1, "volenv", "release"));
+    engineParams.filterType      = raw(layerParamId(1, 1, "filter", "type"));
+    engineParams.filterFreq      = raw(layerParamId(1, 1, "filter", "freq"));
+    engineParams.filterQ         = raw(layerParamId(1, 1, "filter", "q"));
 
     // Read from the contract rather than written here as a literal, so the bottom of the fader is
     // silence even if the spec's minimum moves.
@@ -198,6 +215,7 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     engine.allNotesOff();
     sounding.fill(kNotSounding);
     lastEnvRates.fill(-1);   // forces the envelope to be rebuilt on the first block
+    lastFilterType = -1;     // ...and the filter type to be pushed again at the new rate
 
     // The second channel a mono host does not give us. Sized here, on the message thread, and
     // never resized on the audio thread.
@@ -262,6 +280,41 @@ void ProteusEmuProcessor::latchParameters() noexcept
             proteus::envTimeFromRate(rates[0]), proteus::envTimeFromRate(rates[1]),
             proteus::envTimeFromRate(rates[2]), static_cast<float>(rates[3]) / 127.0f,
             proteus::envTimeFromRate(rates[4])));
+    }
+
+    // --- the filter -------------------------------------------------------------------------
+    //
+    // THE TYPE IS A CHOICE INDEX, AND THAT IS ALL IT IS. The parameter is a 0..49 choice over
+    // `FilterTypeNames.h`, whose order is docs/07's order, which is also how `proteus::
+    // filterModel()` numbers the types from 1. So the index maps to a model by +1 and by nothing
+    // else. 16 of the 50 have designed frames and filter; the other 34 are data-only entries and
+    // play as exact pass-through, which is already their behaviour inside the filter and is not
+    // special-cased here.
+    //
+    // IT IS NOT THE CODE A PRESET STORES. ADR 0003 measured 54 distinct stored codes running to
+    // 163, with the bypass code alone accounting for half the corpus, and decided not to
+    // hand-build a table from that structure: a wrong table silently selects the wrong filter
+    // across 11,904 presets, which is heard as "the emulation is off" rather than seen as a bug.
+    // That mapping is closed against Proteus VX, not guessed here. Until it is, the filter plays
+    // what the player selects on the filter page and a loaded preset does not move it.
+    //
+    // Type and Q walk 16 groups, so the type is pushed only when it moves. Q does not need the
+    // same treatment — it is latched per voice at note-on and a store per group is four stores —
+    // and Freq must be pushed every block, because it is the live axis.
+    const int typeIndex = readInt(engineParams.filterType, 0);
+    if (typeIndex != lastFilterType) {
+        lastFilterType = typeIndex;
+        engine.setFilterType(typeIndex + 1);
+    }
+    if (engineParams.filterQ != nullptr) {
+        // Raw 0..127, as the hardware encodes it, normalised for the engine's 0..1 axis.
+        engine.setFilterQ01(engineParams.filterQ->load(std::memory_order_relaxed) / 127.0f);
+    }
+    if (engineParams.filterFreq != nullptr) {
+        // Raw 0..255. THE MORPH AXIS: one control driving both the morph position and the
+        // frequency shift, per model (docs/05). Per block, never per sample — the filter
+        // recomputes coefficients once per 32-sample control block and ramps between them.
+        engine.setFilterFreq01(engineParams.filterFreq->load(std::memory_order_relaxed) / 255.0f);
     }
 }
 

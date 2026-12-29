@@ -128,6 +128,9 @@ private:
         std::atomic<float>* volDecay{ nullptr };
         std::atomic<float>* volSustain{ nullptr };
         std::atomic<float>* volRelease{ nullptr };
+        std::atomic<float>* filterType{ nullptr };
+        std::atomic<float>* filterFreq{ nullptr };
+        std::atomic<float>* filterQ{ nullptr };
     };
     EngineParams engineParams{};
 
@@ -143,6 +146,11 @@ private:
     /// The envelope rates last pushed into the engine, so the shape is rebuilt only when a value
     /// moves. Audio thread only.
     std::array<int, 5> lastEnvRates{ { -1, -1, -1, -1, -1 } };
+
+    /// The filter-type choice index last pushed into the engine, so a type that has not moved
+    /// does not walk all 16 voice groups on every block. Audio thread only. -1 forces the first
+    /// push, which is what connects the filter on the very first block rather than the second.
+    int lastFilterType{ -1 };
 
     /// Master Transpose, latched per block and applied at note-on. Audio thread only.
     int transposeSemitones{ 0 };

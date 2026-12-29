@@ -23,6 +23,7 @@
 #include "proteus/Envelope.h"
 #include "proteus/SamplePool.h"
 #include "proteus/Voice.h"
+#include "proteus/ZPlaneFilter.h"
 #include "proteus/VoiceEngine.h"
 
 #include <algorithm>
@@ -671,6 +672,21 @@ TEST_CASE("the process path does not allocate, at 1 lane and at 4", "[voice][rt-
     four.prepare(fs);
     engine.prepare(fs);
 
+    // THE FILTER IS IN THE MEASURED PATH. A 12-pole morphing model with the Q knob up,
+    // so the whole coefficient pipeline runs inside the window: the hardware
+    // coefficient encode/decode, the Newton reciprocal reseed, the end-of-block
+    // predictor and six sections of state. `four` gets a parallel vowel model instead
+    // of a series one, so both topologies are covered.
+    one.setFilterType(4);          // MegaSweepz, 12-pole, series, morphing
+    one.setFilterQ01(0.8f);
+    one.setFilterFreq01(0.5f);
+    four.setFilterType(26);        // Ooh-To-Aah, parallel vowel bank
+    four.setFilterQ01(0.6f);
+    four.setFilterFreq01(0.5f);
+    engine.setFilterType(8);       // BassBox-303, 12-pole
+    engine.setFilterQ01(1.0f);
+    engine.setFilterFreq01(0.4f);
+
     SyntheticSine sine(100, 64, 3, 22050);
     std::vector<float> left(static_cast<std::size_t>(block), 0.0f);
     std::vector<float> right(static_cast<std::size_t>(block), 0.0f);
@@ -694,6 +710,22 @@ TEST_CASE("the process path does not allocate, at 1 lane and at 4", "[voice][rt-
     for (int i = 0; i < 200; ++i) {
         // note-on, the live axis, release, stealing, panic and render: the whole
         // audio-thread surface, not just the inner loop.
+        //
+        // The filter's live axis moves every iteration, and its latched axes are
+        // reselected every eighth, which is the path that recomputes a model's
+        // topology, saturation flags and Q multiplier. Nothing on it may allocate.
+        const float f01 = static_cast<float>(i % 50) * 0.02f;
+        one.setFilterFreq01(f01);
+        four.setFilterFreq01(1.0f - f01);
+        engine.setFilterFreq01(f01);
+        if (i % 8 == 0) {
+            const int type = 1 + (i % kNumFilterTypes);   // designed and undesigned alike
+            one.setFilterType(type);
+            one.setFilterQ01(f01);
+            four.setFilterType(type);
+            engine.setFilterType(type);
+            engine.setFilterQ01(1.0f - f01);
+        }
         one.start(0, &sine.ref, 60, static_cast<std::uint8_t>(48 + (i % 40)), 0.8f, shape);
         for (int l = 0; l < 4; ++l)
             four.start(l, (i % 7 == 0) ? nullptr : &sine.ref, 60,
@@ -713,10 +745,17 @@ TEST_CASE("the process path does not allocate, at 1 lane and at 4", "[voice][rt-
 
     const long long after = liveAllocations();
     std::printf("[rt-safety] live allocations across 200 iterations of note-on, note-off, "
-                "stealing, panic and render, 1 lane and 4: %lld\n", after - before);
+                "filter type, Q and Freq changes, stealing, panic and render, "
+                "1 lane and 4: %lld\n", after - before);
     CHECK(after == before);
     CHECK(allFinite(left));
     CHECK(allFinite(right));
+    std::printf("[rt-safety] non-finite filter faults over the same run: %llu (one lane), "
+                "%llu (four), %llu (engine)\n",
+                one.filterFaults(), four.filterFaults(), engine.filterFaultCount());
+    CHECK(one.filterFaults() == 0);
+    CHECK(four.filterFaults() == 0);
+    CHECK(engine.filterFaultCount() == 0);
 }
 
 TEST_CASE("a stolen voice fades instead of cutting", "[voice][stealing]") {
@@ -944,4 +983,562 @@ TEST_CASE("publishing a preset is validated off the audio thread", "[voice][engi
     CHECK(engine.presetIndex() == 0);
     engine.clearPreset();
     CHECK_FALSE(engine.hasPreset());
+}
+
+// ===========================================================================
+// THE VOICE FILTER
+//
+// The filter itself is measured in test_zplane.cpp, against textbook figures, over
+// every model, both interpolation modes, 20 cutoffs and 8 Q values. What is measured
+// HERE is only the thing that file cannot see: that the filter is in the voice's
+// audio path, that it is driven by the right parameters, that it cannot make a voice
+// non-finite, and that it costs the engine none of its existing guarantees.
+//
+// Every figure below was measured first and then pinned, like the rest of this file.
+// None of these tests needs banks: the source is a synthetic sawtooth, because a
+// sawtooth has harmonics all the way up and a filter's whole job is what it does to
+// them. A pure tone cannot tell a lowpass from a volume control.
+// ===========================================================================
+
+namespace {
+
+/// A synthetic looping sawtooth: broadband, periodic, and seamless by construction.
+/// 100 frames per cycle at 22,050 Hz, so the fundamental is 220.5 Hz and there are
+/// ~50 harmonics inside the sample's own band.
+struct SyntheticSaw {
+    std::vector<std::int16_t> pcm;
+    SampleRef ref{};
+
+    SyntheticSaw(std::uint32_t periodFrames, std::uint32_t cycles, std::uint32_t rate) {
+        const std::uint32_t total = periodFrames * cycles;
+        pcm.resize(total);
+        for (std::uint32_t n = 0; n < total; ++n) {
+            const double ph = static_cast<double>(n % periodFrames)
+                              / static_cast<double>(periodFrames);
+            pcm[n] = static_cast<std::int16_t>(std::lround((2.0 * ph - 1.0) * 26000.0));
+        }
+        ref.data[0] = ref.data[1] = pcm.data();
+        ref.frames = total;
+        ref.loopStart = 0;
+        ref.loopEnd = periodFrames;
+        ref.loopEnabled = true;
+        ref.sampleRate = rate;
+        ref.channels = 1;
+        ref.id = 2;
+    }
+};
+
+constexpr int kSpecN = 4096;          ///< 11.7 Hz per bin at 48 kHz
+
+/// Hann-windowed magnitude spectrum of `kSpecN` samples starting at `from`. A naive
+/// DFT: 2,049 bins by 4,096 samples is a few milliseconds and it removes any question
+/// about what an FFT library is doing to the numbers in the PR.
+std::vector<double> spectrum(const std::vector<float>& x, std::size_t from) {
+    std::vector<double> w(static_cast<std::size_t>(kSpecN));
+    for (int n = 0; n < kSpecN; ++n) {
+        const double hann = 0.5 - 0.5 * std::cos(2.0 * kPiD * static_cast<double>(n)
+                                                 / static_cast<double>(kSpecN));
+        const std::size_t i = from + static_cast<std::size_t>(n);
+        w[static_cast<std::size_t>(n)] =
+            (i < x.size() ? static_cast<double>(x[i]) : 0.0) * hann;
+    }
+    std::vector<double> mag(static_cast<std::size_t>(kSpecN / 2 + 1), 0.0);
+    for (int k = 0; k <= kSpecN / 2; ++k) {
+        double re = 0.0, im = 0.0;
+        const double step = -2.0 * kPiD * static_cast<double>(k) / static_cast<double>(kSpecN);
+        for (int n = 0; n < kSpecN; ++n) {
+            const double a = step * static_cast<double>(n);
+            re += w[static_cast<std::size_t>(n)] * std::cos(a);
+            im += w[static_cast<std::size_t>(n)] * std::sin(a);
+        }
+        mag[static_cast<std::size_t>(k)] = std::sqrt(re * re + im * im);
+    }
+    return mag;
+}
+
+/// Spectral centroid in Hz: the first moment of the magnitude spectrum. Independent
+/// of overall level, which is what makes it the right measure of "darker" — a filter
+/// that only turned the volume down would not move it at all.
+double centroidHz(const std::vector<double>& mag, double fs) {
+    double num = 0.0, den = 0.0;
+    for (std::size_t k = 0; k < mag.size(); ++k) {
+        const double f = fs * static_cast<double>(k) / static_cast<double>(kSpecN);
+        num += f * mag[k];
+        den += mag[k];
+    }
+    return den > 0.0 ? num / den : 0.0;
+}
+
+/// Energy above `splitHz` as a fraction of total energy.
+double highBandFraction(const std::vector<double>& mag, double fs, double splitHz) {
+    double hi = 0.0, all = 0.0;
+    for (std::size_t k = 0; k < mag.size(); ++k) {
+        const double f = fs * static_cast<double>(k) / static_cast<double>(kSpecN);
+        const double e = mag[k] * mag[k];
+        all += e;
+        if (f >= splitHz) hi += e;
+    }
+    return all > 0.0 ? hi / all : 0.0;
+}
+
+std::size_t countSubnormal(const std::vector<float>& x) {
+    std::size_t n = 0;
+    for (float v : x) if (std::fpclassify(v) == FP_SUBNORMAL) ++n;
+    return n;
+}
+
+/// Freq01 for a wanted cutoff on a conventional model: the models' own axis is
+///     baseHz = refHz * 2^(freqSpanOct * (freq01 - freqCenter01))
+/// and inverting it here means the test asks for Hz and not for a magic 0..1 number.
+float freq01ForHz(int modelIndex, double hz) {
+    const FilterModel& m = filterModel(modelIndex);
+    const double f01 = static_cast<double>(m.freqCenter01)
+                       + std::log2(hz / static_cast<double>(m.refHz))
+                             / static_cast<double>(m.freqSpanOct);
+    return static_cast<float>(std::clamp(f01, 0.0, 1.0));
+}
+
+/// One held note through one voice group, with the filter configured as the hardware
+/// configures it: type and Q latched by the note-on, Freq live.
+template <int Lanes>
+std::vector<float> renderFiltered(const SampleRef* sample, std::uint8_t root, std::uint8_t note,
+                                  int lane, int numSamples, double fs,
+                                  int type, float q01, float freq01) {
+    VoiceGroup<Lanes> g;
+    g.prepare(fs);
+    g.setFilterType(type);
+    g.setFilterQ01(q01);
+    g.setFilterFreq01(freq01);
+    g.start(lane, sample, root, note, 1.0f, sustained());
+    std::vector<float> left(static_cast<std::size_t>(numSamples), 0.0f);
+    std::vector<float> right(static_cast<std::size_t>(numSamples), 0.0f);
+    g.addToBus(left.data(), right.data(), numSamples);
+    return left;
+}
+
+/// A held note with Freq swept linearly from `f0` to `f1` across the render, pushed
+/// once per `blockLen` samples — which is how the plugin drives it: per block, never
+/// per sample. Returns the left channel; `faults` reports the group's non-finite
+/// count, which must stay zero.
+std::vector<float> renderSweep(const SampleRef* sample, std::uint8_t root, std::uint8_t note,
+                               int numSamples, double fs, int type, float q01,
+                               float f0, float f1, int blockLen,
+                               unsigned long long* faults = nullptr) {
+    VoiceGroup<4> g;
+    g.prepare(fs);
+    g.setFilterType(type);
+    g.setFilterQ01(q01);
+    g.setFilterFreq01(f0);
+    g.start(0, sample, root, note, 1.0f, sustained());
+
+    std::vector<float> left(static_cast<std::size_t>(numSamples), 0.0f);
+    std::vector<float> right(static_cast<std::size_t>(numSamples), 0.0f);
+    for (int done = 0; done < numSamples;) {
+        const int len = std::min(blockLen, numSamples - done);
+        const float t = static_cast<float>(done) / static_cast<float>(numSamples);
+        g.setFilterFreq01(f0 + (f1 - f0) * t);
+        g.addToBus(left.data() + done, right.data() + done, len);
+        done += len;
+    }
+    if (faults != nullptr) *faults = g.filterFaults();
+    return left;
+}
+
+/// Every model index with designed frames, and every one without.
+std::vector<int> modelsWithFrames(bool implemented) {
+    std::vector<int> out;
+    for (int i = 1; i <= kNumFilterTypes; ++i)
+        if (filterModelImplemented(i) == implemented) out.push_back(i);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("the filter is in the audio path: a low lowpass is measurably darker",
+          "[voice][filter]") {
+    // The headline claim. Same note, same sample, same everything except the filter,
+    // and the difference is measured on the spectrum rather than described.
+    const double fs = 48000.0;
+    const int n = 24000;
+    const std::size_t measureAt = 9600;     // well past the 2 ms attack
+    SyntheticSaw saw(100, 4, 22050);        // 220.5 Hz, harmonics to ~11 kHz
+
+    const int kClassic = 2;                 // 4-pole LPF, docs/07's "Classic"
+    const float wideOpen = 1.0f;
+    const float lowCut   = freq01ForHz(kClassic, 300.0);
+
+    const std::vector<float> dry = renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, 0, 0.0f, 1.0f);
+    const std::vector<float> open =
+        renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, kClassic, 0.0f, wideOpen);
+    const std::vector<float> dark =
+        renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, kClassic, 0.0f, lowCut);
+
+    const std::vector<double> sDry  = spectrum(dry, measureAt);
+    const std::vector<double> sOpen = spectrum(open, measureAt);
+    const std::vector<double> sDark = spectrum(dark, measureAt);
+
+    const double cDry  = centroidHz(sDry, fs);
+    const double cOpen = centroidHz(sOpen, fs);
+    const double cDark = centroidHz(sDark, fs);
+    const double hDry  = highBandFraction(sDry, fs, 2000.0);
+    const double hOpen = highBandFraction(sOpen, fs, 2000.0);
+    const double hDark = highBandFraction(sDark, fs, 2000.0);
+
+    std::printf("\n[filter] a 220.5 Hz sawtooth through 'Classic' (4-pole LPF), Q knob at 0\n");
+    std::printf("         %-26s centroid %8.1f Hz, energy above 2 kHz %7.4f%%, peak %.3f\n",
+                "no filter (type 0)", cDry, 100.0 * hDry, peakOf(dry, measureAt));
+    std::printf("         %-26s centroid %8.1f Hz, energy above 2 kHz %7.4f%%, peak %.3f\n",
+                "Freq 255 (wide open)", cOpen, 100.0 * hOpen, peakOf(open, measureAt));
+    std::printf("         %-26s centroid %8.1f Hz, energy above 2 kHz %7.4f%%, peak %.3f\n",
+                "Freq at ~300 Hz", cDark, 100.0 * hDark, peakOf(dark, measureAt));
+    std::printf("         darker by %.1fx on the centroid, %.1f dB on the high band\n",
+                cDry / cDark, 10.0 * std::log10(hDry / hDark));
+
+    // Darker, by a lot, and not by accident: a factor of four on the centroid and
+    // better than 20 dB on everything above 2 kHz. Measured: 11.9x on the centroid and
+    // 74.2 dB on the high band — at 300 Hz a 4-pole lowpass leaves nothing at all above
+    // 2 kHz, which is 6.7 octaves and 160 dB of skirt.
+    CHECK(cDark < cDry / 4.0);
+    CHECK(hDark < hDry / 100.0);
+    CHECK(allFinite(dark));
+
+    // Wide open is nearly transparent — a 4-pole lowpass at the top of its range is
+    // still a lowpass near Nyquist, so this is "close", not "equal", and the figure
+    // is printed rather than asserted loosely. Measured: within 0.3% of the unfiltered
+    // centroid and within 0.001% on the high band.
+    CHECK(cOpen > 0.8 * cDry);
+    CHECK(hOpen > 0.5 * hDry);
+
+    // And the filter has not quietly eaten the level.
+    CHECK(peakOf(dark, measureAt) > 0.05);
+}
+
+TEST_CASE("every implemented model changes the sound, and none of them silences it",
+          "[voice][filter]") {
+    // A filter that does nothing and a filter that kills the voice look the same from
+    // a test that only asserts "finite". Both are checked here, per model.
+    const double fs = 48000.0;
+    const int n = 20000;
+    const std::size_t measureAt = 9600;
+    SyntheticSaw saw(100, 4, 22050);
+
+    const std::vector<float> dry = renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, 0, 0.0f, 1.0f);
+    const double cDry = centroidHz(spectrum(dry, measureAt), fs);
+
+    std::printf("\n[filter] every model with designed frames, Freq at 0.45, Q knob at 0.5\n");
+    std::printf("         (unfiltered centroid %.1f Hz, peak %.3f)\n",
+                cDry, peakOf(dry, measureAt));
+    for (int id : modelsWithFrames(true)) {
+        const std::vector<float> y =
+            renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, id, 0.5f, 0.45f);
+        const double c = centroidHz(spectrum(y, measureAt), fs);
+        const double pk = peakOf(y, measureAt);
+        std::printf("         %2d %-14s centroid %8.1f Hz (%6.2fx dry), peak %7.3f\n",
+                    id, filterModel(id).name, c, c / cDry, pk);
+        CHECK(allFinite(y));
+        CHECK(pk > 0.005);                      // not silence
+        CHECK(pk < 8.0);                        // not a blow-up
+        CHECK(std::fabs(c / cDry - 1.0) > 0.05);  // not a pass-through pretending
+    }
+}
+
+TEST_CASE("an undesigned type is pass-through, end to end", "[voice][filter]") {
+    // test_zplane.cpp measures this on the filter alone at 5.96e-08. The claim that
+    // matters for a player is the one made here: a preset naming one of the 34
+    // types without frames plays, through a whole voice, as if the filter were not
+    // there. docs/07 lists all 50; 16 have frames in this pass.
+    const double fs = 48000.0;
+    const int n = 8192;
+    SyntheticSaw saw(100, 4, 22050);
+
+    const std::vector<float> dry = renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, 0, 0.0f, 1.0f);
+    const double scale = peakOf(dry);
+
+    double worst = 0.0;
+    int worstId = 0;
+    const std::vector<int> undesigned = modelsWithFrames(false);
+    for (int id : undesigned) {
+        const std::vector<float> y =
+            renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, id, 0.7f, 0.3f);
+        for (int i = 0; i < n; ++i) {
+            const double d = std::fabs(static_cast<double>(y[static_cast<std::size_t>(i)])
+                                       - static_cast<double>(dry[static_cast<std::size_t>(i)]));
+            if (d > worst) { worst = d; worstId = id; }
+        }
+    }
+    std::printf("\n[filter] %zu undesigned types vs no filter at all, through the whole voice:\n"
+                "         worst sample difference %.3e (%.2e relative, worst at type %d '%s')\n",
+                undesigned.size(), worst, worst / scale, worstId, filterModel(worstId).name);
+    // Not bit-exact and cannot be: the pass-through mix is hp + k*bp + lp, which is
+    // the input to within float rounding, not by construction in float. One ULP of a
+    // full-scale sample is 1.2e-07, so this is rounding and nothing else.
+    CHECK(worst / scale < 1.0e-6);
+
+    // Type 0 — the hardware's bypass, half the corpus — IS bit-exact, because a
+    // bypassed lane's buffers never reach the filter at all.
+    const std::vector<float> again =
+        renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, 0, 1.0f, 0.1f);
+    double bypassWorst = 0.0;
+    for (int i = 0; i < n; ++i)
+        bypassWorst = std::max(bypassWorst,
+                               std::fabs(static_cast<double>(again[static_cast<std::size_t>(i)])
+                                         - static_cast<double>(dry[static_cast<std::size_t>(i)])));
+    std::printf("         type 0 (no filter) vs no filter, any Q and Freq: %.3e\n", bypassWorst);
+    CHECK(bypassWorst == 0.0);
+}
+
+TEST_CASE("a bypassed lane is bit-exact while the rest of its group is filtering",
+          "[voice][filter]") {
+    // The per-lane bypass claim in Voice.h. The filter is one SIMD bank across four
+    // lanes and does not skip lanes, so a bypassed lane is given scratch to be written
+    // instead of its own buffer. This proves that is exact and not nearly exact.
+    //
+    // Lane 0 is a live voice with no sample (silent, but it latches a model, so the
+    // bank really is running) and lane 1 is the bypassed sawtooth.
+    const double fs = 48000.0;
+    const int n = 8192;
+    SyntheticSaw saw(100, 4, 22050);
+
+    std::vector<float> mixed(static_cast<std::size_t>(n), 0.0f);
+    std::vector<float> mixedR(static_cast<std::size_t>(n), 0.0f);
+    {
+        VoiceGroup<4> g;
+        g.prepare(fs);
+        g.setFilterType(4);                       // MegaSweepz, 12 poles, morphing
+        g.setFilterQ01(0.9f);
+        g.setFilterFreq01(0.35f);
+        g.start(0, nullptr, 69, 69, 1.0f, sustained());   // filtered, silent
+        g.setFilterType(0);                                // and now: no filter
+        g.start(1, &saw.ref, 69, 69, 1.0f, sustained());   // bypassed, audible
+        g.addToBus(mixed.data(), mixedR.data(), n);
+        CHECK(g.laneFilterType(0) == 4);
+        CHECK(g.laneFilterType(1) == 0);
+        CHECK(g.filterFaults() == 0);
+    }
+
+    const std::vector<float> alone =
+        renderFiltered<4>(&saw.ref, 69, 69, 1, n, fs, 0, 0.0f, 1.0f);
+
+    double worst = 0.0;
+    for (int i = 0; i < n; ++i)
+        worst = std::max(worst, std::fabs(static_cast<double>(mixed[static_cast<std::size_t>(i)])
+                                          - static_cast<double>(alone[static_cast<std::size_t>(i)])));
+    std::printf("\n[filter] a bypassed lane beside a 12-pole lane at Q 0.9: max |diff| vs the "
+                "same lane with no filter anywhere = %.3e\n", worst);
+    CHECK(worst == 0.0);
+}
+
+TEST_CASE("sweeping Freq across its whole range on a held note", "[voice][filter]") {
+    // The live-performance case: a filter envelope or a knob, on a held note, across
+    // everything. docs/11 grades a click with a dropout.
+    //
+    // THE SOURCE IS A SINE, AND THAT IS THE WHOLE POINT OF THE MEASUREMENT. A
+    // sawtooth's own discontinuity is the largest step in its own output, so a step
+    // threshold measured on one cannot tell a zipper from the waveform — and a
+    // resonant filter also makes the signal LOUDER, which makes its steps bigger
+    // without anything being wrong. A sine has a known largest step, 2*pi*f/fs times
+    // its amplitude, and nothing but an artefact can exceed it. The ratio below is
+    // therefore "how many times the smoothest possible step did the worst step reach",
+    // which is 1.0 for a clean sweep whatever the level and whatever the resonance.
+    //
+    // The sawtooth still runs, for finiteness, faults and denormals, where broadband
+    // content is what is wanted.
+    const double fs = 48000.0;
+    const int n = 48000;                   // one second
+    const double toneHz = 220.5;           // 100 frames at 22,050 Hz
+    SyntheticSine sine(100, 64, 3, 22050);
+    SyntheticSaw saw(100, 4, 22050);
+
+    struct Case { int id; const char* what; float q01; };
+    const Case cases[] = {
+        { 2,  "Classic (4-pole LPF)",      0.0f },
+        { 4,  "MegaSweepz (12-pole morph)", 0.6f },
+        { 8,  "BassBox-303 (12-pole)",     1.0f },
+        { 26, "Ooh-To-Aah (parallel VOW)", 0.5f },
+    };
+
+    std::printf("\n[filter] Freq swept across its whole range over one second, pushed once per\n"
+                "         64-sample block, on a held note. 'steps' is the worst sample-to-sample\n"
+                "         step as a multiple of the smoothest step a %.1f Hz sine of that peak\n"
+                "         could take; 1.0 is a perfectly clean sweep.\n", toneHz);
+
+    double worstRatio = 0.0;
+    for (const Case& c : cases) {
+        unsigned long long faults = ~0ull, sawFaults = ~0ull;
+        const std::vector<float> up =
+            renderSweep(&sine.ref, 69, 69, n, fs, c.id, c.q01, 0.0f, 1.0f, 64, &faults);
+        const std::vector<float> down =
+            renderSweep(&sine.ref, 69, 69, n, fs, c.id, c.q01, 1.0f, 0.0f, 64);
+        const std::vector<float> broadband =
+            renderSweep(&saw.ref, 69, 69, n, fs, c.id, c.q01, 0.0f, 1.0f, 64, &sawFaults);
+
+        const double smoothest = 2.0 * kPiD * toneHz / fs;        // per unit amplitude
+        const double rUp   = maxStep(up, 4800)   / (smoothest * peakOf(up, 4800));
+        const double rDown = maxStep(down, 4800) / (smoothest * peakOf(down, 4800));
+        worstRatio = std::max(worstRatio, std::max(rUp, rDown));
+
+        const std::size_t subs =
+            countSubnormal(up) + countSubnormal(down) + countSubnormal(broadband);
+        std::printf("         %-28s Q %.1f  peak %6.3f  steps up %.2fx, down %.2fx  "
+                    "subnormals %zu  faults %llu\n",
+                    c.what, static_cast<double>(c.q01), peakOf(up, 4800), rUp, rDown,
+                    subs, faults + sawFaults);
+
+        CHECK(allFinite(up));
+        CHECK(allFinite(down));
+        CHECK(allFinite(broadband));
+        CHECK(faults == 0);
+        CHECK(sawFaults == 0);
+        // No denormal storm: not one subnormal sample in 144,000, in either direction
+        // and on either source.
+        CHECK(subs == 0);
+        // THE DISCONTINUITY THRESHOLD, STATED: no step beyond twice the smoothest step
+        // a sine at that level can take. A coefficient jump or a zipper lands orders of
+        // magnitude above this, not a few percent. Measured worst over these four
+        // models, both directions: 1.16x.
+        CHECK(rUp < 2.0);
+        CHECK(rDown < 2.0);
+    }
+    std::printf("         worst step ratio anywhere in the sweep: %.2fx\n", worstRatio);
+}
+
+TEST_CASE("Q at its extremes is stable", "[voice][filter]") {
+    // Q is latched at note-on and nothing can move it, so "extremes" means a note
+    // started at each end of the knob, on every model, with Freq swept underneath it.
+    // The bound is on the output peak: a 12-pole bank at Q 1.0 is where a blow-up
+    // would be, and a blow-up on stage is the end of the set.
+    const double fs = 48000.0;
+    const int n = 24000;
+    SyntheticSaw saw(100, 4, 22050);
+
+    std::printf("\n[filter] Q at both ends of the knob, Freq swept 0.05 -> 0.95 under the note\n");
+    double worstPeak = 0.0;
+    int worstId = 0;
+    float worstQ = 0.0f;
+    for (int id : modelsWithFrames(true)) {
+        double peaks[2] = { 0.0, 0.0 };
+        bool finite = true;
+        unsigned long long faults = 0;
+        for (int qi = 0; qi < 2; ++qi) {
+            const float q01 = qi == 0 ? 0.0f : 1.0f;
+            unsigned long long f = 0;
+            const std::vector<float> y =
+                renderSweep(&saw.ref, 69, 69, n, fs, id, q01, 0.05f, 0.95f, 32, &f);
+            peaks[qi] = peakOf(y, 4800);
+            finite = finite && allFinite(y);
+            faults += f;
+            if (peaks[qi] > worstPeak) { worstPeak = peaks[qi]; worstId = id; worstQ = q01; }
+        }
+        std::printf("         %2d %-14s peak at Q 0.0 = %7.3f, at Q 1.0 = %7.3f, "
+                    "finite %d, faults %llu\n",
+                    id, filterModel(id).name, peaks[0], peaks[1],
+                    static_cast<int>(finite), faults);
+        CHECK(finite);
+        CHECK(faults == 0);
+        // Bounded, not merely finite. The source peaks at 0.79 and the per-voice
+        // headroom is applied later, in the engine; 8x of the input is already far
+        // more than any of these reach. Measured worst: 2.19.
+        CHECK(peaks[0] < 8.0);
+        CHECK(peaks[1] < 8.0);
+        CHECK(peaks[1] > 0.002);
+    }
+    std::printf("         worst peak anywhere: %.3f, at type %d '%s' with Q %.1f\n",
+                worstPeak, worstId, filterModel(worstId).name, static_cast<double>(worstQ));
+}
+
+TEST_CASE("one lane and four lanes agree with the filter engaged", "[voice][filter][simd]") {
+    // The same proof as "one lane and four lanes agree sample for sample", with the
+    // filter in the path, because the whole engine is batches of four only if the two
+    // widths are the same code. Measured: bit-identical, on all four lanes and on
+    // series, parallel and morphing models alike.
+    //
+    // test_zplane.cpp measures ~1 float ULP between ZPlaneFilterQuad and four separate
+    // ZPlaneFilters and explains why that is the right answer there: four SEPARATE
+    // scalar filters are four separate loops, and the compiler contracts the 4-lane
+    // one into fused multiply-adds. Here both sides are the same template over the
+    // same lane loop with Lanes == 1 and Lanes == 4, so the contraction matches and
+    // the difference is zero. If a toolchain ever contracts the two differently this
+    // becomes ~1 ULP relative and the printed figure, not the assertion, is the number
+    // to read.
+    const double fs = 48000.0;
+    const int n = 16384;
+    SyntheticSaw saw(100, 4, 22050);
+
+    std::printf("\n[simd]  VoiceGroup<1> vs VoiceGroup<4>, filter engaged\n");
+    const int ids[] = { 2, 4, 8, 26 };
+    for (int id : ids) {
+        double worst = 0.0, scale = 0.0;
+        for (int lane = 0; lane < 4; ++lane) {
+            const std::vector<float> one =
+                renderFiltered<1>(&saw.ref, 69, 72, 0, n, fs, id, 0.6f, 0.4f);
+            const std::vector<float> four =
+                renderFiltered<4>(&saw.ref, 69, 72, lane, n, fs, id, 0.6f, 0.4f);
+            for (int i = 0; i < n; ++i) {
+                const auto a = static_cast<double>(one[static_cast<std::size_t>(i)]);
+                const auto b = static_cast<double>(four[static_cast<std::size_t>(i)]);
+                worst = std::max(worst, std::fabs(a - b));
+                scale = std::max(scale, std::fabs(a));
+            }
+        }
+        std::printf("        type %2d %-14s worst |diff| over all four lanes = %.3e "
+                    "(%.2e relative, ~%.1f float ULP)\n",
+                    id, filterModel(id).name, worst, worst / scale,
+                    worst / (scale * 1.1920929e-7));
+        CHECK(worst == 0.0);
+    }
+}
+
+TEST_CASE("the engine routes the filter to every voice it owns", "[voice][filter][engine]") {
+    // VoiceGroup is where the filter lives; this is the wiring above it. Type and Q
+    // reach the groups and are latched per note; Freq reaches every lane of all 16
+    // groups and moves live. Checked through the engine's own render path, with a
+    // real preset where there is one and with the synthetic sawtooth where there is
+    // not, so it runs on a bank-less CI too.
+    const double fs = 48000.0;
+    const int n = 24000;
+    const std::size_t measureAt = 9600;
+
+    VoiceEngine engine;
+    engine.prepare(fs);
+    CHECK(engine.filterType() == 0);              // the pool starts unfiltered
+    engine.setFilterType(999);                    // out of range is no filter, not a crash
+    CHECK(engine.filterType() == 0);
+    engine.setFilterType(2);
+    engine.setFilterQ01(2.0f);                    // clamped
+    CHECK(engine.filterQ01() == 1.0f);
+    engine.setFilterFreq01(-1.0f);
+    CHECK(engine.filterFreq01() == 0.0f);
+
+    const Bank* bank = xtremeLead();
+    if (bank == nullptr) { SUCCEED("skipped the render, no banks"); return; }
+
+    const auto play = [&](int type, float q01, float freq01) {
+        VoiceEngine e;
+        e.prepare(fs);
+        REQUIRE(e.publishPreset(bank, 0));
+        e.setDefaultEnvelope(EnvShape::ahdsr(0.002f, 0.0f, 0.0f, 1.0f, 0.100f));
+        e.setFilterType(type);
+        e.setFilterQ01(q01);
+        e.setFilterFreq01(freq01);
+        e.noteOn(60, 110);
+        std::vector<float> left(static_cast<std::size_t>(n), 0.0f);
+        std::vector<float> right(static_cast<std::size_t>(n), 0.0f);
+        for (int done = 0; done < n; done += 256)
+            e.render(left.data() + done, right.data() + done, std::min(256, n - done));
+        CHECK(e.filterFaultCount() == 0);
+        return left;
+    };
+
+    const std::vector<float> dry  = play(0, 0.0f, 1.0f);
+    const std::vector<float> dark = play(2, 0.0f, freq01ForHz(2, 300.0));
+    if (peakOf(dry, measureAt) < 1.0e-4) { SUCCEED("skipped, preset 0 renders silence"); return; }
+
+    const double cDry  = centroidHz(spectrum(dry, measureAt), fs);
+    const double cDark = centroidHz(spectrum(dark, measureAt), fs);
+    std::printf("\n[engine] preset 0 of Xtreme Lead-1, note 60, through the engine's render():\n"
+                "         no filter   centroid %8.1f Hz, peak %.4f\n"
+                "         300 Hz LPF  centroid %8.1f Hz, peak %.4f  (%.1fx darker)\n",
+                cDry, peakOf(dry, measureAt), cDark, peakOf(dark, measureAt), cDry / cDark);
+    CHECK(cDark < cDry);
+    CHECK(allFinite(dark));
 }
