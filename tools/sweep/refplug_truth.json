@@ -1,0 +1,38 @@
+{
+  "_comment": [
+    "The known answer for tools/sweep/host/refplug.c. Keep the two in step.",
+    "The rig is pointed at refplug.dll and must recover these values; that is the",
+    "end-to-end proof that Wine, the host, the MIDI path, the ratio method and the",
+    "fitter are all sound before any number measured from Proteus VX is believed.",
+    "freqRatio is relative to the base frequency the Freq CC selects, which runs",
+    "logarithmically from 250 Hz at CC 0 to 1000 Hz at CC 127.",
+    "qMultAtMeasuredPoint is the Q multiplier refplug latches at the Q CC value verify_rig measures at (CC 64)."
+  ],
+  "topology": "Parallel",
+  "sections": 2,
+  "freqCc": 74,
+  "qCc": 71,
+  "baseHzAtFreqCc0": 250.0,
+  "baseHzAtFreqCc127": 1000.0,
+  "qMultAtQCc0": 0.5,
+  "qMultAtQCc127": 2.0,
+  "s": [
+    {
+      "freqRatio": 0.9,
+      "q": 7.0,
+      "mLP": 0.0,
+      "mBP": 1.0,
+      "mHP": 0.0,
+      "gain": 1.0
+    },
+    {
+      "freqRatio": 2.7,
+      "q": 9.0,
+      "mLP": 0.0,
+      "mBP": 1.0,
+      "mHP": 0.0,
+      "gain": -0.8
+    }
+  ],
+  "qMultAtMeasuredPoint": 1.0049
+}

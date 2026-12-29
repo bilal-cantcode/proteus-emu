@@ -1,0 +1,61 @@
+{
+  "host": {
+    "wine": "/path/to/Wine Staging.app/Contents/Resources/wine/bin/wine",
+    "wine_prefix": "/path/to/wineprefix",
+    "host_exe": "tools/sweep/host/vsthost.exe",
+    "plugin": "refplug.dll",
+    "work_dir": "/path/to/scratch/refrun",
+    "sample_rate": 48000
+  },
+  "freq_cc": 74,
+  "q_cc": 71,
+  "freq_min": 0,
+  "freq_max": 127,
+  "q_positions": [
+    64
+  ],
+  "q_scale": 0,
+  "note": 45,
+  "reference_program": 0,
+  "reference_freq": 127,
+  "restarts": 10,
+  "reference_model": {
+    "baseHz": 1000.0,
+    "qMult": 0.5,
+    "parallel": true,
+    "sections": [
+      {
+        "freqRatio": 0.9,
+        "q": 7.0,
+        "mLP": 0.0,
+        "mBP": 1.0,
+        "mHP": 0.0,
+        "gain": 1.0
+      },
+      {
+        "freqRatio": 2.7,
+        "q": 9.0,
+        "mLP": 0.0,
+        "mBP": 1.0,
+        "mHP": 0.0,
+        "gain": -0.8
+      }
+    ]
+  },
+  "targets": [
+    {
+      "id": 999,
+      "name": "SweepRefPlug",
+      "class": "REZ",
+      "poles": 4,
+      "program": 0,
+      "parallel": true
+    }
+  ],
+  "_comment": [
+    "Config for verify_rig.py: measures tools/sweep/host/refplug.dll, whose",
+    "filter is known (refplug_truth.json), and checks the rig recovers it.",
+    "Fill in the three host paths for your machine; refplug.dll must be copied",
+    "into work_dir (make -C tools/sweep/host builds it)."
+  ]
+}

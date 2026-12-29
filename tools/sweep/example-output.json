@@ -1,0 +1,96 @@
+{
+  "_comment": [
+    "EXAMPLE OUTPUT ONLY -- this is NOT a Proteus filter and must never be copied",
+    "into resources/zplane/. It is verify_rig.py's measurement of refplug.dll, the",
+    "reference plugin whose filter is known (refplug_truth.json), kept here to show",
+    "the file shape and because it is the evidence that the rig works: compare the",
+    "frame b freqRatios below (0.8993, 2.6986) with the truth file's 0.9 and 2.7.",
+    "A real measurement goes to resources/zplane/<filter>.json with a real id."
+  ],
+  "name": "SweepRefPlug",
+  "id": 999,
+  "class": "REZ",
+  "poles": 4,
+  "sections": 2,
+  "topology": "Parallel",
+  "inLoopSaturation": false,
+  "inputDrive": 0.0,
+  "refHz": 1000.0,
+  "freqSpanOct": 0.0,
+  "freqCenter01": 0.5,
+  "morphOffset": 0.0,
+  "morphDepth": 1.0,
+  "makeupGainDb": 17.3002,
+  "provenance": "Fitted",
+  "fitErrorDb": 0.2031,
+  "a": {
+    "s": [
+      {
+        "freqRatio": 0.224594168,
+        "q": 7.338530297,
+        "mLP": 1.134919371,
+        "mBP": -1.057695468,
+        "mHP": -0.178687133,
+        "gain": 0.074062712
+      },
+      {
+        "freqRatio": 0.674673032,
+        "q": 9.333356976,
+        "mLP": 0.782875331,
+        "mBP": 0.329057347,
+        "mHP": -0.125050225,
+        "gain": -0.107367291
+      }
+    ]
+  },
+  "b": {
+    "s": [
+      {
+        "freqRatio": 0.899964978,
+        "q": 7.105428219,
+        "mLP": 0.663271056,
+        "mBP": -0.717705776,
+        "mHP": -0.212990779,
+        "gain": 0.114263404
+      },
+      {
+        "freqRatio": 2.700234227,
+        "q": 9.05852044,
+        "mLP": 0.826763574,
+        "mBP": 0.399630856,
+        "mHP": -0.265947456,
+        "gain": -0.091510781
+      }
+    ]
+  },
+  "measurement": {
+    "measuredUtc": "2026-12-29T12:39:31Z",
+    "method": "black-box: MIDI in, rendered WAV out, ratio against a tier-A reference filter whose response is added back",
+    "sampleRateHz": 48000.0,
+    "notes": [
+      21,
+      28,
+      33,
+      40,
+      45
+    ],
+    "program": 0,
+    "referenceProgram": 0,
+    "freqCc": 74,
+    "qCc": 71,
+    "freqA": 0,
+    "freqB": 127,
+    "qPosition": 64,
+    "bandCoverageA": 0.883,
+    "bandCoverageB": 0.883,
+    "rmsErrorDbFrameA": 0.2031,
+    "rmsErrorDbFrameB": 0.0162,
+    "maxErrorDbFrameA": 1.3025,
+    "maxErrorDbFrameB": 0.0925,
+    "freqCheckPoints": [
+      32,
+      64,
+      96
+    ]
+  }
+}
