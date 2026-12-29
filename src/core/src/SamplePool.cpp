@@ -1,7 +1,11 @@
 #include "proteus/SamplePool.h"
 
+#include <dirent.h>
+
 #include <algorithm>
 #include <bit>
+#include <map>
+#include <set>
 #include <utility>
 
 namespace proteus {
@@ -40,6 +44,12 @@ std::string padTo3(std::uint16_t id) {
     return s;
 }
 
+/// The one-per-file layout's filename for an id. Three digits is a minimum, not a width:
+/// ids run past 999 in most banks.
+std::string perFileName(const std::string& stem, std::uint16_t id) {
+    return stem + "SL" + padTo3(id) + ".ebl";
+}
+
 /// Parses the optional 40-byte EXLZ trailer that follows the sample data.
 /// Little-endian sizes: EXLZ{32} -> INFO{8}, MARK{8}, MARK = two le32 loop frames.
 /// Returns false if the bytes are not a well-formed trailer, which is not an error --
@@ -72,6 +82,125 @@ bool readTrailer(const ByteView& view, std::size_t at, std::uint32_t& loopStart,
     }
     return haveMark;
 }
+
+// ---------------------------------------------------------------------------
+// The one-per-file recovery index
+// ---------------------------------------------------------------------------
+
+/// Every `*.ebl` in `dir`, sorted. Empty when the directory does not exist, which is not an
+/// error: a pool with no directory at all is already handled as "everything is missing".
+///
+/// Sorted because readdir() order is filesystem-dependent and a bank must load identically
+/// every time (doc 11, "same input, same output, every time"). Ambiguity is refused rather
+/// than resolved by order, but the scan count, the diagnostics and their order must not
+/// wobble between runs.
+std::vector<std::string> listEblFiles(const std::string& dir) {
+    std::vector<std::string> out;
+    DIR* handle = ::opendir(dir.c_str());
+    if (handle == nullptr) return out;
+    while (const struct dirent* item = ::readdir(handle)) {
+        const std::string name(item->d_name);
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".ebl") == 0) {
+            out.push_back(name);
+        }
+    }
+    ::closedir(handle);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+/// Reads the name from a pool file that holds exactly one E5S1, having validated the whole
+/// container first. Returns false -- with no error reported anywhere -- for anything that is
+/// not that shape: an unreadable file, a corrupt one, a monolith, one with no sample at all.
+///
+/// This is deliberate. These are files nobody asked for; a stray or damaged one sitting in
+/// the directory must not fail a bank that does not need it. A file that does get into the
+/// index has passed readContainer in full, and decoding it later applies every remaining
+/// check exactly as it would for a file found by id.
+bool readSoleSampleName(const std::string& path, std::string& name) {
+    MappedFile file;
+    std::string ignored;
+    if (file.open(path, ignored) != MappedFile::Status::Ok) return false;
+
+    const ByteView view = file.view();
+    Container container;
+    if (!readContainer(view, path, container, ignored)) return false;
+
+    const TocEntry* sole = nullptr;
+    std::size_t samples = 0;
+    for (const TocEntry& entry : container.toc) {
+        if (entry.tag != tags::E5S1) continue;
+        ++samples;
+        if (sole == nullptr) sole = &entry;
+    }
+    if (samples != 1) return false;
+
+    // Field offsets are from payload() == the body chunk's offset + 8.
+    const std::size_t at = static_cast<std::size_t>(sole->fileOffset) + 8 + kOffName;
+    return view.readName(at, 32, name);
+}
+
+/// Pool files that no requested id names, keyed by the name inside them. Built once per
+/// pool, lazily: constructing one of these is the only thing in the loader that lists a
+/// directory, and it happens only after a requested file has actually been found absent.
+class NameIndex {
+public:
+    bool built() const noexcept { return built_; }
+    std::size_t scanned() const noexcept { return scanned_; }
+
+    void build(const std::string& poolDir, const std::string& stem,
+               const std::vector<SampleRequest>& requests) {
+        built_ = true;
+
+        // "Unclaimed" is decided against what the .exb asked for, not against what turned
+        // up: the file for a requested id belongs to that id whether or not it exists.
+        std::set<std::string> claimed;
+        for (const SampleRequest& r : requests) claimed.insert(perFileName(stem, r.id));
+        claimed.insert(stem + ".ebl");  // a monolith is never a one-per-file candidate
+
+        for (const std::string& file : listEblFiles(poolDir)) {
+            if (claimed.count(file) != 0) continue;
+            ++scanned_;
+            std::string name;
+            const std::string path = poolDir + "/" + file;
+            if (!readSoleSampleName(path, name) || name.empty()) continue;
+            byName_[name].push_back(path);
+        }
+    }
+
+    /// Hands out the one unclaimed file named `name`, marking it used so it can never be
+    /// given to a second id. Returns nullptr, with `why` set to a parenthesised reason, if
+    /// there is no such file, if more than one carries that name, or if it is already gone.
+    const std::string* claim(const std::string& name, std::string& why) {
+        if (name.empty()) {
+            why = " (absent, and its .exb entry carries no name to match on)";
+            return nullptr;
+        }
+        const auto it = byName_.find(name);
+        if (it == byName_.end()) {
+            why = " (absent; no unclaimed pool file is named \"" + name + "\")";
+            return nullptr;
+        }
+        if (it->second.size() > 1) {
+            why = " (absent; the name \"" + name + "\" matches " + decimal(it->second.size())
+                + " unclaimed pool files -- ambiguous, left missing rather than guessed)";
+            return nullptr;
+        }
+        const std::string& path = it->second.front();
+        if (!consumed_.insert(path).second) {
+            why = " (absent; the only unclaimed pool file named \"" + name
+                + "\" was already claimed by another id)";
+            return nullptr;
+        }
+        return &path;
+    }
+
+private:
+    bool built_{false};
+    std::size_t scanned_{0};
+    std::map<std::string, std::vector<std::string>> byName_;
+    std::set<std::string> consumed_;
+};
 
 }  // namespace
 
@@ -258,14 +387,17 @@ bool decodeSampleChunk(const ByteView& view, const Chunk& chunk, std::uint16_t i
 std::string SamplePool::pathFor(const std::string& poolDir, const std::string& stem,
                                 std::uint16_t id, PoolLayout layout) {
     if (layout == PoolLayout::Monolithic) return poolDir + "/" + stem + ".ebl";
-    return poolDir + "/" + stem + "SL" + padTo3(id) + ".ebl";
+    return poolDir + "/" + perFileName(stem, id);
 }
 
 void SamplePool::clear() noexcept {
     entries_.clear();
     missing_.clear();
+    recovered_.clear();
     disabledLoops_.clear();
     maps_.clear();
+    nameIndexBuilt_ = false;
+    nameIndexSize_ = 0;
 }
 
 const SamplePool::Entry* SamplePool::findEntry(std::uint16_t id) const noexcept {
@@ -321,6 +453,8 @@ bool SamplePool::load(const std::string& poolDir, const std::string& stem,
               [](const Entry& a, const Entry& b) { return a.id < b.id; });
     std::sort(missing_.begin(), missing_.end(),
               [](const MissingSample& a, const MissingSample& b) { return a.id < b.id; });
+    std::sort(recovered_.begin(), recovered_.end(),
+              [](const RecoveredSample& a, const RecoveredSample& b) { return a.id < b.id; });
     return true;
 }
 
@@ -383,16 +517,48 @@ bool SamplePool::loadMonolith(const std::string& poolDir, const std::string& ste
 
 bool SamplePool::loadOnePerFile(const std::string& poolDir, const std::string& stem,
                                 const std::vector<SampleRequest>& requests, std::string& error) {
+    // Scaffolding for this one load. Nothing touches the directory until the first absent
+    // file asks it to, so a complete bank never lists its pool -- see SamplePool.h.
+    NameIndex index;
+
     for (const SampleRequest& r : requests) {
-        const std::string path = pathFor(poolDir, stem, r.id, PoolLayout::OnePerFile);
+        const std::string byId = pathFor(poolDir, stem, r.id, PoolLayout::OnePerFile);
+        std::string path = byId;
+        bool recovered = false;
 
         MappedFile file;
         std::string openError;
-        const MappedFile::Status status = file.open(path, openError);
+        MappedFile::Status status = file.open(path, openError);
+
         if (status == MappedFile::Status::NotFound) {
-            missing_.push_back(MissingSample{r.id, path});
-            continue;
+            // The id's own file is not there. Mo'Phatt and Orbit-3 renumbered their pool
+            // filenames; the name is the only surviving link back to the id.
+            if (!index.built()) {
+                index.build(poolDir, stem, requests);
+                nameIndexBuilt_ = true;
+                nameIndexSize_ = index.scanned();
+            }
+
+            std::string why;
+            const std::string* candidate = index.claim(r.name, why);
+            if (candidate == nullptr) {
+                missing_.push_back(MissingSample{r.id, byId + why});
+                continue;
+            }
+
+            path = *candidate;
+            status = file.open(path, openError);
+            if (status != MappedFile::Status::Ok) {
+                // It was readable moments ago during the scan. Something changed under us;
+                // that is a missing sample, not a corrupt bank.
+                missing_.push_back(MissingSample{
+                    r.id, byId + " (absent; the file matching \"" + r.name + "\" ("
+                        + path + ") could no longer be read)"});
+                continue;
+            }
+            recovered = true;
         }
+
         if (status != MappedFile::Status::Ok) {
             error = openError;
             return false;
@@ -401,11 +567,15 @@ bool SamplePool::loadOnePerFile(const std::string& poolDir, const std::string& s
         maps_.push_back(std::move(file));
         const ByteView view = maps_.back().view();
 
+        // From here a file found by name is treated exactly like one found by id: the same
+        // container validation, the same single-E5S1 requirement, the same decode, and the
+        // same consequence if any of it fails.
         Container container;
         if (!readContainer(view, path, container, error)) return false;
 
         // The degenerate monolith: exactly one sample, so the TOC index is 0 rather than
-        // the id -- the id lives in the filename. Take the single E5S1 entry.
+        // the id -- the id lives in the filename, and in a renumbered pool it does not even
+        // live there. Take the single E5S1 entry and trust the caller's id, never the index.
         const TocEntry* found = nullptr;
         std::size_t sampleEntries = 0;
         for (const TocEntry& e : container.toc) {
@@ -429,6 +599,7 @@ bool SamplePool::loadOnePerFile(const std::string& poolDir, const std::string& s
             return false;
         }
         if (loopDisabled) disabledLoops_.push_back(r.id);
+        if (recovered) recovered_.push_back(RecoveredSample{r.id, entry.name, path});
         entries_.push_back(std::move(entry));
     }
     return true;
