@@ -10,6 +10,12 @@ reference/audio/
 # Third-party sources fetched at build time
 external/
 
+# Cross-built measurement binaries (tools/sweep/host): rebuild with
+#   make -C tools/sweep/host
+tools/sweep/host/*.exe
+tools/sweep/host/*.dll
+tools/sweep/.venv/
+
 # Build output
 build/
 build-*/

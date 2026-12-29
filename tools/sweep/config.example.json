@@ -1,0 +1,76 @@
+{
+  "_comment": [
+    "Template for measuring Proteus VX. Copy, fill in the host paths, and set",
+    "freq_cc / q_cc to the MIDI CCs that the measurement bank's presets route to",
+    "Filter Freq and Filter Res. Do NOT guess those two numbers: Proteus VX stores",
+    "the knob-to-CC map under HKCU\\Software\\Creative Professional\\Proteus VX VSTi",
+    "\\Settings as 'Controller A' .. 'Controller P', and the preset's own patchcords",
+    "decide whether a knob reaches the filter at all. A wrong CC measures nothing",
+    "and the rig cannot tell: it will happily fit the unchanged response twice.",
+    "",
+    "reference_program must name a preset identical to the targets except that its",
+    "filter is one of the 13 tier-A conventional types (docs/07-filter-types.md),",
+    "wide open. reference_model below must then describe THAT filter, because its",
+    "response is added back to turn the ratio into an absolute response.",
+    "",
+    "notes is a list on purpose: one note cannot resolve a resonance narrower than",
+    "its own harmonic spacing. See transfer_db_multi() in sweep/analyse.py.",
+    "",
+    "targets: id/name/class/poles come straight from docs/07-filter-types.md.",
+    "The 18 tier-C types are the ones worth measuring; the other 32 are already",
+    "accurate from documentation and are only a cross-check."
+  ],
+
+  "host": {
+    "wine": "/path/to/Wine Staging.app/Contents/Resources/wine/bin/wine",
+    "wine_prefix": "/path/to/wineprefix",
+    "host_exe": "tools/sweep/host/vsthost.exe",
+    "plugin": "ProteusVX.dll",
+    "work_dir": "/path/to/scratch/pvx",
+    "sample_rate": 48000,
+    "block_size": 512,
+    "chunk": null
+  },
+
+  "freq_cc": 74,
+  "q_cc": 71,
+  "freq_min": 0,
+  "freq_max": 127,
+  "freq_checks": [32, 64, 96],
+  "q_positions": [64],
+  "q_scale": 0,
+  "notes": [21, 28, 33, 40, 45, 52],
+  "restarts": 16,
+
+  "reference_program": 0,
+  "reference_freq": 127,
+  "reference_model": {
+    "baseHz": 12000.0,
+    "qMult": 1.0,
+    "parallel": false,
+    "sections": [
+      { "freqRatio": 1.0, "q": 0.70710678, "mLP": 1.0, "mBP": 0.0, "mHP": 0.0, "gain": 1.0 }
+    ]
+  },
+
+  "targets": [
+    { "id": 33, "name": "PhazeShift1", "class": "PHA", "poles": 6,  "program": 1 },
+    { "id": 34, "name": "PhazeShift2", "class": "PHA", "poles": 6,  "program": 2 },
+    { "id": 35, "name": "FreakShifta", "class": "PHA", "poles": 12, "program": 3 },
+    { "id": 36, "name": "CruzPusher",  "class": "PHA", "poles": 12, "program": 4 },
+    { "id": 37, "name": "FlangerLite", "class": "FLG", "poles": 6,  "program": 5 },
+    { "id": 38, "name": "AngelzHairz", "class": "FLG", "poles": 12, "program": 6 },
+    { "id": 39, "name": "DreamWeava",  "class": "FLG", "poles": 12, "program": 7 },
+    { "id": 40, "name": "MeatyGizmo",  "class": "REZ", "poles": 12, "program": 8,  "parallel": true },
+    { "id": 41, "name": "DeadRinger",  "class": "REZ", "poles": 12, "program": 9,  "parallel": true },
+    { "id": 42, "name": "ZoomPeaks",   "class": "REZ", "poles": 12, "program": 10, "parallel": true },
+    { "id": 43, "name": "AcidRavage",  "class": "REZ", "poles": 12, "program": 11, "parallel": true },
+    { "id": 44, "name": "BassOMatic",  "class": "REZ", "poles": 12, "program": 12, "parallel": true },
+    { "id": 45, "name": "LucifersQ",   "class": "REZ", "poles": 12, "program": 13, "parallel": true },
+    { "id": 46, "name": "ToothComb",   "class": "REZ", "poles": 12, "program": 14, "parallel": true },
+    { "id": 47, "name": "EarBender",   "class": "WAH", "poles": 12, "program": 15 },
+    { "id": 48, "name": "FuzziFace",   "class": "DST", "poles": 12, "program": 16, "inLoopSaturation": true, "inputDrive": 1.0 },
+    { "id": 49, "name": "BlissBatz",   "class": "SFX", "poles": 6,  "program": 17 },
+    { "id": 50, "name": "KlangKling",  "class": "SFX", "poles": 12, "program": 18 }
+  ]
+}
