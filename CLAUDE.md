@@ -21,6 +21,14 @@ play it like the hardware.
 4. Parameter IDs are frozen. Changing one needs an ADR and a state migration.
 5. Every feature branch is its own branch, pushed, merged by PR only. Never merge to main locally.
 6. Verify the build before you commit. A broken main blocks three other agents.
+7. **Research agents never write to this repository.** A spawned agent that investigates
+   something returns its findings as its final message, and a human-reviewed commit puts them in.
+   Research agents work only in the scratch directory. This already went wrong once: an agent
+   wrote `docs/10-rossum-patent.md` straight into the tree. The content was good and it was kept,
+   but it reached the working tree without review, and the only reason it was caught is that
+   `git status` was read before committing. Read the staged file list, every time.
+8. **This plugin gets used live.** A crash on stage cannot be undone or apologised for.
+   `docs/11-live-performance.md` is not advisory — it is the acceptance bar.
 
 ## Layout
 ```

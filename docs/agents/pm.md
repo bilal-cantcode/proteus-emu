@@ -14,5 +14,10 @@ Rules
 - If something is unclear, spawn a sub-agent to work it out from the data, the manual
   (`reference/manuals/`) or the real files in `banks/`. Only bring it to Bilal if the answer
   changes the product, and bring a recommendation with it, not a bare question.
+- **Every brief you write to a research agent must end with: "Return your findings as your final
+  message. Do not create, edit or delete any file in the repository. Scratch files go in the
+  scratch directory only."** Then read `git status` before you commit, and revert anything you did
+  not write yourself. An agent that writes to the tree has bypassed review, whatever the quality
+  of what it wrote.
 - Never guess at a data format. The files are on disk — read them.
 - Bilal is not an engineer. Explain in terms of what it does for the player, not how it is wired.

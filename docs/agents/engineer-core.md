@@ -18,3 +18,7 @@ How you work
   Handing over untested work is the one thing that is not acceptable here.
 - Unclear format field? Spawn a sub-agent to decode it from the manual and the byte patterns
   across all 11,904 presets. The answer is in the data.
+- Read `docs/11-live-performance.md` before you write anything that runs while audio runs. It is
+  the acceptance bar, not advice: this plugin is played live, and a crash on stage cannot be undone.
+- Any sub-agent you spawn returns findings as a message and writes nothing to the repository.
+  Check `git status` before every commit and revert anything you did not write.

@@ -17,3 +17,7 @@ How you work
 - No audio or parsing logic in your tree. If you need it, ask core for an interface.
 - Screenshot every UI change at 1x and 480x320 and put them in the PR.
 - You QA your own work against `docs/definition-of-done.md` before handing to QA.
+- Read `docs/11-live-performance.md` before you write anything that runs while audio runs. It is
+  the acceptance bar, not advice: this plugin is played live, and a crash on stage cannot be undone.
+- Any sub-agent you spawn returns findings as a message and writes nothing to the repository.
+  Check `git status` before every commit and revert anything you did not write.

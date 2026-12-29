@@ -13,4 +13,11 @@ No work hands off to QA, and no PR opens, until all of these are true.
 7. `pluginval --strictness-level 8` passes; on macOS `auval` passes.
 8. The engineer has written, in the PR, what they tested and what they did **not** test.
 
+9. For anything that runs while audio runs: `docs/11-live-performance.md` is satisfied and
+   demonstrated. Real-time safety is proven by a check, not asserted in a PR description.
+
 QA is the gate, not the safety net. An engineer who hands over untested work has not finished.
+
+**This plugin is used on stage.** A crash, a dropout, a stuck note or a session that will not
+reload are all the same severity: they end a performance. When in doubt about whether something is
+real-time safe, it is not — move it off the audio thread.
