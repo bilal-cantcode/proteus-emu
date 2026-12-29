@@ -36,6 +36,39 @@ static_assert(sizeof(kCensus) / sizeof(kCensus[0]) == kFilterTypeCensusCodes,
 /// Do not populate a row from the structural argument in ADR 0003 §1. It matches docs/07 on two
 /// of its three groups and does not close on the third, and a filter that is one row out is heard
 /// as "the emulation is off", not seen as a bug.
+///
+/// ---------------------------------------------------------------------------------------
+/// AND DO NOT POPULATE IT FROM THE BETTER ARGUMENT EITHER, WHICH WAS TRIED AND REVERTED.
+/// ---------------------------------------------------------------------------------------
+/// The stored byte decomposes as `(class << 3) | index`, and unlike ADR 0003 §1's split this one
+/// predicts which codes are ABSENT. Five predictions, all confirmed over all 104,329 layers:
+/// no codes 3..7 (LPF has exactly three non-12-pole members), no code 10 (HPF has two; docs/07
+/// lists no 6-pole HPF), no codes 19..23 (BPF has three), no codes 35..39 (EQ+ has three), and
+/// NO CLASS AT ALL in 40..47, because EQ− has ZERO non-12-pole members so the whole group should
+/// be missing rather than short. Separately, codes 131..163 are exactly 33 contiguous codes and
+/// docs/07 independently counts exactly 33 twelve-pole filters.
+///
+/// So codes 0, 1, 2 = Smooth, Classic, Steeper (2-, 4-, 6-pole LPF), 8, 9 = Shallow, Deeper, and
+/// 16, 17, 18 = Band-pass1, Band-pass2, ContraBand. That was written, and it was REVERTED, and
+/// the reason is the thing to carry forward:
+///
+///   **Routing these eight codes made the instrument 26x QUIETER, not more accurate.**
+///
+/// `tests/unit/test_voice.cpp`'s "a preset loads, resolves and plays" went from peak 0.350 to
+/// 0.013 on one factory preset. The cause is not the mapping. It is that **the median stored
+/// `frequency01` for code 0 is 0.000, and 86.9% of its 23,160 layers are below 0.25** — and
+/// `docs/05` says FilterFreq is the Z-plane MORPH AXIS, on which 0 is a perfectly ordinary
+/// position, while `ZPlaneFilter` currently treats 0 as a closed cutoff. Put a real filter on
+/// those layers and they go nearly silent.
+///
+/// **The filter-code mapping therefore cannot be switched on by itself.** It needs the Freq axis
+/// settled first, and that is the same Proteus VX session (ADR 0003, docs/13 §4) — so the two
+/// are one piece of work and not two. Measuring the codes without the axis would produce a table
+/// that looks right and sounds broken, which is precisely the failure ADR 0003 set out to avoid,
+/// arrived at from a direction it did not anticipate.
+///
+/// Until then, an unresolved code leaves the player's own filter selection alone rather than
+/// forcing a filter onto it. See docs/07 §"Why the codes are not switched on yet".
 constexpr const char* kKnownNames[256] = {};
 
 /// The one name that is not a guess. See `kFilterBypassCode`.
