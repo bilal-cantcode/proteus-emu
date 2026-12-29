@@ -195,7 +195,7 @@ void decodeOscillator(const ByteView& v, const Chunk& c, OscillatorParams& out,
 
     bool clamped = false;
     out.fineTuneCents         = readBounded(v, p + 16, -100.0f, 100.0f, 0.0f, clamped);
-    out.glideSecondsPerOctave = readBounded(v, p + 20,    0.0f,  32.0f, 0.0f, clamped);
+    out.glideSecondsPerOctave = readBounded(v, p + 20,    0.0f,  64.0f, 0.0f, clamped);
     out.basePercent           = readBounded(v, p + 27,    0.0f, 100.0f, 0.0f, clamped);
     out.gatedPercent          = readBounded(v, p + 31,    0.0f, 100.0f, 0.0f, clamped);
     out.unknownEnum8b         = readU8Or(v, p + 25, 0);

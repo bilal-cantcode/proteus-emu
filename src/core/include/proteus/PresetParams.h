@@ -137,8 +137,9 @@ struct EnvelopeParams {
 
 /// The 17 shapes in the manual's figure, in the order it draws them.
 ///
-/// PROVEN that the stored byte is the shape and that it is 0..16: it matches the .syx's
-/// own shape field on 6,311 of 6,604 readings. INFERRED that the index order is the
+/// PROVEN that the stored byte is the shape: it matches the .syx's
+/// own shape field on 6,311 of 6,604 readings. Only 0..15 occur in the corpus, so
+/// the 17th shape is never used by a factory preset. INFERRED that the index order is the
 /// manual's drawing order — the figure is a picture, not a numbered table, so the
 /// assignment of index to name is the one thing here a real unit could still correct.
 /// `shapeIndex` is kept as the raw byte precisely so that correction costs nothing.
@@ -266,7 +267,7 @@ struct OscillatorParams {
     /// the manual's own unit for Fine. Range +-100 cents.
     float       fineTuneCents{0.0f};
 
-    /// INFERRED. Glide rate in seconds per octave; observed [0, 16.66]. The manual's
+    /// INFERRED. Glide rate in seconds per octave; observed [0, 32.74]. The manual's
     /// Glide page shows "sec/oct", and this is the only E5Oc float with a seconds-like
     /// range. Non-zero in too few layers for the .syx check to confirm the position.
     float glideSecondsPerOctave{0.0f};
