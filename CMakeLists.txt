@@ -23,6 +23,7 @@ add_subdirectory(src/core)
 
 if(PROTEUS_BUILD_TOOLS)
     add_subdirectory(tools/inspect)
+    add_subdirectory(tools/paramdoc)
 endif()
 
 if(PROTEUS_BUILD_PLUGIN)
@@ -32,6 +33,8 @@ if(PROTEUS_BUILD_PLUGIN)
         GIT_SHALLOW    TRUE)
     FetchContent_MakeAvailable(JUCE)
     add_subdirectory(src/plugin)
+    # Renders the editor to PNG at exact sizes for the definition-of-done screenshots.
+    add_subdirectory(tools/uishot)
 endif()
 
 if(PROTEUS_BUILD_TESTS)

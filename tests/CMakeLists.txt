@@ -10,3 +10,8 @@ if(DEFINED PROTEUS_TEST_BANKS)
 endif()
 include(Catch)
 catch_discover_tests(proteus_tests)
+
+# The plugin-side suite needs JUCE, so it only exists when the plugin is being built.
+if(PROTEUS_BUILD_PLUGIN)
+    add_subdirectory(plugin)
+endif()
