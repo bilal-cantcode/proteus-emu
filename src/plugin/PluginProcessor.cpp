@@ -1,242 +1,298 @@
-// PluginProcessor.cpp — the JUCE shell around proteus_core's voice engine.
-//
-// This is the only file in this change that knows JUCE exists (ADR 0001). It owns
-// three things and nothing else: the host contract, the MIDI-to-note translation,
-// and the loader thread. All the DSP is in src/core.
-//
-// WHERE THE BANK COMES FROM. A shipped build must not have a path to anybody's
-// E-MU data compiled into it, and this pass has no browser or state yet, so the
-// bank is named by the environment:
-//
-//   PROTEUS_BANK    a .exb file, or a directory holding one (searched one level
-//                   deep, so either a bank directory or a banks/exb root works)
-//   PROTEUS_PRESET  preset index within that bank, default 0
-//
-// With neither set the plugin loads, validates, passes auval and renders silence.
-// That is deliberate: a missing bank is not an error, it is an empty instrument.
-// The browser and persisted state replace this in a later pass; the engine side of
-// it — `publishPreset` off the audio thread, an atomic pointer read on it — is
-// already the final design and does not change when the UI arrives.
-//
-// WHAT processBlock IS ALLOWED TO DO (docs/11). It reads one atomic pointer, splits
-// the block at MIDI event positions and renders. It does not allocate, lock, open a
-// file, join a thread or throw. The bank is loaded on a std::thread and published
-// with a release store; the Bank object itself is owned here and outlives every
-// voice that can reference it, because it is only destroyed in this destructor,
-// after the host has stopped calling processBlock.
-#include <juce_audio_processors/juce_audio_processors.h>
-#include <juce_dsp/juce_dsp.h>
+#include "PluginProcessor.h"
 
-#include <atomic>
-#include <cstdlib>
-#include <memory>
-#include <string>
-#include <thread>
+#include "ParameterLayout.h"
+#include "PluginEditor.h"
 
-#include "proteus/Bank.h"
-#include "proteus/VoiceEngine.h"
+namespace proteus::ui {
 
 namespace {
-
-/// Resolves PROTEUS_BANK to an actual .exb. Loader thread only — this touches the
-/// file system.
-juce::File findBankFile() {
-    const char* env = std::getenv("PROTEUS_BANK");
-    if (env == nullptr || *env == '\0') return {};
-
-    const juce::File given(juce::String::fromUTF8(env));
-    if (given.existsAsFile()) return given;
-    if (!given.isDirectory()) return {};
-
-    // A bank directory, or a root holding bank directories.
-    auto direct = given.findChildFiles(juce::File::findFiles, false, "*.exb");
-    if (!direct.isEmpty()) return direct[0];
-    auto nested = given.findChildFiles(juce::File::findFiles, true, "*.exb");
-    return nested.isEmpty() ? juce::File{} : nested[0];
-}
-
-int presetIndexFromEnvironment() {
-    const char* env = std::getenv("PROTEUS_PRESET");
-    if (env == nullptr || *env == '\0') return 0;
-    const int n = std::atoi(env);
-    return n > 0 ? n : 0;
-}
-
+constexpr const char* kStateRoot    = "ProteusEmuState";
+constexpr const char* kBanksRootKey = "banksRoot";
+constexpr const char* kPatternKey   = "arpPattern";
+constexpr const char* kVersionKey   = "stateVersion";
 }  // namespace
 
-class ProteusEmuProcessor : public juce::AudioProcessor {
-public:
-    ProteusEmuProcessor()
-        : AudioProcessor(BusesProperties().withOutput("Out", juce::AudioChannelSet::stereo(),
-                                                      true)) {
-        startLoaderIfConfigured();
+ProteusEmuProcessor::ProteusEmuProcessor()
+    : AudioProcessor(BusesProperties().withOutput("Out", juce::AudioChannelSet::stereo(), true)),
+      apvts(*this, nullptr, "params", buildParameterLayout())
+{
+    editPattern = makeDefaultPattern();
+    publishedSlots[0] = editPattern;
+    publishedSlots[1] = editPattern;
+
+    viewState.setProperty("page", 0, nullptr);
+    viewState.setProperty("layer", 0, nullptr);
+    viewState.setProperty("step", 0, nullptr);
+    viewState.setProperty("stepPage", 0, nullptr);
+    viewState.setProperty("arpField", 0, nullptr);
+}
+
+ProteusEmuProcessor::~ProteusEmuProcessor() = default;
+
+ArpPattern ProteusEmuProcessor::makeDefaultPattern()
+{
+    // A plain rising octave arpeggio: eight steps of 0, +3, +7, +12 and back down, eighth notes,
+    // played velocity. It is a pattern a player can hear immediately and recognise as working,
+    // and every field in it is legal: key offsets inside -48..+48, DUR 7 (an eighth), RPT 1,
+    // VEL 0 meaning "use the played velocity", and an End step to set the length.
+    ArpPattern p{};
+    std::memset(p.name, 0, sizeof(p.name));
+    std::strncpy(p.name, "Init Arp", kArpNameChars);
+    p.slot = 0;
+    p.bankId = 0;
+    p.deviceId = 0;
+
+    constexpr std::int8_t offsets[] = { 0, 3, 7, 12, 7, 3, 0, -12 };
+    constexpr int count = static_cast<int>(sizeof(offsets) / sizeof(offsets[0]));
+
+    for (int i = 0; i < count; ++i)
+        p.steps[i] = ArpStep{ offsets[i], 0, 7, 1 };
+
+    p.steps[count] = ArpStep{ kArpKeyEnd, 0, 7, 1 };
+
+    // Everything past End still has to be a valid record, because the player can walk into it and
+    // the editor draws it dimmed rather than hiding it.
+    for (int i = count + 1; i < static_cast<int>(kArpMaxSteps); ++i)
+        p.steps[i] = ArpStep{ kArpKeyEnd, 0, 7, 1 };
+
+    p.length = static_cast<std::uint8_t>(count);
+    p.declaredLength = static_cast<std::uint16_t>(count);
+    return p;
+}
+
+bool ProteusEmuProcessor::isBusesLayoutSupported(const BusesLayout& layout) const
+{
+    // Stereo or mono out, and nothing in. A host that offers something else gets a clean no
+    // rather than a plugin that loads and then produces nothing anybody expected.
+    const auto& out = layout.getMainOutputChannelSet();
+    if (out != juce::AudioChannelSet::stereo() && out != juce::AudioChannelSet::mono())
+        return false;
+    return layout.getMainInputChannels() == 0;
+}
+
+void ProteusEmuProcessor::prepareToPlay(double, int)
+{
+    telemetry.reset();
+    telemetry.voiceLimit.store(
+        juce::roundToInt(apvts.getRawParameterValue(
+            scopeParamId(params::Scope::Global, "engine", "voice_limit"))->load()),
+        std::memory_order_relaxed);
+}
+
+void ProteusEmuProcessor::releaseResources()
+{
+    telemetry.reset();
+}
+
+void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    // Denormals are flushed for the whole block, before anything else. One denormal storm mid-set
+    // is indistinguishable from a crash (docs/11-live-performance.md).
+
+    for (int ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
+        buffer.clear(ch, 0, buffer.getNumSamples());
+
+    // There is no voice engine on this branch, so the output is silence. This is a real clear, not
+    // a placeholder that will later be forgotten: when the engine lands it renders into this
+    // buffer and the metering below starts reading something other than zero.
+    buffer.clear();
+
+    // MIDI passes straight through. The arpeggiator produces no notes yet; when it does, it will
+    // add them here. Clearing the buffer instead would eat the player's own notes, which is worse
+    // than silence because it looks like the plugin is broken rather than unfinished.
+    juce::ignoreUnused(midi);
+
+    // --- telemetry -----------------------------------------------------------------------
+    // Relaxed atomic stores only. No allocation, no locks, no IO, nothing that can block.
+    float peakL = 0.0f, peakR = 0.0f;
+    if (buffer.getNumChannels() > 0)
+        peakL = buffer.getMagnitude(0, 0, buffer.getNumSamples());
+    if (buffer.getNumChannels() > 1)
+        peakR = buffer.getMagnitude(1, 0, buffer.getNumSamples());
+
+    telemetry.peakLeft.store(peakL, std::memory_order_relaxed);
+    telemetry.peakRight.store(peakR, std::memory_order_relaxed);
+
+    // The audio thread stores the transport position and nothing more. Turning a position into a
+    // step index needs the duration table and a walk over 32 steps, so the UI timer does that.
+    if (auto* playHead = getPlayHead()) {
+        if (const auto pos = playHead->getPosition()) {
+            telemetry.transportRunning.store(pos->getIsPlaying(), std::memory_order_relaxed);
+            if (const auto ppq = pos->getPpqPosition())
+                telemetry.ppqPosition.store(*ppq, std::memory_order_relaxed);
+            if (const auto bpm = pos->getBpm())
+                telemetry.hostBpm.store(*bpm, std::memory_order_relaxed);
+        }
+    } else {
+        telemetry.transportRunning.store(false, std::memory_order_relaxed);
+    }
+}
+
+juce::AudioProcessorEditor* ProteusEmuProcessor::createEditor()
+{
+    return new ProteusEmuEditor(*this);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pattern publication
+// ---------------------------------------------------------------------------------------------
+void ProteusEmuProcessor::publishPattern()
+{
+    // Write the slot the audio thread is NOT reading, then flip. A trivially copyable 164-byte
+    // struct, so the copy cannot allocate or throw.
+    const int target = 1 - liveSlot.load(std::memory_order_relaxed);
+    publishedSlots[static_cast<std::size_t>(target)] = editPattern;
+    liveSlot.store(target, std::memory_order_release);
+}
+
+void ProteusEmuProcessor::setEditPattern(const ArpPattern& p)
+{
+    editPattern = p;
+
+    // Length is the index of the first End step, never the declared count: the count at 0x0C
+    // disagrees with reality in 1,848 of the 4,200 factory files, so it is recomputed on every
+    // edit rather than trusted.
+    editPattern.length = static_cast<std::uint8_t>(kArpMaxSteps);
+    for (std::size_t i = 0; i < kArpMaxSteps; ++i) {
+        if (editPattern.steps[i].key == kArpKeyEnd) {
+            editPattern.length = static_cast<std::uint8_t>(i);
+            break;
+        }
     }
 
-    ~ProteusEmuProcessor() override {
-        // Joined here, never on the audio thread. By the time the destructor runs the
-        // host has stopped calling processBlock, so the Bank that voices point into
-        // is safe to release.
-        if (loader_.joinable()) loader_.join();
+    publishPattern();
+    if (onPatternChanged) onPatternChanged();
+}
+
+void ProteusEmuProcessor::setStep(int stepIndex, const ArpStep& step)
+{
+    if (stepIndex < 0 || stepIndex >= static_cast<int>(kArpMaxSteps)) return;
+    auto p = editPattern;
+    p.steps[static_cast<std::size_t>(stepIndex)] = step;
+    setEditPattern(p);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Banks
+// ---------------------------------------------------------------------------------------------
+juce::File ProteusEmuProcessor::getBanksRoot() const
+{
+    const juce::ScopedLock sl(pathLock);
+    return banksRoot;
+}
+
+void ProteusEmuProcessor::setBanksRoot(const juce::File& dir)
+{
+    {
+        const juce::ScopedLock sl(pathLock);
+        banksRoot = dir;
+        loadMessage = "Scanning " + dir.getFileName() + "...";
     }
 
-    // -----------------------------------------------------------------------
-    void prepareToPlay(double sampleRate, int samplesPerBlock) override {
-        engine_.prepare(sampleRate);
-        // The second channel a mono host does not give us. Sized here, on the
-        // message thread, and never resized on the audio thread: if a host ever
-        // hands us a longer block than it promised, processBlock slices instead of
-        // reallocating.
-        scratchRight_.setSize(1, juce::jmax(samplesPerBlock, 512), false, false, true);
-        // docs/11: sample-rate and buffer-size changes mid-session must not leave a
-        // voice behind at the old rate.
-        engine_.allNotesOff();
+    arpLibrary.onScanFinished = [this] {
+        const auto idx = arpLibrary.getIndex();
+        const juce::ScopedLock sl(pathLock);
+        if (idx->filesScanned == 0) {
+            loadMessage = "No arp dumps found under " + idx->scannedPath;
+        } else {
+            loadMessage = juce::String(idx->entries.size()) + " patterns from "
+                        + juce::String(idx->filesScanned) + " files, "
+                        + juce::String(idx->duplicatesCollapsed) + " duplicates collapsed";
+            if (idx->filesRejected > 0)
+                loadMessage += ", " + juce::String(idx->filesRejected) + " rejected";
+        }
+    };
+
+    arpLibrary.beginScan(dir);
+}
+
+juce::String ProteusEmuProcessor::getLoadMessage() const
+{
+    const juce::ScopedLock sl(pathLock);
+    return loadMessage;
+}
+
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+void ProteusEmuProcessor::getStateInformation(juce::MemoryBlock& destData)
+{
+    juce::ValueTree root{ kStateRoot };
+    root.setProperty(kVersionKey, params::kStateVersion, nullptr);
+    root.appendChild(apvts.copyState(), nullptr);
+    root.appendChild(viewState.createCopy(), nullptr);
+
+    root.setProperty(kBanksRootKey, getBanksRoot().getFullPathName(), nullptr);
+
+    // The pattern is saved as its original 285-byte SysEx record, which `encodeArp` round-trips
+    // byte-for-byte across all 4,200 factory files. That is both the smallest and the most
+    // durable representation available: if our struct ever changes shape, the bytes still parse.
+    std::array<std::uint8_t, kArpFileSize> encoded{};
+    if (encodeArp(editPattern, std::span<std::uint8_t>(encoded)) == sysex::Status::Ok)
+        root.setProperty(kPatternKey, juce::Base64::toBase64(encoded.data(), encoded.size()),
+                         nullptr);
+
+    if (auto xml = root.createXml()) copyXmlToBinary(*xml, destData);
+}
+
+void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
+{
+    // A session that will not reload is a set that does not happen. Every step below fails soft:
+    // a missing, unknown or malformed field leaves that part at its default and the rest of the
+    // state still loads. Nothing here can throw into the host.
+    auto xml = getXmlFromBinary(data, sizeInBytes);
+    if (xml == nullptr) return;
+
+    auto root = juce::ValueTree::fromXml(*xml);
+    if (!root.isValid()) return;
+
+    // Tolerate state written before this wrapper existed: a bare APVTS tree with no root.
+    if (root.hasType("params")) {
+        apvts.replaceState(root);
+        return;
     }
+    if (!root.hasType(kStateRoot)) return;
 
-    void releaseResources() override { engine_.allNotesOff(); }
+    // The version is read but not enforced. A newer file opened in an older build should load
+    // what it understands rather than refuse: refusing is the failure mode that ends a set.
+    const int version = root.getProperty(kVersionKey, 0);
+    juce::ignoreUnused(version);
 
-    bool isBusesLayoutSupported(const BusesLayout& layouts) const override {
-        const auto& out = layouts.getMainOutputChannelSet();
-        return out == juce::AudioChannelSet::stereo() || out == juce::AudioChannelSet::mono();
-    }
+    if (auto params = root.getChildWithName("params"); params.isValid())
+        apvts.replaceState(params);
 
-    void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) override {
-        // Belt and braces over the engine's own ScopedFlushDenormals: JUCE restores
-        // the host's FP mode on scope exit too, and one denormal storm mid-set is
-        // indistinguishable from a crash (docs/11).
-        const juce::ScopedNoDenormals noDenormals;
+    if (auto view = root.getChildWithName("view"); view.isValid())
+        viewState.copyPropertiesFrom(view, nullptr);
 
-        const int numSamples = buffer.getNumSamples();
-        const int numChannels = buffer.getNumChannels();
-        if (numSamples <= 0 || numChannels <= 0) return;
-
-        float* const left = buffer.getWritePointer(0);
-        float* const right = numChannels > 1 ? buffer.getWritePointer(1) : nullptr;
-
-        // Split the block at every MIDI event so notes land on the sample they were
-        // sent on, not on the block boundary. docs/03: "events sample-accurate
-        // within the block".
-        int cursor = 0;
-        for (const juce::MidiMessageMetadata metadata : midi) {
-            const int at = juce::jlimit(0, numSamples, metadata.samplePosition);
-            if (at > cursor) {
-                renderSpan(left + cursor, right != nullptr ? right + cursor : nullptr,
-                           at - cursor);
-                cursor = at;
+    if (root.hasProperty(kPatternKey)) {
+        juce::MemoryOutputStream decoded;
+        if (juce::Base64::convertFromBase64(decoded, root.getProperty(kPatternKey).toString())
+            && decoded.getDataSize() == kArpFileSize) {
+            ArpPattern restored{};
+            if (parseArp(std::span<const std::uint8_t>(
+                             static_cast<const std::uint8_t*>(decoded.getData()),
+                             decoded.getDataSize()),
+                         restored) == sysex::Status::Ok) {
+                editPattern = restored;
+                publishPattern();
             }
-            handle(metadata.getMessage());
         }
-        if (cursor < numSamples)
-            renderSpan(left + cursor, right != nullptr ? right + cursor : nullptr,
-                       numSamples - cursor);
-
-        for (int ch = 2; ch < numChannels; ++ch) buffer.clear(ch, 0, numSamples);
-
-        // The engine plays the internal voices; MIDI out belongs to the sequencer
-        // pass. Clearing it keeps the host from echoing our input back out.
-        midi.clear();
+        // A pattern that will not decode leaves the default in place. The set still happens.
     }
 
-    // -----------------------------------------------------------------------
-    juce::AudioProcessorEditor* createEditor() override {
-        return new juce::GenericAudioProcessorEditor(*this);
-    }
-    bool hasEditor() const override { return true; }
-
-    const juce::String getName() const override { return "Proteus Emu"; }
-    bool acceptsMidi() const override { return true; }
-    bool producesMidi() const override { return true; }
-    bool isMidiEffect() const override { return false; }
-    /// The default amp release is 120 ms; a quarter second covers it with room.
-    double getTailLengthSeconds() const override { return 0.25; }
-
-    // Programs stay at one until the preset browser and the frozen parameter set
-    // exist (docs/01). A bank's presets are not exposed as host programs yet
-    // precisely because the count would then change under a host that has cached it.
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram(int) override {}
-    const juce::String getProgramName(int) override { return "Proteus Emu"; }
-    void changeProgramName(int, const juce::String&) override {}
-
-    // No parameters are frozen yet, so there is nothing to persist. The version tag
-    // goes in now so the first real schema can be migrated from it rather than
-    // guessed at (docs/11: "State save and restore must never fail").
-    void getStateInformation(juce::MemoryBlock& destination) override {
-        juce::ValueTree state("ProteusEmuState");
-        state.setProperty("version", 1, nullptr);
-        juce::MemoryOutputStream stream(destination, false);
-        state.writeToStream(stream);
+    if (root.hasProperty(kBanksRootKey)) {
+        const juce::File dir{ root.getProperty(kBanksRootKey).toString() };
+        if (dir.isDirectory()) setBanksRoot(dir);
     }
 
-    void setStateInformation(const void* data, int sizeInBytes) override {
-        if (data == nullptr || sizeInBytes <= 0) return;
-        const juce::ValueTree state =
-            juce::ValueTree::readFromData(data, static_cast<std::size_t>(sizeInBytes));
-        // An unknown or unreadable field must never abort a load.
-        juce::ignoreUnused(state);
-    }
+    if (onPatternChanged) onPatternChanged();
+}
 
-private:
-    void handle(const juce::MidiMessage& message) noexcept {
-        if (message.isNoteOn()) {
-            engine_.noteOn(static_cast<std::uint8_t>(message.getNoteNumber()),
-                           static_cast<std::uint8_t>(message.getVelocity()));
-        } else if (message.isNoteOff()) {
-            engine_.noteOff(static_cast<std::uint8_t>(message.getNoteNumber()));
-        } else if (message.isAllNotesOff() || message.isAllSoundOff()
-                   || message.isResetAllControllers()) {
-            // docs/11: "MIDI panic: all-notes-off clears every voice ...
-            // immediately. A stuck note is a bug of the same severity as a crash."
-            engine_.allNotesOff();
-        }
-    }
+}  // namespace proteus::ui
 
-    /// Renders `count` samples. `right` is null on a mono host, in which case the
-    /// stereo render goes into the pre-sized scratch channel and is folded down —
-    /// sliced to the scratch size so nothing is ever reallocated here.
-    void renderSpan(float* left, float* right, int count) noexcept {
-        if (right != nullptr) {
-            engine_.render(left, right, count);
-            return;
-        }
-        float* scratch = scratchRight_.getWritePointer(0);
-        const int capacity = juce::jmax(1, scratchRight_.getNumSamples());
-        for (int offset = 0; offset < count;) {
-            const int len = juce::jmin(capacity, count - offset);
-            engine_.render(left + offset, scratch, len);
-            for (int n = 0; n < len; ++n)
-                left[offset + n] = 0.5f * (left[offset + n] + scratch[n]);
-            offset += len;
-        }
-    }
-
-    void startLoaderIfConfigured() {
-        if (std::getenv("PROTEUS_BANK") == nullptr) return;
-        loader_ = std::thread([this] {
-            const juce::File exb = findBankFile();
-            if (exb == juce::File{}) return;
-            auto bank = std::make_unique<proteus::Bank>();
-            std::string error;
-            if (!bank->load(exb.getFullPathName().toStdString(), error)) {
-                // A bank that fails validation is rejected; whatever was live stays
-                // live. Nothing is half-built (docs/11).
-                juce::Logger::writeToLog("Proteus Emu: " + juce::String(error));
-                return;
-            }
-            const int wanted = presetIndexFromEnvironment();
-            const int index = wanted < static_cast<int>(bank->presets().size()) ? wanted : 0;
-            bank_ = std::move(bank);
-            // Release store: the audio thread sees a fully-built bank or no bank.
-            engine_.publishPreset(bank_.get(), static_cast<std::uint16_t>(index));
-        });
-    }
-
-    proteus::VoiceEngine engine_;
-    std::unique_ptr<proteus::Bank> bank_;
-    std::thread loader_;
-    juce::AudioBuffer<float> scratchRight_;
-
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ProteusEmuProcessor)
-};
-
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new ProteusEmuProcessor(); }
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new proteus::ui::ProteusEmuProcessor();
+}
