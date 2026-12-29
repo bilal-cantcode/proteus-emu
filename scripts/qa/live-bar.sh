@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # The live-performance gate report.
 #
-#   scripts/qa/live-bar.sh [--build-dir build] [--banks <dir>] [--quick]
+#   scripts/qa/live-bar.sh [--build-dir build] [--plugin-build-dir build-plugin]
+#                          [--banks <dir>] [--quick] [--host-report <file>]
+#                          [--host-soak-seconds N]
+#
+# Three things feed it: ctest (the core suite), scripts/qa/run-pluginval.sh (the built plugin
+# binaries through a real validator) and scripts/qa/run-host-checks.sh (tools/hostrig, which
+# drives the plugin through the AudioProcessor contract a DAW uses and measures what comes out).
+# --quick skips the two slow ones, which means the lines they answer read PENDING — correctly,
+# because in a --quick run nobody measured them.
 #
 # Walks every line of docs/11-live-performance.md and says, for each one, whether it is checked
 # and whether it passes. Written for the person who is going to play this on stage, not for an
@@ -21,14 +29,20 @@
 set -uo pipefail
 
 BUILD_DIR="build"
+PLUGIN_BUILD_DIR="build-plugin"
 BANKS=""
 QUICK=0
+HOST_REPORT=""
+HOST_SOAK_SECONDS=120
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --build-dir) BUILD_DIR="$2"; shift 2 ;;
-        --banks)     BANKS="$2"; shift 2 ;;
-        --quick)     QUICK=1; shift ;;
+        --build-dir)        BUILD_DIR="$2"; shift 2 ;;
+        --plugin-build-dir) PLUGIN_BUILD_DIR="$2"; shift 2 ;;
+        --banks)            BANKS="$2"; shift 2 ;;
+        --quick)            QUICK=1; shift ;;
+        --host-report)      HOST_REPORT="$2"; shift 2 ;;
+        --host-soak-seconds) HOST_SOAK_SECONDS="$2"; shift 2 ;;
         -h|--help)   sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -53,6 +67,59 @@ row() {
 }
 
 heading() { printf '\n%s\n' "$1"; printf '%s\n' "$(printf '%.0s-' {1..100})"; }
+
+# ---------------------------------------------------------------------------------------------
+# The host rig.
+#
+# Everything in docs/11 §3, and the §5 lines about soak and the device matrix, is about the plugin
+# running inside a host. None of it can be answered by ctest, so `tools/hostrig` drives the plugin
+# through the AudioProcessor contract a DAW uses and prints one `RESULT <id> <verdict> <detail>`
+# line per requirement. This reads those lines rather than re-deciding anything in bash: the
+# measurement belongs to whatever did the measuring.
+# ---------------------------------------------------------------------------------------------
+HOST_OUTPUT=""
+
+load_host_report() {
+    if [[ -n "$HOST_REPORT" ]]; then
+        if [[ -r "$HOST_REPORT" ]]; then
+            HOST_OUTPUT="$(cat "$HOST_REPORT")"
+        else
+            HOST_OUTPUT="RESULT-MISSING cannot read $HOST_REPORT"
+        fi
+        return
+    fi
+    if [[ $QUICK -eq 1 ]]; then
+        HOST_OUTPUT="RESULT-MISSING --quick: the host rig was not run"
+        return
+    fi
+    HOST_OUTPUT="$(scripts/qa/run-host-checks.sh --build-dir "$PLUGIN_BUILD_DIR" \
+                      --soak-seconds "$HOST_SOAK_SECONDS" all 2>&1)"
+}
+
+# rig_row <result-id> <requirement text>
+#
+# Reads one verdict out of the rig's output. An id the rig never printed is PENDING with the
+# rig's own reason for not being there — never a pass, and never silence.
+rig_row() {
+    local id="$1" requirement="$2"
+    local line
+    line="$(grep -m1 "^RESULT ${id} " <<<"$HOST_OUTPUT" || true)"
+    if [[ -z "$line" ]]; then
+        local why
+        why="$(grep -m1 '^RESULT-MISSING' <<<"$HOST_OUTPUT" | sed 's/^RESULT-MISSING *//' || true)"
+        if [[ -z "$why" ]]; then
+            why="$(grep -m1 '^PENDING' <<<"$HOST_OUTPUT" | sed 's/^PENDING *//' || true)"
+        fi
+        [[ -z "$why" ]] && why="the host rig did not report '${id}'"
+        row PENDING "$requirement" "$why"
+        return
+    fi
+    # RESULT <id> <verdict> <detail...>
+    local verdict detail
+    verdict="$(awk '{print $3}' <<<"$line")"
+    detail="$(sed -E "s/^RESULT[[:space:]]+${id}[[:space:]]+[A-Z]+[[:space:]]+//" <<<"$line")"
+    row "$verdict" "$requirement" "$detail"
+}
 
 # Runs a ctest selection and echoes PASS or FAIL.
 ctest_status() {
@@ -84,6 +151,10 @@ if [[ ! -d "$BUILD_DIR" ]]; then
     printf '  cmake -B %s -DCMAKE_BUILD_TYPE=Release -DPROTEUS_BUILD_PLUGIN=OFF\n' "$BUILD_DIR"
     exit 2
 fi
+
+# The host rig runs once, up front, and every §3/§4/§5 row below reads its verdicts. Running it
+# per row would run it fifteen times.
+load_host_report
 
 # --------------------------------------------------------------------------------------------
 heading '1. It must not crash. Ever.'
@@ -120,8 +191,30 @@ else
         "tests/probes/nesting_probe.cpp"
 fi
 
-row PENDING "no assert as error handling in release builds" \
-    "needs an audit of the engine once it exists; nothing to audit in the parsers"
+# The mechanical half of this is auditable and now is: a bare assert() anywhere in src/, a throw
+# anywhere in src/, whether Release actually defines NDEBUG, and whether any jassert is the only
+# thing between a null and a dereference. The half a grep cannot settle — whether the code is
+# still right once the asserts are gone — is answered by running the hostile fixtures, the fuzzer
+# and the host rig against a Release build, which is what CI does.
+audit_out="$(scripts/qa/assert-audit.sh --build-dir "$BUILD_DIR" 2>&1)"
+if grep -q '^FAIL' <<<"$audit_out"; then
+    unguarded="$(grep 'UNGUARDED' <<<"$audit_out" | sed -E 's/.*UNGUARDED *//; s/: *jassert.*//' \
+                  | paste -sd' ' -)"
+    if [[ -n "$unguarded" ]]; then
+        row FAIL "no assert as error handling in release builds" \
+            "jassert is the only null check before a dereference at: $unguarded"
+    else
+        row FAIL "no assert as error handling in release builds" \
+            "$(grep -m1 '^FAIL' <<<"$audit_out" | sed 's/^FAIL *//' | cut -c1-100)"
+    fi
+    row PASS "no exceptions escaping into the host" \
+        "scripts/qa/assert-audit.sh — no throw statement anywhere in src/"
+else
+    row PASS "no assert as error handling in release builds" \
+        "scripts/qa/assert-audit.sh — no bare assert(), every jassert guarded, NDEBUG in Release"
+    row PASS "no exceptions escaping into the host" \
+        "scripts/qa/assert-audit.sh — no throw statement anywhere in src/"
+fi
 
 # --------------------------------------------------------------------------------------------
 heading '2. It must not drop out'
@@ -159,27 +252,34 @@ status=$(ctest_status name 'does not free anything under the audio thread')
 row "$status" "preset / bank change published atomically, old data freed later" \
     "tests/rt/test_rt_audio_path.cpp — zero frees while rendering"
 
-row PENDING "denormals flushed per block" \
-    "needs a timing measurement, not an assertion: a denormal storm is purely slow"
+status=$(ctest_status label 'denormal')
+row "$status" "denormals flushed per block" \
+    "tests/unit/test_denormals.cpp — produces a subnormal and looks at what comes out, on every platform"
+rig_row denormals-host "...and no block gets dearer as it gets quieter"
 row PENDING "worst-case CPU: 16 parts, all layers, max voices, costliest filter" \
-    "VoiceEngine is mono-timbral for this pass; 16 parts are a later one"
+    "see the measured one-part figure below; 16 parts do not exist in the engine yet"
 
 # --------------------------------------------------------------------------------------------
 heading '3. It must survive the room'
 
-row PENDING "sample-rate and buffer-size changes mid-session" \
-    "needs the plugin wrapper under a host; filter prepare() is already clean"
-row PENDING "audio device disappearing and returning" \
-    "needs a host harness; cannot be checked from a unit test"
+rig_row rate-buffer-matrix     "every sample rate x buffer size the host can ask for"
+rig_row rate-buffer-midsession "sample-rate and buffer-size changes mid-session"
+rig_row device-loss            "audio device disappearing and returning"
+rig_row device-loss-physical   "...with a physically unplugged interface"
 status=$(ctest_status name 'MIDI panic clears every voice')
 row "$status" "MIDI panic clears every voice" \
     "tests/rt/test_rt_audio_path.cpp — silent on the very next block, and it stays silent"
-row PENDING "...and every sequencer-scheduled note-off" \
-    "the sequencer does not schedule note-offs yet"
-row PENDING "state save and restore, including older state versions" \
-    "the 597-parameter contract is merged; the round-trip harness is not written yet"
-row PENDING "no modal dialogs, nothing blocking the UI thread on IO" \
-    "needs the editor driven under a host; load times are measured (see section 4)"
+rig_row midi-panic-host "...measured through the plugin, not just the engine"
+status=$(ctest_status label 'panic')
+row "$status" "every sequencer-scheduled note-off is cleared too" \
+    "tests/unit/test_arp_panic.cpp — the core player; the wrapper does not drive it yet"
+rig_row midi-panic-sequencer  "...and in the running plugin"
+rig_row stuck-note-transpose  "a key released at a different transpose does not stick"
+rig_row state-roundtrip       "state save and restore"
+rig_row state-older-versions  "...including older state versions"
+rig_row state-unknown-fields  "...and a newer version with unknown fields"
+rig_row state-damaged         "...and state that is damaged rather than old"
+rig_row ui-non-blocking       "no modal dialogs, nothing blocking the UI thread on IO"
 
 # --------------------------------------------------------------------------------------------
 heading '4. It must be predictable'
@@ -194,8 +294,7 @@ row "$status" "no memory creep over a long run" \
 
 row PASS "bank load time is bounded and stated" \
     "measured: mean 11.8 ms, worst 51.5 ms over 3,000 loads, macOS arm64"
-row PENDING "CPU does not creep over a long set" \
-    "the loader half soaks today; note storms and transport need the engine"
+rig_row soak-host "CPU does not creep over a long set"
 
 # --------------------------------------------------------------------------------------------
 heading '5. Per-release gates'
@@ -222,14 +321,12 @@ else
     row PENDING "auval, macOS AU" "--quick: not run"
 fi
 
-row PENDING "worst-case CPU sweep on a Pi 4 and the minimum-spec Mac" \
-    "needs a Pi on the bench; the budget is in docs/02-dsp-spec.md"
-row PENDING "4-hour soak" \
-    "scripts/qa/run-soak.sh --hours 4 soaks the load path; note storms not wired in yet"
-row PENDING "device / rate / buffer change matrix" \
-    "needs a host harness"
-row PENDING "state round-trip, including previous versions" \
-    "next on the list now the parameter contract is merged"
+rig_row worst-case-cpu          "worst-case CPU sweep on this machine"
+rig_row worst-case-cpu-pi       "...and on a Pi 4"
+rig_row worst-case-cpu-16-parts "...with 16 parts and all layers"
+rig_row soak-4-hour             "4-hour soak"
+rig_row rate-buffer-matrix      "device / rate / buffer change matrix"
+rig_row state-older-versions    "state round-trip, including previous versions"
 
 # --------------------------------------------------------------------------------------------
 heading 'Totals'
@@ -242,10 +339,11 @@ if [[ $n_fail -gt 0 ]]; then
 
   A FAIL here is the kind of thing that ends a set, not the kind that sounds slightly wrong, so
   treat every one as blocking. Some may be defects already reported to whoever owns that code
-  rather than something that broke just now; the text beside each line says which.
+  rather than something that broke just now; the text beside each line says which, with a file
+  and a line number.
 
-  The other $n_pending line(s) are not checked at all yet, mostly because they need the plugin
-  running inside a real host rather than a test suite. Those are not passes either.
+  The other $n_pending line(s) are not checked at all. Those are not passes either, and the
+  reason each one is unchecked is printed beside it.
 EOF
 elif [[ $n_pending -gt 0 ]]; then
     cat <<EOF
@@ -256,12 +354,18 @@ elif [[ $n_pending -gt 0 ]]; then
   are pinned to the exact numbers from your 17 banks, and the load path does not leak over
   thousands of loads.
 
-  The $n_pending unchecked lines are mostly things that need the plugin running inside a real
-  host — your interface being unplugged mid-set, the buffer size changing, a session reloading.
-  Those cannot be answered from a test suite and need a rig that does not exist yet.
+  The plugin itself now gets driven by a headless host (tools/hostrig) that does to it what a
+  DAW does: changes the sample rate and buffer size under a held chord, pulls the audio device
+  away and gives it back, saves a session and reloads it, panics with every voice sounding, and
+  plays for as long as you ask it to. Each of those lines above carries the number it measured.
 
-  Defects found here are listed above with the file and line. They are reported to whoever owns
-  that code; nothing in this harness fixes them.
+  The $n_pending remaining line(s) are genuinely not measured, and each says why beside it. The
+  honest ones to know about are the two that need hardware nobody here has: a worst-case CPU
+  figure from a Raspberry Pi, and an interface physically unplugged from a real machine. The
+  rest are waiting on engine features that do not exist yet — 16-part multitimbral, and the
+  sequencer being wired into the plugin — not on anybody writing a test.
+
+  "Ready to gig" means zero PENDING, not zero FAIL. It is not zero yet.
 EOF
 else
     cat <<'EOF'

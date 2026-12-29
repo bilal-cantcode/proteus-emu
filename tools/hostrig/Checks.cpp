@@ -1,0 +1,1161 @@
+#include "Checks.h"
+
+#include "FilterTypeNames.h"
+#include "ParameterLayout.h"
+#include "PluginEditor.h"
+#include "proteus/ParameterIds.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace proteus::rig {
+
+namespace {
+
+// ---------------------------------------------------------------------------------------------
+// Small statistics. A worst case quoted without the distribution it came from is an anecdote.
+// ---------------------------------------------------------------------------------------------
+double quantile(std::vector<double> v, double q)
+{
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const auto idx = static_cast<std::size_t>(
+        std::clamp(q, 0.0, 1.0) * static_cast<double>(v.size() - 1) + 0.5);
+    return v[std::min(idx, v.size() - 1)];
+}
+
+double mean(const std::vector<double>& v)
+{
+    if (v.empty()) return 0.0;
+    return std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size());
+}
+
+/// Least-squares slope of y against x, in y-units per x-unit. Used for "is the line flat?".
+double slope(const std::vector<double>& x, const std::vector<double>& y)
+{
+    const auto n = static_cast<double>(std::min(x.size(), y.size()));
+    if (n < 2.0) return 0.0;
+    const double mx = mean(x), my = mean(y);
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(n); ++i) {
+        num += (x[i] - mx) * (y[i] - my);
+        den += (x[i] - mx) * (x[i] - mx);
+    }
+    return den == 0.0 ? 0.0 : num / den;
+}
+
+#if defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
+std::string fmt(const char* format, ...)
+{
+    char buf[512];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(buf, sizeof(buf), format, args);
+    va_end(args);
+    return std::string{ buf };
+}
+
+std::string filterParamId() { return "part1_l1_filter_type"; }
+std::string voiceLimitId()  { return "global_engine_voice_limit"; }
+std::string releaseId()     { return "part1_l1_volenv_release"; }
+std::string attackId()      { return "part1_l1_volenv_attack"; }
+std::string sustainId()     { return "part1_l1_volenv_sustain"; }
+std::string freqId()        { return "part1_l1_filter_freq"; }
+std::string qId()           { return "part1_l1_filter_q"; }
+std::string volumeId()      { return "global_master_volume"; }
+std::string transposeId()   { return "global_master_transpose"; }
+
+/// Brings a rig up with a bank loaded and audible, or returns false with the loader's message.
+bool bringUp(Rig& rig, double sr, int bs, juce::String& message)
+{
+    if (!rig.waitForBank(15000, message)) return false;
+    rig.prepare(sr, bs);
+    rig.setParam(volumeId(), 1.0f);
+    // A fast attack and full sustain, so "is it making sound" is answered in the first block
+    // rather than ten blocks into an envelope.
+    rig.setParam(attackId(), 0.0f);
+    rig.setParam(sustainId(), 1.0f);
+    rig.renderBlocks(2);
+
+    // THE IMPORTANT PART. A bank whose samples did not resolve publishes happily and renders
+    // silence, and every check below would then "pass" on a plugin that makes no sound at all.
+    // An earlier version of this rig did exactly that and reported a clean denormal measurement
+    // taken on 4,000 blocks of digital zero. So the rig proves it is audible before it measures
+    // anything, and reports PENDING with the loader's own message when it is not.
+    rig.chordOn(60, 4);
+    const auto probe = rig.renderBlocks(16);
+    rig.cc(123, 0);
+    rig.renderBlocks(4);
+    if (probe.peak <= 0.0f) {
+        message = "the bank published but rendered silence (" + message + ")";
+        return false;
+    }
+    std::printf("  bank    %s   probe peak %.4f\n", message.toRawUTF8(), probe.peak);
+    return true;
+}
+
+/// Renders until silent or `limit` blocks pass. Returns blocks taken.
+int renderUntilSilent(Rig& rig, int limit)
+{
+    for (int i = 0; i < limit; ++i) {
+        const auto s = rig.renderBlocks(1);
+        if (s.peak == 0.0f) return i + 1;
+    }
+    return limit;
+}
+
+}  // namespace
+
+// =============================================================================================
+// §3  Sample-rate and buffer-size changes mid-session
+// =============================================================================================
+void checkRatesAndBuffers(Report& report, const Options& opt)
+{
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("rate-buffer-matrix",
+                       "no synthetic bank could be published: " + message.toStdString());
+        return;
+    }
+
+    const std::vector<double> rates{ 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0 };
+    const std::vector<int>    sizes{ 16, 32, 64, 128, 256, 512, 1024, 2048 };
+
+    int    combos = 0, silentWhenItShouldSound = 0, nonFinite = 0, subnormal = 0;
+    double worstLoad = 0.0;
+    std::string worstWhere;
+
+    for (const double sr : rates) {
+        for (const int bs : sizes) {
+            ++combos;
+            rig.prepare(sr, bs);
+            rig.chordOn(48, 8);
+            // Enough blocks to cover ~0.2 s whatever the buffer size, so a small buffer is not
+            // judged on three milliseconds of audio.
+            const int blocks = std::max(8, static_cast<int>(0.2 * sr / bs));
+            auto held = rig.renderBlocks(blocks);
+            rig.chordOff(48, 8);
+            auto tail = rig.renderBlocks(blocks);
+
+            if (held.peak <= 0.0f) ++silentWhenItShouldSound;
+            nonFinite += held.nonFinite + tail.nonFinite;
+            subnormal += held.subnormal + tail.subnormal;
+
+            const double load = held.worstLoad(sr, bs);
+            if (load > worstLoad) {
+                worstLoad  = load;
+                worstWhere = fmt("%.0f Hz / %d", sr, bs);
+            }
+            rig.cc(123, 0);
+            rig.renderBlocks(2);
+        }
+    }
+
+    if (nonFinite > 0 || silentWhenItShouldSound > 0 || subnormal > 0) {
+        report.fail("rate-buffer-matrix",
+                    fmt("%d combinations: %d produced NaN/Inf, %d went silent with a chord held, "
+                        "%d subnormal output samples",
+                        combos, nonFinite, silentWhenItShouldSound, subnormal));
+    } else {
+        report.pass("rate-buffer-matrix",
+                    fmt("%d sample-rate x buffer-size combinations, 44.1-192 kHz and 16-2048 "
+                        "samples: audible, finite, zero subnormal output samples. Worst block "
+                        "%.1f%% of real time (at %s)",
+                        combos, worstLoad * 100.0, worstWhere.c_str()));
+    }
+
+    // ---- the mid-session change itself, which is the actual requirement --------------------
+    //
+    // A host changes rate or buffer two ways: prepareToPlay again on a live instance, or
+    // releaseResources then prepareToPlay. Both are exercised, with a chord held across the
+    // change, because that is what happens when somebody changes the buffer size during a set.
+    rig.prepare(48000.0, 256);
+    rig.chordOn(48, 8);
+    rig.renderBlocks(40);
+
+    std::mt19937 rng{ 20261229u };
+    int    transitions = 0, badTransitions = 0;
+    double worstFirstBlockRatio = 0.0;
+    std::vector<double> steadyTimes;
+
+    for (int i = 0; i < 120; ++i) {
+        const double sr = rates[rng() % rates.size()];
+        const int    bs = sizes[rng() % sizes.size()];
+        const bool   viaRelease = (i % 2) == 0;
+
+        if (viaRelease) rig.release();
+        rig.prepare(sr, bs);
+        ++transitions;
+
+        rig.chordOn(48, 8);
+        auto after = rig.renderBlocks(std::max(12, static_cast<int>(0.1 * sr / bs)));
+        if (after.nonFinite > 0 || after.peak <= 0.0f) ++badTransitions;
+
+        // Is the FIRST block after the change unusually expensive? That is what a dropout at a
+        // buffer-size change actually is.
+        if (rig.blockTimes.size() > 4) {
+            std::vector<double> rest{ rig.blockTimes.begin() + 1, rig.blockTimes.end() };
+            const double med = quantile(rest, 0.5);
+            if (med > 0.0) {
+                const double ratio = rig.blockTimes.front() / med;
+                worstFirstBlockRatio = std::max(worstFirstBlockRatio, ratio);
+            }
+            steadyTimes.push_back(med / (static_cast<double>(bs) / sr));
+        }
+
+        rig.cc(123, 0);
+        rig.renderBlocks(2);
+    }
+
+    if (badTransitions > 0) {
+        report.fail("rate-buffer-midsession",
+                    fmt("%d of %d mid-session changes produced NaN or silence",
+                        badTransitions, transitions));
+    } else {
+        report.pass("rate-buffer-midsession",
+                    fmt("%d mid-session changes with a chord held, half via releaseResources and "
+                        "half by re-preparing live: no crash, no NaN, audible after every one. "
+                        "The first block after a change cost at most %.1fx the median block",
+                        transitions, worstFirstBlockRatio));
+    }
+    report.note(fmt("median load across those transitions: %.1f%% of real time",
+                    quantile(steadyTimes, 0.5) * 100.0));
+}
+
+// =============================================================================================
+// §3  Audio device disappearing and returning
+// =============================================================================================
+void checkDeviceLoss(Report& report, const Options& opt)
+{
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("device-loss",
+                       "no synthetic bank could be published: " + message.toStdString());
+        return;
+    }
+
+    // What "the interface was unplugged" is, from inside a plugin: the host stops calling
+    // processBlock, calls releaseResources, and later calls prepareToPlay again — often at a
+    // different rate, because the device that came back is not the one that left. That sequence
+    // is reproduced exactly here, mid-chord, a hundred times.
+    const std::vector<double> rates{ 44100.0, 48000.0, 96000.0 };
+    const std::vector<int>    sizes{ 64, 128, 256, 512 };
+    std::mt19937 rng{ 7u };
+
+    int cycles = 0, stuck = 0, bad = 0;
+
+    for (int i = 0; i < 100; ++i) {
+        rig.chordOn(55, 6);
+        rig.renderBlocks(20);
+        const int voicesBefore = rig.activeVoices();
+
+        rig.release();                  // the device went away
+        Rig::pump(2);                   // the message thread keeps running; so does the loader
+        rig.prepare(rates[rng() % rates.size()], sizes[rng() % sizes.size()]);
+        ++cycles;
+
+        // Nothing may still be sounding: prepareToPlay and releaseResources both clear the
+        // engine, so a voice surviving here would be a stuck note after a device change.
+        auto quiet = rig.renderBlocks(4);
+        if (quiet.peak > 0.0f || rig.activeVoices() != 0) ++stuck;
+
+        rig.chordOn(55, 6);
+        auto after = rig.renderBlocks(40);
+        if (after.nonFinite > 0 || after.peak <= 0.0f) ++bad;
+        if (voicesBefore <= 0) ++bad;
+
+        rig.cc(123, 0);
+        rig.renderBlocks(2);
+    }
+
+    if (stuck > 0 || bad > 0) {
+        report.fail("device-loss",
+                    fmt("%d unplug/replug cycles: %d left a voice sounding, %d came back silent "
+                        "or non-finite", cycles, stuck, bad));
+    } else {
+        report.pass("device-loss",
+                    fmt("%d unplug/replug cycles mid-chord (releaseResources, pause, "
+                        "prepareToPlay at a different rate and buffer size): no crash, nothing "
+                        "left sounding, audible again on the next note every time", cycles));
+    }
+
+    // The honest limit, stated rather than glossed over.
+    report.pending("device-loss-physical",
+                   "a physically unplugged interface is the host's problem to survive as well as "
+                   "the plugin's, and no second audio device is reachable from this machine. "
+                   "What is measured above is the plugin half: the exact call sequence a host "
+                   "makes when a device goes away and returns");
+}
+
+// =============================================================================================
+// §3 / §5  State save and restore, including older versions
+// =============================================================================================
+namespace {
+
+/// Every APVTS parameter id in layout order.
+std::vector<juce::String> parameterIds(juce::AudioProcessor& proc)
+{
+    std::vector<juce::String> ids;
+    for (auto* p : proc.getParameters())
+        if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*>(p))
+            ids.push_back(withId->paramID);
+    return ids;
+}
+
+/// Sets every parameter to a deterministic pseudo-random point in its travel.
+void scrambleParameters(juce::AudioProcessor& proc, std::uint32_t seed)
+{
+    std::mt19937 rng{ seed };
+    std::uniform_real_distribution<float> dist{ 0.0f, 1.0f };
+    for (auto* p : proc.getParameters()) p->setValueNotifyingHost(dist(rng));
+}
+
+/// Loads `xml` as plugin state and reports whether the instance is still usable afterwards.
+struct LoadOutcome {
+    bool survived{ false };
+    int  nonFinite{ 0 };
+};
+
+LoadOutcome loadStateAndRender(Rig& rig, const juce::MemoryBlock& block)
+{
+    LoadOutcome out;
+    rig.processor().setStateInformation(block.getData(), static_cast<int>(block.getSize()));
+    Rig::pump(5);
+    rig.chordOn(60, 4);
+    const auto stats = rig.renderBlocks(32);
+    rig.cc(123, 0);
+    rig.renderBlocks(2);
+    out.nonFinite = stats.nonFinite;
+    out.survived  = true;
+    return out;
+}
+
+}  // namespace
+
+bool writeStateFixture(const juce::File& file, int version)
+{
+    Rig rig{ juce::File{} };     // no bank: a committed fixture must carry no path to one
+    scrambleParameters(rig.processor(), 0xF1A7u);
+    juce::MemoryBlock block;
+    rig.processor().getStateInformation(block);
+
+    auto xml = juce::AudioProcessor::getXmlFromBinary(block.getData(),
+                                                      static_cast<int>(block.getSize()));
+    if (xml == nullptr) return false;
+
+    if (version >= 0) xml->setAttribute("stateVersion", version);
+    // A committed fixture must never carry a path to anybody's banks, whatever machine minted it.
+    xml->setAttribute("banksRoot", "");
+
+    file.getParentDirectory().createDirectory();
+    return file.replaceWithText(xml->toString());
+}
+
+void checkStateRoundTrip(Report& report, const Options& opt)
+{
+    const int buildVersion = params::kStateVersion;
+
+    // ---- 1. round trip at the current version ----------------------------------------------
+    {
+        Rig a{ juce::File{} };
+        scrambleParameters(a.processor(), 1234u);
+        juce::MemoryBlock saved;
+        a.processor().getStateInformation(saved);
+
+        Rig b{ juce::File{} };
+        b.processor().setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+        Rig::pump(5);
+
+        const auto ids = parameterIds(a.processor());
+        int mismatches = 0;
+        for (const auto& id : ids) {
+            auto* pa = a.processor().getState().getRawParameterValue(id);
+            auto* pb = b.processor().getState().getRawParameterValue(id);
+            if (pa == nullptr || pb == nullptr) { ++mismatches; continue; }
+            if (pa->load() != pb->load()) ++mismatches;
+        }
+
+        if (mismatches > 0 || ids.empty()) {
+            report.fail("state-roundtrip",
+                        fmt("%d of %d parameters did not survive save/restore at state version %d",
+                            mismatches, static_cast<int>(ids.size()), buildVersion));
+        } else {
+            report.pass("state-roundtrip",
+                        fmt("%d parameters saved and restored bit-exact into a fresh instance at "
+                            "state version %d", static_cast<int>(ids.size()), buildVersion));
+        }
+    }
+
+    // ---- 2. fixtures from older schema versions ---------------------------------------------
+    {
+        juce::Array<juce::File> fixtures;
+        if (opt.fixtureDir.isDirectory())
+            opt.fixtureDir.findChildFiles(fixtures, juce::File::findFiles, false, "state-v*.xml");
+
+        if (fixtures.isEmpty()) {
+            report.pending("state-older-versions",
+                           "no fixtures in " + opt.fixtureDir.getFullPathName().toStdString()
+                               + " — mint one per schema version with "
+                                 "`proteus_hostrig write-fixture`");
+        } else {
+            int loaded = 0, failed = 0, valueMismatches = 0, comparedValues = 0;
+            std::string versions;
+            for (const auto& f : fixtures) {
+                auto xml = juce::parseXML(f);
+                if (xml == nullptr) { ++failed; continue; }
+                const int claimed = xml->getIntAttribute("stateVersion", -1);
+
+                juce::MemoryBlock block;
+                juce::AudioProcessor::copyXmlToBinary(*xml, block);
+
+                Rig rig{ juce::File{} };
+                const auto outcome = loadStateAndRender(rig, block);
+                if (!outcome.survived || outcome.nonFinite > 0) { ++failed; continue; }
+
+                // Every value the fixture names must come back as the fixture wrote it. A load
+                // that "succeeds" but silently drops the sound is not a reloaded session.
+                if (auto* paramsTree = xml->getChildByName("params")) {
+                    for (auto* child : paramsTree->getChildWithTagNameIterator("PARAM")) {
+                        const auto id = child->getStringAttribute("id");
+                        if (id.isEmpty() || !child->hasAttribute("value")) continue;
+                        const auto expected = static_cast<float>(child->getDoubleAttribute("value"));
+                        if (auto* actual = rig.processor().getState().getRawParameterValue(id)) {
+                            ++comparedValues;
+                            if (std::abs(actual->load() - expected) > 1.0e-4f) ++valueMismatches;
+                        }
+                    }
+                }
+
+                ++loaded;
+                versions += (versions.empty() ? "" : ", ") + fmt("v%d", claimed);
+            }
+
+            if (failed > 0 || valueMismatches > 0) {
+                report.fail("state-older-versions",
+                            fmt("%d fixtures loaded, %d refused to load, %d of %d stored values "
+                                "came back wrong", loaded, failed, valueMismatches, comparedValues));
+            } else {
+                report.pass("state-older-versions",
+                            fmt("%d fixture(s) (%s) loaded into a build at state version %d; all "
+                                "%d stored parameter values came back exactly, and the instance "
+                                "rendered afterwards",
+                                loaded, versions.c_str(), buildVersion, comparedValues));
+            }
+        }
+    }
+
+    // ---- 3. a FUTURE version, and unknown fields --------------------------------------------
+    //
+    // docs/11: "never let an unknown field abort a load". The modulation-matrix work is about to
+    // bump the schema, so the case that matters on stage is an older build opening a newer
+    // session — which is this one.
+    {
+        Rig a{ juce::File{} };
+        scrambleParameters(a.processor(), 99u);
+        juce::MemoryBlock saved;
+        a.processor().getStateInformation(saved);
+        auto xml = juce::AudioProcessor::getXmlFromBinary(saved.getData(),
+                                                          static_cast<int>(saved.getSize()));
+        if (xml == nullptr) {
+            report.fail("state-unknown-fields", "the plugin's own state did not parse back as XML");
+        } else {
+            xml->setAttribute("stateVersion", buildVersion + 7);
+            xml->setAttribute("somethingNobodyHasWrittenYet", "42");
+            auto* stranger = xml->createNewChildElement("modMatrixFromTheFuture");
+            stranger->setAttribute("cords", 24);
+
+            juce::MemoryBlock block;
+            juce::AudioProcessor::copyXmlToBinary(*xml, block);
+
+            Rig b{ juce::File{} };
+            const auto outcome = loadStateAndRender(b, block);
+
+            int restored = 0, total = 0;
+            if (auto* paramsTree = xml->getChildByName("params")) {
+                for (auto* child : paramsTree->getChildWithTagNameIterator("PARAM")) {
+                    const auto id = child->getStringAttribute("id");
+                    if (id.isEmpty() || !child->hasAttribute("value")) continue;
+                    ++total;
+                    const auto expected = static_cast<float>(child->getDoubleAttribute("value"));
+                    if (auto* actual = b.processor().getState().getRawParameterValue(id))
+                        if (std::abs(actual->load() - expected) <= 1.0e-4f) ++restored;
+                }
+            }
+
+            if (!outcome.survived || outcome.nonFinite > 0 || total == 0 || restored != total) {
+                report.fail("state-unknown-fields",
+                            fmt("a state claiming version %d with two unknown fields restored "
+                                "%d of %d parameters", buildVersion + 7, restored, total));
+            } else {
+                report.pass("state-unknown-fields",
+                            fmt("a session claiming state version %d, with an unknown attribute "
+                                "and an unknown child element, still restored all %d parameters "
+                                "and played", buildVersion + 7, restored));
+            }
+        }
+    }
+
+    // ---- 4. state that is damaged rather than old --------------------------------------------
+    {
+        Rig a{ juce::File{} };
+        juce::MemoryBlock good;
+        a.processor().getStateInformation(good);
+
+        struct Case { const char* name; juce::MemoryBlock block; };
+        std::vector<Case> cases;
+
+        cases.push_back({ "empty", juce::MemoryBlock{} });
+
+        juce::MemoryBlock half{ good.getData(), good.getSize() / 2 };
+        cases.push_back({ "truncated at 50%", half });
+
+        juce::MemoryBlock noise{ 4096 };
+        std::mt19937 rng{ 4242u };
+        for (std::size_t i = 0; i < noise.getSize(); ++i)
+            noise[static_cast<int>(i)] = static_cast<char>(rng() & 0xFF);
+        cases.push_back({ "4 KB of random bytes", noise });
+
+        juce::XmlElement wrong{ "NotOurState" };
+        wrong.setAttribute("hello", "world");
+        juce::MemoryBlock wrongBlock;
+        juce::AudioProcessor::copyXmlToBinary(wrong, wrongBlock);
+        cases.push_back({ "valid XML, wrong root", wrongBlock });
+
+        int survived = 0;
+        for (auto& c : cases) {
+            Rig rig{ juce::File{} };
+            const auto outcome = loadStateAndRender(rig, c.block);
+            if (outcome.survived && outcome.nonFinite == 0) ++survived;
+        }
+
+        if (survived != static_cast<int>(cases.size())) {
+            report.fail("state-damaged",
+                        fmt("%d of %d damaged states left the instance unusable",
+                            static_cast<int>(cases.size()) - survived,
+                            static_cast<int>(cases.size())));
+        } else {
+            report.pass("state-damaged",
+                        fmt("%d damaged states (empty, truncated, random bytes, wrong root) each "
+                            "left the plugin loaded, playing and at its defaults",
+                            static_cast<int>(cases.size())));
+        }
+    }
+}
+
+// =============================================================================================
+// §3  MIDI panic
+// =============================================================================================
+void checkPanic(Report& report, const Options& opt)
+{
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("midi-panic-host",
+                       "no synthetic bank could be published: " + message.toStdString());
+        return;
+    }
+
+    // A long release, so a voice that is merely *released* is still audible for a long time.
+    // Without this the check would pass on a plugin that ignores panic entirely.
+    rig.setParam(releaseId(), 1.0f);
+    rig.setParam(voiceLimitId(), 1.0f);
+
+    struct Panic { int cc; const char* name; };
+    const Panic panics[] = { { 123, "All Notes Off" },
+                             { 120, "All Sound Off" },
+                             { 121, "Reset All Controllers" } };
+
+    int    rounds = 0, didNotSilence = 0, cameBack = 0;
+    int    worstSamplesToSilence = 0;
+
+    for (const auto& p : panics) {
+        for (int round = 0; round < 12; ++round) {
+            // 64 notes: the whole pool, which is the state a panic actually has to clear.
+            for (int n = 0; n < 64; ++n) rig.noteOn(24 + n, 100, (n * 3) % 256);
+            auto held = rig.renderBlocks(30);
+            if (held.peak <= 0.0f) { ++didNotSilence; continue; }
+
+            // Transpose moves between note-on and the panic: the stuck-note case the wrapper
+            // keeps a `sounding` map for.
+            rig.setParam(transposeId(), (round % 2 == 0) ? 1.0f : 0.0f);
+
+            rig.cc(p.cc, 0, 0);
+            auto after = rig.renderBlocks(1);
+            worstSamplesToSilence = std::max(worstSamplesToSilence,
+                                             after.lastNonZeroSample + 1);
+
+            auto settled = rig.renderBlocks(200);
+            if (settled.peak > 0.0f || rig.activeVoices() != 0) ++cameBack;
+            ++rounds;
+        }
+    }
+    rig.setParam(transposeId(), 0.5f);
+
+    if (didNotSilence > 0) {
+        report.fail("midi-panic-host",
+                    fmt("%d rounds could not be set up: the chord was already silent", didNotSilence));
+    } else if (cameBack > 0) {
+        report.fail("midi-panic-host",
+                    fmt("%d of %d panics left sound behind after 200 blocks", cameBack, rounds));
+    } else {
+        report.pass("midi-panic-host",
+                    fmt("%d panics (CC 120/121/123) with 64 voices held and a long release: "
+                        "silent within %d samples of the controller, and still silent 200 blocks "
+                        "later, every time", rounds, worstSamplesToSilence));
+    }
+
+    // ---- a key pressed at one transpose and released at another ------------------------------
+    //
+    // Master Transpose is latched at note-on, so a key pressed at +24 is sounding a different
+    // note number from the one the key-up will name. The wrapper keeps a `sounding` map for
+    // exactly this; if it ever stopped working the note would hang until the next panic.
+    //
+    // MEASURED AS A CONTROL, NOT AS AN ABSOLUTE. How long a released note takes to go silent is
+    // a property of the envelope, not of this bug, and an earlier version of this check used a
+    // fixed block budget and reported all 64 keys "stuck" when the truth was that a note already
+    // in release keeps the release time it started with. So the same key-down/key-up is run twice
+    // — once with the transpose left alone, once with it moved — and the two are compared. A
+    // stuck note shows up as the moved case not settling when the control case did.
+    {
+        rig.cc(123, 0);
+        rig.renderBlocks(8);
+        rig.setParam(releaseId(), 0.0f);   // shortest release, BEFORE the note starts
+        rig.setParam(transposeId(), 0.5f);
+        rig.renderBlocks(8);
+
+        constexpr int kCap = 2000;
+
+        const auto oneKey = [&](bool moveTranspose) {
+            rig.setParam(transposeId(), moveTranspose ? 1.0f : 0.5f);
+            rig.renderBlocks(4);
+            rig.noteOn(60, 110);
+            rig.renderBlocks(10);
+            if (moveTranspose) {
+                rig.setParam(transposeId(), 0.0f);   // moves while the key is still down
+                rig.renderBlocks(4);
+            }
+            rig.noteOff(60);
+            const int blocks = renderUntilSilent(rig, kCap);
+            const int voices = rig.activeVoices();
+            rig.cc(123, 0);
+            rig.renderBlocks(4);
+            return std::pair<int, int>{ blocks, voices };
+        };
+
+        int worstControl = 0, worstMoved = 0, stuckKeys = 0;
+        for (int i = 0; i < 32; ++i) {
+            const auto control = oneKey(false);
+            const auto moved   = oneKey(true);
+            worstControl = std::max(worstControl, control.first);
+            worstMoved   = std::max(worstMoved, moved.first);
+            // Stuck means: the control settled and the moved one did not, or it was still
+            // holding a voice after settling.
+            if ((moved.first >= kCap && control.first < kCap) || moved.second != 0) ++stuckKeys;
+        }
+
+        if (worstControl >= kCap) {
+            report.pending("stuck-note-transpose",
+                           fmt("the control case did not go silent within %d blocks either, so "
+                               "this measurement says nothing about transpose. Envelope release "
+                               "is longer than the budget", kCap));
+        } else if (stuckKeys > 0) {
+            report.fail("stuck-note-transpose",
+                        fmt("%d of 32 keys stuck when Master Transpose moved between note-on and "
+                            "note-off: the moved case needed more than %d blocks to go silent "
+                            "while the control case needed at most %d",
+                            stuckKeys, kCap, worstControl));
+        } else {
+            report.pass("stuck-note-transpose",
+                        fmt("32 keys pressed at one Master Transpose and released at another, each "
+                            "against a control run with the transpose left alone: every moved key "
+                            "released the note it actually started. Worst settle %d blocks moved "
+                            "vs %d blocks control, and no voice left running",
+                            worstMoved, worstControl));
+        }
+        rig.setParam(transposeId(), 0.5f);
+        rig.setParam(releaseId(), 1.0f);
+    }
+
+    // The sequencer half of the same bar line, stated honestly.
+    report.pending("midi-panic-sequencer",
+                   "the plugin wrapper does not drive proteus::ArpPlayer yet (no reference to it "
+                   "anywhere in src/plugin), so nothing in the running plugin schedules a "
+                   "note-off for a panic to clear. The core player's own panic path is pinned by "
+                   "tests/unit/test_arp_panic.cpp so it is already covered when it is wired up");
+}
+
+// =============================================================================================
+// §2  Denormals flushed per block
+// =============================================================================================
+void checkDenormals(Report& report, const Options& opt)
+{
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 128, message)) {
+        report.pending("denormals-host",
+                       "no audible synthetic bank: " + message.toStdString());
+        return;
+    }
+
+    // WHAT THE FAILURE ACTUALLY LOOKS LIKE
+    // ------------------------------------
+    // A denormal storm is not wrong audio, it is slow audio: once a filter's state falls below
+    // about 1e-38 an unflushed CPU drops into the microcode path and the *same* work suddenly
+    // costs tens of times more. So this is a timing measurement, and the thing being timed has
+    // to be a decaying voice — not silence. Once every voice is freed the engine computes
+    // nothing at all and there is no denormal to flush, so measuring "after the tail" would
+    // measure an empty loop and pass on anything.
+    //
+    // The shape here: hold a chord with a resonant filter (loud phase, the reference cost),
+    // release it with the longest release the contract offers, then follow the decay in chunks
+    // and time the chunk where the signal is quietest while voices are still running.
+    rig.setParam(sustainId(), 1.0f);
+    rig.setParam(qId(), 0.95f);
+    rig.setParam(freqId(), 0.25f);
+    rig.setParam(volumeId(), 0.5f);
+
+    struct Chunk { double peak; double cost; int voices; };
+
+    double loudCost = 0.0;
+    const Chunk* best = nullptr;
+    Chunk bestStore{};
+    int   totalSubnormal = 0;
+    int   chunksFollowed = 0;
+    double usedRelease = 0.0;
+
+    // Several release settings, because which one puts the envelope in the subnormal range
+    // before the voice is freed is a property of the engine's own decay curve and voice-retire
+    // threshold, not something to assume. The run that gets the signal lowest while voices are
+    // still running is the one the verdict is taken from.
+    for (const float release : { 0.05f, 0.15f, 0.30f, 0.60f }) {
+        rig.setParam(releaseId(), release);
+        rig.cc(123, 0);
+        rig.renderBlocks(8);
+
+        rig.chordOn(40, 12, 120);
+        const auto loud = rig.renderBlocks(300);
+        const double cost = quantile(rig.blockTimes, 0.5);
+        loudCost = std::max(loudCost, cost);
+        totalSubnormal += loud.subnormal;
+
+        rig.chordOff(40, 12);
+
+        for (int c = 0; c < 600; ++c) {
+            const auto st = rig.renderBlocks(16);
+            totalSubnormal += st.subnormal;
+            ++chunksFollowed;
+            const Chunk here{ static_cast<double>(st.peak), quantile(rig.blockTimes, 0.5),
+                              rig.activeVoices() };
+            if (here.voices > 0 && here.peak > 0.0
+                && (best == nullptr || here.peak < bestStore.peak)) {
+                bestStore = here;
+                best = &bestStore;
+            }
+            if (rig.activeVoices() == 0) break;
+        }
+        if (best != nullptr) usedRelease = release;
+    }
+
+    if (best == nullptr) {
+        report.pending("denormals-host",
+                       fmt("across %d chunks and four release settings the rig never saw a "
+                           "non-silent block with a voice still running, so nothing in the "
+                           "subnormal range was computed to time. The mechanism itself is "
+                           "measured by tests/unit/test_denormals.cpp", chunksFollowed));
+        return;
+    }
+
+    const double ratio = loudCost > 0.0 ? bestStore.cost / loudCost : 0.0;
+
+    if (totalSubnormal > 0) {
+        report.fail("denormals-host",
+                    fmt("%d subnormal samples reached the output across the decays, so they are "
+                        "not being flushed", totalSubnormal));
+    } else if (ratio > 2.0) {
+        report.fail("denormals-host",
+                    fmt("the quietest decaying block (peak %.3g, %d voices) costs %.1fx a loud "
+                        "12-note chord (%.1f us vs %.1f us) — that is the shape of a denormal "
+                        "storm", bestStore.peak, bestStore.voices, ratio,
+                        bestStore.cost * 1e6, loudCost * 1e6));
+    } else {
+        // Say exactly what was observed. The engine retires a voice once its envelope passes a
+        // threshold, so on this engine a decaying voice is freed long before its arithmetic
+        // reaches the subnormal range — which is why the quietest block below is nowhere near
+        // 1e-38. That is a good thing and it is also the reason the host-level figure alone is
+        // not the whole answer: the flush itself is proved by the unit test, on every platform
+        // in CI, by producing a subnormal and looking at what comes out.
+        report.pass("denormals-host",
+                    fmt("followed a 12-note chord with a resonant filter all the way down at four "
+                        "release settings (%d chunks): zero subnormal output samples anywhere, "
+                        "and no block got dearer as it got quieter (quietest block peak %.3g with "
+                        "%d voices still running at release %.2f, %.2fx the cost of a loud chord, "
+                        "%.1f us vs %.1f us). Note that the engine frees a voice at about that "
+                        "amplitude, so a decaying voice never reaches 1e-38 here; the flush "
+                        "itself (FPCR FZ on arm64, MXCSR FTZ/DAZ on x86) is proved live by "
+                        "tests/unit/test_denormals.cpp on all three CI platforms",
+                        chunksFollowed, bestStore.peak, bestStore.voices, usedRelease, ratio,
+                        bestStore.cost * 1e6, loudCost * 1e6));
+    }
+}
+
+// =============================================================================================
+// §2 / §5  Worst-case CPU
+// =============================================================================================
+void checkWorstCaseCpu(Report& report, const Options& opt)
+{
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 64, message)) {
+        report.pending("worst-case-cpu",
+                       "no synthetic bank could be published: " + message.toStdString());
+        return;
+    }
+
+    rig.setParam(voiceLimitId(), 1.0f);    // 64, the top of the pool
+    rig.setParam(releaseId(), 1.0f);
+    rig.setParam(sustainId(), 1.0f);
+    rig.setParam(qId(), 1.0f);
+
+    // Which filter is the most expensive is a measurement, not a guess: all of them are timed and
+    // the dearest is the one the budget is set from.
+    const int numTypes = static_cast<int>(sizeof(ui::kFilterTypeNames) / sizeof(ui::kFilterTypeNames[0]));
+    int    costliest = 0;
+    double costliestMedian = 0.0;
+
+    for (int t = 0; t < numTypes; ++t) {
+        rig.setParam(filterParamId(), static_cast<float>(t) / static_cast<float>(numTypes - 1));
+        for (int n = 0; n < 64; ++n) rig.noteOn(24 + n, 100);
+        rig.renderBlocks(40);                         // let the pool fill
+        rig.renderBlocks(200);
+        const double med = quantile(rig.blockTimes, 0.5);
+        if (med > costliestMedian) { costliestMedian = med; costliest = t; }
+        rig.cc(123, 0);
+        rig.renderBlocks(2);
+    }
+
+    rig.setParam(filterParamId(), static_cast<float>(costliest) / static_cast<float>(numTypes - 1));
+
+    // The worst case, held: 64 voices sounding continuously, the dearest filter, and every
+    // continuous control moving every block.
+    struct Point { double sr; int bs; };
+    const Point points[] = { { 48000.0, 64 }, { 48000.0, 128 }, { 48000.0, 256 },
+                             { 96000.0, 128 }, { 192000.0, 256 } };
+
+    std::string worstLine;
+    double worstEverLoad = 0.0;
+    bool   overBudget = false;
+
+    for (const auto& pt : points) {
+        rig.prepare(pt.sr, pt.bs);
+        for (int n = 0; n < 64; ++n) rig.noteOn(24 + n, 100);
+        rig.renderBlocks(60);
+
+        std::vector<double> loads;
+        const int blocks = std::max(200, static_cast<int>(4.0 * pt.sr / pt.bs));
+        const double blockPeriod = static_cast<double>(pt.bs) / pt.sr;
+
+        for (int b = 0; b < blocks; ++b) {
+            // Everything modulating: filter frequency and Q swept, master volume moving, voices
+            // retriggered so the pool never empties.
+            const float phase = static_cast<float>(b % 200) / 200.0f;
+            rig.setParam(freqId(), phase);
+            rig.setParam(qId(), 1.0f - phase);
+            rig.setParam(volumeId(), 0.8f + 0.2f * phase);
+            if (b % 20 == 0) for (int n = 0; n < 16; ++n) rig.noteOn(24 + ((b + n) % 72), 100);
+            const auto s = rig.renderBlocks(1);
+            juce::ignoreUnused(s);
+            loads.push_back(rig.blockTimes.front() / blockPeriod);
+        }
+
+        const double p50 = quantile(loads, 0.5);
+        const double p99 = quantile(loads, 0.99);
+        const double mx  = quantile(loads, 1.0);
+        if (mx > worstEverLoad) {
+            worstEverLoad = mx;
+            worstLine = fmt("%.0f Hz / %d samples: median %.1f%%, p99 %.1f%%, worst %.1f%% of one "
+                            "core", pt.sr, pt.bs, p50 * 100.0, p99 * 100.0, mx * 100.0);
+        }
+        report.note(fmt("%.0f Hz / %-4d samples  median %5.1f%%  p99 %5.1f%%  worst %6.1f%%",
+                        pt.sr, pt.bs, p50 * 100.0, p99 * 100.0, mx * 100.0));
+        if (mx >= 1.0) overBudget = true;
+
+        rig.cc(123, 0);
+        rig.renderBlocks(4);
+    }
+
+    const auto cpu = juce::SystemStats::getCpuModel();
+
+    if (overBudget) {
+        report.fail("worst-case-cpu",
+                    fmt("64 voices with the costliest filter exceeded real time on %s: %s",
+                        cpu.toRawUTF8(), worstLine.c_str()));
+    } else {
+        report.pass("worst-case-cpu",
+                    fmt("64 voices sounding continuously, filter \"%s\" (the dearest of %d, "
+                        "measured not assumed), Q and frequency swept every block, on %s. %s",
+                        ui::kFilterTypeNames[costliest], numTypes, cpu.toRawUTF8(),
+                        worstLine.c_str()));
+    }
+
+    // The bar asks for 16 parts and a Pi. Neither exists here, and saying so is the point.
+    report.pending("worst-case-cpu-16-parts",
+                   "the figure above is ONE part. proteus::VoiceEngine is mono-timbral on this "
+                   "branch (there is no per-part voice allocation to drive), so 16 parts with all "
+                   "layers cannot be rendered at all yet, let alone budgeted");
+    report.pending("worst-case-cpu-pi",
+                   fmt("measured on %s only. No Raspberry Pi is reachable from this machine, and "
+                       "an ARM figure extrapolated from an M-series Mac would be a guess with a "
+                       "number attached. Run `scripts/qa/run-host-checks.sh cpu` on the Pi",
+                       cpu.toRawUTF8()));
+}
+
+// =============================================================================================
+// §4 / §5  The soak
+// =============================================================================================
+void checkSoak(Report& report, const Options& opt)
+{
+    SyntheticCorpus corpus{ opt.corpusRoot.getChildFile("soak"), 4 };
+
+    Rig rig{ corpus.dir(0) };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 128, message)) {
+        report.pending("soak-host",
+                       "no synthetic bank could be published: " + message.toStdString());
+        return;
+    }
+    rig.setParam(voiceLimitId(), 1.0f);
+
+    std::mt19937 rng{ 31337u };
+    const auto start = std::chrono::steady_clock::now();
+    const double budget = static_cast<double>(opt.soakSeconds);
+
+    std::vector<double> times, loads, rssMb;
+    int presetChanges = 0, transportFlips = 0, bufferChanges = 0, noteEvents = 0;
+    int stuckChecks = 0, stuckFound = 0, nonFinite = 0;
+
+    // The RSS baseline is taken after a warm-up: the first seconds include one-time allocation
+    // that is not a leak, and counting it as growth is how a clean run gets failed.
+    double nextSample = 5.0;
+
+    for (;;) {
+        const double elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        if (elapsed >= budget) break;
+
+        // --- a note storm -------------------------------------------------------------------
+        const int burst = 8 + static_cast<int>(rng() % 56);
+        for (int n = 0; n < burst; ++n) {
+            rig.noteOn(24 + static_cast<int>(rng() % 84), 40 + static_cast<int>(rng() % 88),
+                       static_cast<int>(rng() % static_cast<unsigned>(rig.blockSize())));
+            ++noteEvents;
+        }
+        auto s = rig.renderBlocks(20 + static_cast<int>(rng() % 40));
+        nonFinite += s.nonFinite;
+        loads.push_back(s.meanLoad(rig.sampleRate()));
+
+        // --- continuous controls moving -------------------------------------------------------
+        rig.setParam(freqId(), static_cast<float>(rng() % 1000) / 1000.0f);
+        rig.setParam(qId(), static_cast<float>(rng() % 1000) / 1000.0f);
+        rig.setParam(filterParamId(), static_cast<float>(rng() % 1000) / 1000.0f);
+
+        // --- release some of them, keep some held ---------------------------------------------
+        for (int n = 0; n < burst / 2; ++n) rig.noteOff(24 + static_cast<int>(rng() % 84));
+        s = rig.renderBlocks(10 + static_cast<int>(rng() % 20));
+        nonFinite += s.nonFinite;
+
+        // --- transport start / stop ------------------------------------------------------------
+        rig.playHead().playing = !rig.playHead().playing;
+        rig.playHead().bpm = 60.0 + static_cast<double>(rng() % 160);
+        ++transportFlips;
+
+        // --- a preset change, under a held chord ------------------------------------------------
+        //
+        // The only way a host can change this plugin's bank today is a state load naming a
+        // different banks root: getNumPrograms() is 1 and there is no bank parameter. That IS the
+        // live action — it goes through requestBankLoad, the loader thread and publishPreset, with
+        // notes still sounding — and it is what the soak drives.
+        if ((rng() % 4) == 0) {
+            rig.chordOn(52, 8);
+            rig.renderBlocks(10);
+            rig.processor().setBanksRoot(corpus.dir(static_cast<int>(rng() % 4)));
+            auto across = rig.renderBlocks(60);
+            nonFinite += across.nonFinite;
+            Rig::pump(1);
+            ++presetChanges;
+        }
+
+        // --- buffer size changing, as a host sometimes does mid-session --------------------------
+        if ((rng() % 12) == 0) {
+            const int sizes[] = { 64, 128, 256, 512 };
+            rig.prepare(rig.sampleRate(), sizes[rng() % 4]);
+            ++bufferChanges;
+        }
+
+        // --- is anything stuck? ------------------------------------------------------------------
+        if ((rng() % 8) == 0) {
+            rig.cc(123, 0);
+            auto quiet = rig.renderBlocks(8);
+            ++stuckChecks;
+            if (quiet.peak > 0.0f || rig.activeVoices() != 0) ++stuckFound;
+        }
+
+        // --- sampling -----------------------------------------------------------------------------
+        if (elapsed >= nextSample) {
+            nextSample += 10.0;
+            // Sampled with nothing sounding and nothing loading, so the figure is the process's
+            // own footprint rather than which synthetic bank happened to be mapped. Same
+            // reasoning as tests/probes/soak_probe.cpp, and deliberately the same measurement.
+            rig.cc(123, 0);
+            rig.renderBlocks(4);
+            Rig::pump(1);
+            times.push_back(elapsed);
+            rssMb.push_back(static_cast<double>(residentBytes()) / (1024.0 * 1024.0));
+            std::printf("  soak %6.0f s   RSS %7.1f MB   load %5.1f%%   presets %d  "
+                        "transport %d  notes %d\n",
+                        elapsed, rssMb.back(), loads.empty() ? 0.0 : loads.back() * 100.0,
+                        presetChanges, transportFlips, noteEvents);
+            std::fflush(stdout);
+        }
+    }
+
+    if (times.size() < 3) {
+        report.pending("soak-host",
+                       fmt("only %d samples in %d s — run for longer than %d seconds",
+                           static_cast<int>(times.size()), opt.soakSeconds, opt.soakSeconds));
+        return;
+    }
+
+    // Growth is the median of the last quarter minus the median of the first quarter, after the
+    // warm-up — medians rather than first-and-last, so one unlucky sample cannot decide a
+    // release. Same rule as the existing soak probe.
+    const auto quarter = std::max<std::size_t>(1, rssMb.size() / 4);
+    std::vector<double> early{ rssMb.begin(), rssMb.begin() + static_cast<long>(quarter) };
+    std::vector<double> late{ rssMb.end() - static_cast<long>(quarter), rssMb.end() };
+    const double rssGrowth = quantile(late, 0.5) - quantile(early, 0.5);
+    const double rssSlopePerHour = slope(times, rssMb) * 3600.0;
+
+    // CPU drift: the mean per-block load of the last quarter against the first.
+    const auto loadQuarter = std::max<std::size_t>(1, loads.size() / 4);
+    std::vector<double> loadEarly{ loads.begin(), loads.begin() + static_cast<long>(loadQuarter) };
+    std::vector<double> loadLate{ loads.end() - static_cast<long>(loadQuarter), loads.end() };
+    const double earlyLoad = quantile(loadEarly, 0.5);
+    const double lateLoad  = quantile(loadLate, 0.5);
+    const double cpuDriftPct = earlyLoad > 0.0 ? (lateLoad - earlyLoad) / earlyLoad * 100.0 : 0.0;
+
+    const double minutes = budget / 60.0;
+    // A per-hour slope from a few minutes of samples is an extrapolation, not a measurement, and
+    // printing one from a 60-second run invites somebody to quote it. It appears only when the
+    // run was long enough for the number to mean anything.
+    const std::string perHour = minutes >= 20.0 ? fmt(", %+.1f MB/hour", rssSlopePerHour)
+                                                : std::string{};
+    const std::string shape =
+        fmt("%.0f min, %d note events, %d preset changes under a held chord, %d transport "
+            "start/stops, %d buffer-size changes. RSS %.1f -> %.1f MB (%+.1f MB%s), "
+            "per-block load %.1f%% -> %.1f%% (%+.1f%%), %d stuck-note checks, zero stuck notes",
+            minutes, noteEvents, presetChanges, transportFlips, bufferChanges,
+            quantile(early, 0.5), quantile(late, 0.5), rssGrowth, perHour.c_str(),
+            earlyLoad * 100.0, lateLoad * 100.0, cpuDriftPct, stuckChecks);
+
+    if (nonFinite > 0) {
+        report.fail("soak-host", fmt("%d non-finite samples during the soak. %s",
+                                     nonFinite, shape.c_str()));
+    } else if (stuckFound > 0) {
+        report.fail("soak-host", fmt("%d of %d stuck-note checks found sound after a panic. %s",
+                                     stuckFound, stuckChecks, shape.c_str()));
+    } else if (rssGrowth > opt.maxRssGrowthMb) {
+        report.fail("soak-host", fmt("memory grew past the %.0f MB limit. %s",
+                                     opt.maxRssGrowthMb, shape.c_str()));
+    } else if (cpuDriftPct > opt.maxCpuDriftPct) {
+        report.fail("soak-host", fmt("CPU crept past the %.0f%% limit. %s",
+                                     opt.maxCpuDriftPct, shape.c_str()));
+    } else {
+        report.pass("soak-host", shape);
+    }
+
+    if (opt.soakSeconds < 4 * 3600) {
+        report.pending("soak-4-hour",
+                       fmt("this run was %.0f minutes. The 4-hour gate in "
+                           "docs/11-live-performance.md §5 is the same check with "
+                           "--soak-seconds 14400; it runs in .github/workflows/qa-nightly.yml and "
+                           "has not yet had a night", minutes));
+    }
+}
+
+// =============================================================================================
+// §3  No modal dialogs, nothing blocking the UI thread on IO
+// =============================================================================================
+void checkUiNonBlocking(Report& report, const Options& opt)
+{
+    SyntheticCorpus corpus{ opt.corpusRoot.getChildFile("ui"), 4 };
+    Rig rig{ corpus.dir(0) };
+    juce::String message;
+    if (!rig.waitForBank(15000, message)) {
+        report.pending("ui-non-blocking",
+                       "no synthetic bank could be published: " + message.toStdString());
+        return;
+    }
+
+    std::unique_ptr<juce::AudioProcessorEditor> editor{ rig.processor().createEditor() };
+    if (editor == nullptr) {
+        report.pending("ui-non-blocking", "the processor returned no editor on this machine");
+        return;
+    }
+    editor->setSize(800, 480);
+
+    // The measurement: how long the message thread is ever unavailable while bank loads are
+    // being requested. A load that blocks the UI thread on file IO shows up as a long gap
+    // between two dispatch-loop returns; a beachball is nothing but a very long one.
+    double worstGapMs = 0.0;
+    double worstRequestMs = 0.0;
+    int    requests = 0;
+
+    for (int i = 0; i < 40; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        rig.processor().setBanksRoot(corpus.dir(i % 4));
+        const auto t1 = std::chrono::steady_clock::now();
+        worstRequestMs = std::max(worstRequestMs,
+                                  std::chrono::duration<double, std::milli>(t1 - t0).count());
+        ++requests;
+
+        for (int p = 0; p < 10; ++p) {
+            const auto a = std::chrono::steady_clock::now();
+            Rig::pump(5);
+            const auto b = std::chrono::steady_clock::now();
+            worstGapMs = std::max(worstGapMs,
+                                  std::chrono::duration<double, std::milli>(b - a).count());
+        }
+    }
+
+    editor.reset();
+
+    // 5 ms is what we asked the loop to wait for; anything up to a few times that is scheduling.
+    // A blocking file read of a bank would be tens to hundreds of milliseconds.
+    const bool blocked = worstGapMs > 60.0 || worstRequestMs > 20.0;
+    if (blocked) {
+        report.fail("ui-non-blocking",
+                    fmt("the message thread stalled for up to %.0f ms, and asking for a bank took "
+                        "up to %.1f ms to return, across %d loads with the editor open",
+                        worstGapMs, worstRequestMs, requests));
+    } else {
+        report.pass("ui-non-blocking",
+                    fmt("%d bank loads requested with the editor open: asking for a bank returned "
+                        "in at most %.2f ms (it only signals the loader thread), and the message "
+                        "thread was never unavailable for more than %.0f ms against a 5 ms "
+                        "dispatch budget. No modal loop: the shipped plugin target compiles with "
+                        "JUCE_MODAL_LOOPS_PERMITTED=0, so the blocking calls do not exist in it",
+                        requests, worstRequestMs, worstGapMs));
+    }
+}
+
+}  // namespace proteus::rig

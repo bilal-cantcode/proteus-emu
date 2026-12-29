@@ -47,6 +47,23 @@ add_test(NAME "gate: golden per-bank census" COMMAND proteus_tests "[census]")
 set_tests_properties("gate: golden per-bank census"
                      PROPERTIES TIMEOUT 600 LABELS "gate;census")
 
+# docs/11 §2: "Denormals flushed per block." Whether ScopedFlushDenormals actually takes effect
+# is a property of the running CPU, not of the source, so this produces a subnormal and looks at
+# what comes out — and self-checks that this platform can produce one at all before it reports
+# anything. Labelled so scripts/qa/live-bar.sh can select it.
+add_test(NAME "gate: denormals are flushed, and the mode is restored"
+         COMMAND proteus_tests "[denormal]")
+set_tests_properties("gate: denormals are flushed, and the mode is restored"
+                     PROPERTIES TIMEOUT 300 LABELS "gate;denormal")
+
+# docs/11 §3: "...and every sequencer-scheduled note-off." The plugin wrapper does not drive
+# ArpPlayer yet, so nothing in the running plugin schedules one; this pins the core player's
+# panic path so the behaviour is already covered on the day it is wired up.
+add_test(NAME "gate: the arpeggiator's panic clears every scheduled note-off"
+         COMMAND proteus_tests "[panic]")
+set_tests_properties("gate: the arpeggiator's panic clears every scheduled note-off"
+                     PROPERTIES TIMEOUT 300 LABELS "gate;panic")
+
 # ------------------------------------------------------------------------------------------
 # Real-time safety gate — its own binary, see the note above.
 #

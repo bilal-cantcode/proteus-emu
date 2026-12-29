@@ -6,10 +6,15 @@
 # The release gate is --strictness-level 10 across every format; docs/definition-of-done.md sets
 # the lower bar of 8 for handing a change to QA. On macOS, auval runs too.
 #
-# STATUS: this script is complete, but it has nothing to validate yet. The plugin builds and
-# loads in a host and outputs silence — the voice engine does not exist. It exits 0 with a
-# PENDING line when no plugin binary is present, so it can sit in CI from today and start
-# gating the moment the engine lands, rather than being written after the first bad release.
+# It exits 0 with a PENDING line when no plugin binary is present or pluginval is not installed,
+# so it can sit in CI and gate from the moment a binary exists rather than being written after
+# the first bad release.
+#
+# A FORMAT THE VALIDATOR CANNOT HOST IS NOT A FAILING PLUGIN. pluginval hosts whatever formats
+# the JUCE it was built against supports; LV2 in particular may or may not be among them. A run
+# that could not load the binary at all is reported as PENDING with that reason, because calling
+# it FAIL would point an engineer at the plugin when the problem is the validator — and calling
+# it PASS would be the lie this whole harness exists to prevent.
 set -uo pipefail
 
 BUILD_DIR="build"
@@ -73,15 +78,21 @@ else
         say "--- $plugin"
         # --validate-in-process gives a usable stack when it crashes; without it a crash is
         # reported as a bare non-zero exit and tells you nothing.
+        pv_log="$(mktemp)"
         if "$PLUGINVAL" --strictness-level "$STRICTNESS" \
                         --validate-in-process \
                         --skip-gui-tests \
-                        --validate "$plugin"; then
+                        --validate "$plugin" 2>&1 | tee "$pv_log"; then
             pass "pluginval strictness $STRICTNESS: $plugin"
+        elif grep -qiE 'unable to load|no plug-?ins found|not a valid|unknown format|could not open' \
+                  "$pv_log"; then
+            # The validator could not host this format at all. See the note at the top.
+            pending "pluginval cannot host $plugin on this machine: $(grep -im1 -E 'unable to load|no plug-?ins found|not a valid|unknown format|could not open' "$pv_log" | head -c 120)"
         else
             fail "pluginval strictness $STRICTNESS: $plugin"
             STATUS=1
         fi
+        rm -f "$pv_log"
     done
 fi
 
