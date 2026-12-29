@@ -144,7 +144,7 @@ void fuzzSamplePoolFile(const std::uint8_t* data, std::size_t size) {
 
     SamplePool pool;
     std::string error;
-    const std::vector<SampleRequest> requests{SampleRequest{1, PoolLayout::OnePerFile}};
+    const std::vector<SampleRequest> requests{SampleRequest{.id = 1, .layout = PoolLayout::OnePerFile, .name = {}}};
     if (pool.load(s.poolDir.string(), "QAFUZZ", requests, error)) {
         // Every resolved sample must point at real frames inside the mapping.
         for (std::size_t i = 0; i < pool.size(); ++i) {

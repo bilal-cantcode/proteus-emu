@@ -3,9 +3,9 @@
   "banks": {
     "AstroTones": { "presets": 8, "layers": 11, "zones": 11, "declaredSamples": 4, "resolvedSamples": 4, "silentZones": 3, "multisetups": 0, "dangling": 0, "hasInfoChunk": false, "monolithic": false },
     "Beat Garden": { "presets": 528, "layers": 11353, "zones": 51205, "declaredSamples": 767, "resolvedSamples": 767, "silentZones": 12, "multisetups": 2, "dangling": 0, "hasInfoChunk": true, "monolithic": true },
-    "Mo'Phatt": { "presets": 512, "layers": 11509, "zones": 14320, "declaredSamples": 1283, "resolvedSamples": 1238, "silentZones": 5, "multisetups": 2, "dangling": 1, "hasInfoChunk": false, "monolithic": false },
+    "Mo'Phatt": { "presets": 512, "layers": 11509, "zones": 14320, "declaredSamples": 1283, "resolvedSamples": 1283, "silentZones": 5, "multisetups": 2, "dangling": 1, "hasInfoChunk": false, "monolithic": false },
     "Orbit 8080": { "presets": 256, "layers": 3037, "zones": 3037, "declaredSamples": 550, "resolvedSamples": 550, "silentZones": 0, "multisetups": 0, "dangling": 0, "hasInfoChunk": false, "monolithic": false },
-    "Orbit-3": { "presets": 1057, "layers": 2202, "zones": 25316, "declaredSamples": 1298, "resolvedSamples": 1142, "silentZones": 4, "multisetups": 8, "dangling": 0, "hasInfoChunk": false, "monolithic": false },
+    "Orbit-3": { "presets": 1057, "layers": 2202, "zones": 25316, "declaredSamples": 1298, "resolvedSamples": 1298, "silentZones": 4, "multisetups": 8, "dangling": 0, "hasInfoChunk": false, "monolithic": false },
     "PROcussion": { "presets": 181, "layers": 507, "zones": 507, "declaredSamples": 191, "resolvedSamples": 191, "silentZones": 0, "multisetups": 0, "dangling": 0, "hasInfoChunk": false, "monolithic": false },
     "PX-7": { "presets": 512, "layers": 46153, "zones": 47558, "declaredSamples": 702, "resolvedSamples": 702, "silentZones": 12, "multisetups": 4, "dangling": 0, "hasInfoChunk": false, "monolithic": false },
     "Planet Earth": { "presets": 512, "layers": 3670, "zones": 12541, "declaredSamples": 748, "resolvedSamples": 748, "silentZones": 0, "multisetups": 2, "dangling": 0, "hasInfoChunk": false, "monolithic": false },

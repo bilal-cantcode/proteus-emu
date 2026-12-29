@@ -155,7 +155,7 @@ TEST_CASE("reading resolved sample pointers is real-time clean", "[rt][gate][poo
 
     SamplePool pool;
     std::string error;
-    REQUIRE(pool.load(poolDir.string(), "QART", {SampleRequest{1, PoolLayout::OnePerFile}},
+    REQUIRE(pool.load(poolDir.string(), "QART", {SampleRequest{.id = 1, .layout = PoolLayout::OnePerFile, .name = {}}},
                       error));
     const SampleRef* ref = pool.find(1);
     REQUIRE(ref != nullptr);

@@ -193,10 +193,16 @@ TEST_CASE("the golden census file parses and is not empty", "[census]") {
 }
 
 TEST_CASE("the golden census totals match the corpus figures in the specs", "[census]") {
-    // Cross-check against the numbers the readers were verified against in src/core/include:
-    // 17 banks, 12,508 samples, 12,307 resolvable, 235,545 zones, 7,331 presets. If the golden
-    // is ever regenerated from a regressed reader, these totals move and this fails even where
-    // no single bank looks obviously wrong.
+    // Cross-check against the corpus figures: 17 banks, 7,331 presets, 235,545 zones and
+    // 12,508 samples, all of which now resolve. If the golden is ever regenerated from a
+    // regressed reader, these totals move and this fails even where no single bank looks
+    // obviously wrong.
+    //
+    // resolvedSamples was 12,307 when this was written and is 12,508 now: the per-bank census
+    // caught the change the moment "Recover 201 samples from renumbered pool files" landed on
+    // main (Mo'Phatt +45, Orbit-3 +156 — exactly the 201 that commit claims), which is the
+    // whole reason the file exists. Every future move of these numbers wants the same
+    // treatment: name the commit that caused it, or treat it as a regression.
     std::string error;
     const auto golden = readGolden(goldenPath(), error);
     REQUIRE(error.empty());
@@ -213,7 +219,7 @@ TEST_CASE("the golden census totals match the corpus figures in the specs", "[ce
     CHECK(presets == 7331);
     CHECK(zones == 235545);
     CHECK(declared == 12508);
-    CHECK(resolved == 12307);
+    CHECK(resolved == 12508);
 }
 
 TEST_CASE("every configured bank matches its golden census exactly", "[census][corpus]") {

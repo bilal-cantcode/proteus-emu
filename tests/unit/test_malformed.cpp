@@ -110,7 +110,7 @@ TEST_CASE("a synthetic split .ebl and monolith both decode", "[malformed][baseli
         SamplePool pool;
         std::string error;
         REQUIRE(pool.load((fs::path(dir.path()) / "SamplePool").string(), "QAPOOL",
-                          {SampleRequest{1, PoolLayout::OnePerFile}}, error));
+                          {SampleRequest{.id = 1, .layout = PoolLayout::OnePerFile, .name = {}}}, error));
         INFO("error: " << error);
         REQUIRE(pool.size() == 1);
         CHECK(pool.at(0).ref.frames == 64);
@@ -123,8 +123,8 @@ TEST_CASE("a synthetic split .ebl and monolith both decode", "[malformed][baseli
         SamplePool pool;
         std::string error;
         REQUIRE(pool.load((fs::path(dir.path()) / "SamplePool").string(), "QAPOOL",
-                          {SampleRequest{1, PoolLayout::Monolithic},
-                           SampleRequest{2, PoolLayout::Monolithic}}, error));
+                          {SampleRequest{.id = 1, .layout = PoolLayout::Monolithic, .name = {}},
+                           SampleRequest{.id = 2, .layout = PoolLayout::Monolithic, .name = {}}}, error));
         INFO("error: " << error);
         REQUIRE(pool.size() == 2);
         CHECK(pool.at(0).ref.frames == 32);
@@ -169,7 +169,7 @@ TEST_CASE("a truncated split .ebl is rejected and does not take the bank down",
         SamplePool pool;
         std::string error;
         const bool ok = pool.load(poolDir.string(), "QAPOOL",
-                                  {SampleRequest{1, PoolLayout::OnePerFile}}, error);
+                                  {SampleRequest{.id = 1, .layout = PoolLayout::OnePerFile, .name = {}}}, error);
         INFO("truncated to " << fraction << " -> " << (ok ? std::string("LOADED") : error));
         CHECK_FALSE(ok);
         CHECK_FALSE(error.empty());
@@ -188,7 +188,7 @@ TEST_CASE("a truncated monolithic .ebl is rejected", "[malformed][truncated]") {
         SamplePool pool;
         std::string error;
         const bool ok = pool.load(poolDir.string(), "QAPOOL",
-                                  {SampleRequest{1, PoolLayout::Monolithic}}, error);
+                                  {SampleRequest{.id = 1, .layout = PoolLayout::Monolithic, .name = {}}}, error);
         INFO("truncated to " << fraction << " -> " << (ok ? std::string("LOADED") : error));
         CHECK_FALSE(ok);
         CHECK(pool.size() == 0);
@@ -380,7 +380,7 @@ TEST_CASE("a zero sample rate is rejected rather than divided by", "[malformed][
     SamplePool pool;
     std::string error;
     const bool ok = pool.load(poolDir.string(), "QAPOOL",
-                              {SampleRequest{1, PoolLayout::OnePerFile}}, error);
+                              {SampleRequest{.id = 1, .layout = PoolLayout::OnePerFile, .name = {}}}, error);
     INFO("result: " << (ok ? std::string("LOADED") : error));
     CHECK_FALSE(ok);
     CHECK(pool.size() == 0);
@@ -399,7 +399,7 @@ TEST_CASE("an absurd sample rate is rejected", "[malformed][ids]") {
     SamplePool pool;
     std::string error;
     CHECK_FALSE(pool.load(poolDir.string(), "QAPOOL",
-                          {SampleRequest{1, PoolLayout::OnePerFile}}, error));
+                          {SampleRequest{.id = 1, .layout = PoolLayout::OnePerFile, .name = {}}}, error));
     CHECK_FALSE(error.empty());
 }
 
@@ -424,7 +424,7 @@ TEST_CASE("a sample whose data extent leaves its chunk is rejected", "[malformed
     std::string error;
     INFO("error: " << error);
     CHECK_FALSE(pool.load(poolDir.string(), "QAPOOL",
-                          {SampleRequest{1, PoolLayout::OnePerFile}}, error));
+                          {SampleRequest{.id = 1, .layout = PoolLayout::OnePerFile, .name = {}}}, error));
     CHECK(pool.size() == 0);
 }
 
@@ -550,7 +550,7 @@ TEST_CASE("a rejected bank does not disturb a loaded sample pool", "[malformed][
     SamplePool live;
     std::string error;
     REQUIRE(live.load(poolDir.string(), "QAPOOL",
-                      {SampleRequest{1, PoolLayout::OnePerFile}}, error));
+                      {SampleRequest{.id = 1, .layout = PoolLayout::OnePerFile, .name = {}}}, error));
     const SampleRef* ref = live.find(1);
     REQUIRE(ref != nullptr);
     const std::int16_t firstFrame = ref->data[0][0];
@@ -559,7 +559,7 @@ TEST_CASE("a rejected bank does not disturb a loaded sample pool", "[malformed][
     std::string spareError;
     dir.write("SamplePool/QAPOOLSL002.ebl", truncateAt(buildEblSplitFile(SampleSpec{2, 96}), 0.4));
     CHECK_FALSE(spare.load(poolDir.string(), "QAPOOL",
-                           {SampleRequest{2, PoolLayout::OnePerFile}}, spareError));
+                           {SampleRequest{.id = 2, .layout = PoolLayout::OnePerFile, .name = {}}}, spareError));
 
     // The live pool's pointers are documented as stable for its lifetime. Nothing another
     // pool does may move them.
@@ -628,7 +628,7 @@ TEST_CASE("real banks truncated at 50% are rejected cleanly", "[malformed][corpu
         SamplePool pool;
         std::string error;
         const bool ok = pool.load(poolDir.string(), "QACUT",
-                                  {SampleRequest{1, PoolLayout::OnePerFile}}, error);
+                                  {SampleRequest{.id = 1, .layout = PoolLayout::OnePerFile, .name = {}}}, error);
         INFO("half of a " << whole << "-byte split .ebl -> " << (ok ? std::string("LOADED") : error));
         CHECK_FALSE(ok);
         CHECK(pool.size() == 0);
@@ -640,7 +640,7 @@ TEST_CASE("real banks truncated at 50% are rejected cleanly", "[malformed][corpu
         SamplePool pool;
         std::string error;
         const bool ok = pool.load(poolDir.string(), "QACUT",
-                                  {SampleRequest{1, PoolLayout::Monolithic}}, error);
+                                  {SampleRequest{.id = 1, .layout = PoolLayout::Monolithic, .name = {}}}, error);
         INFO("half of a " << whole << "-byte monolithic .ebl -> "
                           << (ok ? std::string("LOADED") : error));
         CHECK_FALSE(ok);
