@@ -1,20 +1,28 @@
 name: CI
 # `on: [push, pull_request]` fired this workflow TWICE for every branch with an open pull
 # request: once for the push and once for the PR, on the identical SHA. That is not merely
-# wasteful. This account gets ONE macOS runner at a time, and a macOS job that cannot have it
-# within roughly 15-25 minutes is CANCELLED with zero steps rather than left queued. Measured
-# over 14 macOS jobs on 2026-12-29: 5 succeeded, taking 15-19 minutes each, and 9 were
-# cancelled with zero steps after waiting 15-29. Whenever several were wanted at once, one got
-# the runner and the rest died. That is the same signature as the eleven cancelled `macos-14`
-# runs; `gate` correctly fails a run for it; and since branch protection requires `gate`, a
-# pull request whose code is fine cannot merge.
+# wasteful, because macOS capacity on this account is the scarce resource and every macOS job
+# competes for it. Branches run on pull_request alone now and `main` on push, so one SHA gets one
+# run.
 #
-# Halving the demand is necessary but NOT sufficient. #17's macOS job was cancelled again on a
-# re-run with no duplicate of its own in flight, because four macOS jobs from other branches
-# held the slot. So every macOS job below also takes one repo-wide concurrency group, which
-# makes macOS jobs queue for each other instead of racing and being killed. `matrix.os` and not
-# `runner.os`: a job-level `concurrency` is evaluated before a runner exists, so `runner.os` is
-# empty there and every job would land in the same group, serialising Linux too.
+# WHAT THE MACOS RUNNER ACTUALLY DOES, measured on 2026-12-29 over ~20 jobs. A macOS job that is
+# not given a runner within about 15 minutes is CANCELLED with `runner_name: ""` and zero steps.
+# Roughly half of them got one; the rest timed out. That is the same signature as the eleven
+# cancelled `macos-14` runs, and `gate` fails a run for it.
+#
+# A REPO-WIDE macOS CONCURRENCY GROUP WAS TRIED HERE AND MADE IT WORSE. The idea was to make
+# macOS jobs queue for each other instead of racing. Two things killed it. GitHub holds only ONE
+# pending run per concurrency group, so a third macOS job cancels the one waiting -- which is how
+# PR #14 and #16 lost theirs. And worse, within a single run it forced the second macOS job to
+# sit out the first job's whole 16-minute build before it could even begin queueing for a runner,
+# which pushed it past the 15-minute capacity timeout every time. PR #19's plugin job was
+# cancelled three times that way, the last with nothing else running at all.
+#
+# So the group is gone and the demand is halved at the source instead: THERE IS NOW EXACTLY ONE
+# macOS JOB PER RUN. The `plugin` job is Linux-only, and the macOS plugin formats and `auval` are
+# built inside the macOS `build` job, which already has the runner. Same work, same coverage, one
+# queue slot instead of two -- and one job with a coin-flip chance beats two that both have to
+# win.
 on:
   push:
     branches: [main]
@@ -44,9 +52,6 @@ jobs:
           # zero steps, exactly as macos-14 was — and `gate` will fail the run for it.
           - { os: ubuntu-24.04-arm, name: linux-arm64 }
     runs-on: ${{ matrix.os }}
-    concurrency:
-      group: ${{ startsWith(matrix.os, 'macos') && 'ci-macos-runner' || format('ci-{0}-{1}', matrix.name, github.ref) }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -76,6 +81,45 @@ jobs:
       # The whole point of the real-time gate is that it is armed. An unarmed detector reports a
       # clean run for code that allocates on every block, so "the gate did not run" must not look
       # like "the gate passed" — the same failure mode as the cancelled macOS job.
+      # ------------------------------------------------------------------------------------
+      # macOS ONLY: the plugin formats and auval, built here rather than in the `plugin` job.
+      # This job already holds a macOS runner, and asking for a second one is what got the
+      # separate job cancelled three times -- see the note at the top of this file. Linux keeps
+      # its own `plugin` job, where runners are plentiful.
+      # ------------------------------------------------------------------------------------
+      - name: Configure with the plugin ON (macOS)
+        if: runner.os == 'macOS'
+        run: cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build every format (macOS)
+        if: runner.os == 'macOS'
+        run: cmake --build build-plugin --parallel 3
+
+      # A format that silently stopped being produced is the same failure mode as a job that
+      # never ran: absence must fail, not pass quietly.
+      - name: Every expected format must exist (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eo pipefail
+          root=build-plugin/src/plugin/ProteusEmuPlugin_artefacts/Release
+          expected=("VST3/Proteus Emu.vst3" "AU/Proteus Emu.component" "LV2/Proteus Emu.lv2" "Standalone/Proteus Emu.app")
+          missing=0
+          for f in "${expected[@]}"; do
+            if [ -e "$root/$f" ]; then echo "  ok      $f"
+            else echo "  MISSING $f"; missing=1; fi
+          done
+          [ "$missing" = "0" ] || { echo "::error::a plugin format was not produced"; exit 1; }
+
+      - name: auval
+        if: runner.os == 'macOS'
+        run: |
+          set -eo pipefail
+          sudo cp -R "build-plugin/src/plugin/ProteusEmuPlugin_artefacts/Release/AU/Proteus Emu.component" \
+            /Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          auval -v aumu Pemu Prtu
+
       - name: The real-time gate must actually be armed
         run: |
           set -eo pipefail
@@ -161,17 +205,23 @@ jobs:
   gate:
     name: gate (every job must have actually run)
     if: always()
-    needs: [build, fuzz]
+    # EVERY job that can be skipped or cancelled, not just the fast ones. The `plugin` job was
+    # added without being listed here, which quietly re-created the exact blind spot this job
+    # exists to close: its macOS build was cancelled with zero steps on PR #18 and `gate` passed
+    # anyway. The plugin job is the one that proves the Raspberry Pi target builds at all, so it
+    # is the last job that should be allowed to vanish unnoticed.
+    needs: [build, fuzz, plugin]
     runs-on: ubuntu-22.04
     steps:
       - name: Check every job's result
         env:
           BUILD_RESULT: ${{ needs.build.result }}
           FUZZ_RESULT: ${{ needs.fuzz.result }}
+          PLUGIN_RESULT: ${{ needs.plugin.result }}
         run: |
           set -u
           status=0
-          for pair in "build:$BUILD_RESULT" "fuzz:$FUZZ_RESULT"; do
+          for pair in "build:$BUILD_RESULT" "fuzz:$FUZZ_RESULT" "plugin:$PLUGIN_RESULT"; do
             job="${pair%%:*}"
             result="${pair#*:}"
             case "$result" in
@@ -197,6 +247,7 @@ jobs:
             echo "| --- | --- |"
             echo "| build | \`$BUILD_RESULT\` |"
             echo "| fuzz | \`$FUZZ_RESULT\` |"
+            echo "| plugin | \`$PLUGIN_RESULT\` |"
             echo
             if [ "$status" -ne 0 ]; then
               echo "**This run did not pass.** A \`skipped\` or \`cancelled\` job has not"
@@ -215,18 +266,16 @@ jobs:
   #
   # Kept as its own job because it fetches JUCE and is therefore slow; the core
   # matrix stays fast and this runs alongside it.
+  # LINUX ONLY. macOS builds its plugin formats inside the `build` job instead, so that the whole
+  # workflow asks for one macOS runner rather than two; see the note at the top of this file.
   plugin:
     name: plugin (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, name: macOS-arm64 }
           - { os: ubuntu-22.04, name: linux-x86_64 }
     runs-on: ${{ matrix.os }}
-    concurrency:
-      group: ${{ startsWith(matrix.os, 'macos') && 'ci-macos-runner' || format('ci-{0}-{1}', matrix.name, github.ref) }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
