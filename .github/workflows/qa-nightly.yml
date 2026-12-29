@@ -1,0 +1,122 @@
+name: QA nightly
+# The long-running gates from docs/11-live-performance.md §5, which are too slow for a push.
+#
+# Nothing here is a substitute for the per-push CI. These are the runs whose whole value is
+# duration: a fuzzer finds in an hour what twenty thousand inputs never will, and a leak that
+# shows up over four hours is invisible over four minutes.
+on:
+  schedule:
+    # 03:00 UTC. No timezone politics: nobody is playing a gig at 3am UTC on a Tuesday.
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_minutes:
+        description: 'Fuzz budget in minutes'
+        default: '60'
+      soak_hours:
+        description: 'Soak budget in hours'
+        default: '4'
+
+concurrency:
+  group: qa-nightly
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: fuzz (${{ github.event.inputs.fuzz_minutes || '60' }} minutes, libFuzzer + ASan + UBSan)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure with clang
+        run: |
+          cmake -B build-fuzz -DPROTEUS_BUILD_PLUGIN=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+                -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+      - run: cmake --build build-fuzz -j
+      - name: libFuzzer must have been built
+        run: test -x build-fuzz/tests/fuzz/proteus_fuzz
+
+      # The corpus carries over between nights, so coverage accumulates instead of restarting
+      # from the seeds every time. It holds only synthetic inputs and fuzzer mutations of them:
+      # no bank data, by construction.
+      - name: Restore the fuzz corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: .fuzz-corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      - name: Fuzz
+        run: |
+          ./scripts/qa/run-fuzz.sh \
+            --minutes "${{ github.event.inputs.fuzz_minutes || '60' }}" \
+            --build-dir build-fuzz
+
+      - name: Save the fuzz corpus
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .fuzz-corpus
+          key: fuzz-corpus-${{ github.run_id }}
+
+      - name: Upload any reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-reproducers
+          path: |
+            crash-*
+            timeout-*
+            oom-*
+          if-no-files-found: ignore
+
+  soak:
+    name: soak (${{ github.event.inputs.soak_hours || '4' }} hours)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest,     name: macOS-arm64 }
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake
+      - run: cmake -B build -DPROTEUS_BUILD_PLUGIN=OFF -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build -j
+
+      # banks/ is never committed, so this soaks synthetic banks. That still exercises the whole
+      # load path — container, TOC, pool, zone resolution, teardown — which is where a leak would
+      # be. Soaking the real corpus is a local run: scripts/qa/run-soak.sh --banks <dir>.
+      - name: Soak
+        run: |
+          ./scripts/qa/run-soak.sh \
+            --hours "${{ github.event.inputs.soak_hours || '4' }}" \
+            --build-dir build
+
+  gate:
+    name: gate (every nightly job must have actually run)
+    if: always()
+    needs: [fuzz, soak]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check every job's result
+        env:
+          FUZZ_RESULT: ${{ needs.fuzz.result }}
+          SOAK_RESULT: ${{ needs.soak.result }}
+        run: |
+          set -u
+          status=0
+          for pair in "fuzz:$FUZZ_RESULT" "soak:$SOAK_RESULT"; do
+            job="${pair%%:*}"; result="${pair#*:}"
+            case "$result" in
+              success) echo "ok       $job: success" ;;
+              skipped|cancelled)
+                echo "FAIL     $job: '$result' — never ran, which is not a pass"; status=1 ;;
+              *) echo "FAIL     $job: '$result'"; status=1 ;;
+            esac
+          done
+          exit "$status"
