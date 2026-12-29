@@ -1,7 +1,44 @@
+// WHICH PARAMETERS REACH THE ENGINE
+// ---------------------------------------------------------------------------------------------
+// The parameter contract is frozen and complete; the engine behind it is not. These are wired:
+//
+//   global_master_volume        smoothed output gain, the spec's minimum as the -inf point
+//   global_master_transpose     added at note-on; the sounding note is remembered per key so a
+//                               transpose change between key-down and key-up cannot strand a note
+//   global_engine_voice_limit   reported to the UI voice readout (the pool itself is fixed at 64)
+//   part1_l1_volenv_{attack,hold,decay,sustain,release}
+//                               the voice amplitude envelope, through `envTimeFromRate` and
+//                               `EnvShape::ahdsr`. VoiceEngine holds ONE default envelope for
+//                               every zone until the per-layer E5Am block is parsed, so layer 1's
+//                               envelope is what every voice gets. That is the engine's own
+//                               documented interim shape, not a choice made here.
+//
+// Everything else is inert, and deliberately so. The filter parameters have no filter behind them
+// (`Voice.h`: "The filter is bypassed in this pass"); the 16-part mixer has no 16 parts
+// (VoiceEngine is mono-timbral for this pass and says so); the cords have no modulation matrix;
+// the arp produces no notes. Each of those is a real engine feature somebody is writing, and
+// faking a connection would make its absence harder to find, not easier.
+//
+// BANK AND PRESET SELECTION have no parameter yet, on purpose: adding one would change the frozen
+// contract. Until a browser exists the bank comes from the player's banks folder (the same folder
+// the editor already asks for, scanned for a `.exb`) and, at startup only, from the environment:
+//
+//   PROTEUS_BANK    a .exb, or a directory holding one (searched one level deep, then recursively)
+//   PROTEUS_PRESET  preset index within that bank, default 0
+//
+// With neither set and no folder chosen the plugin loads, validates, passes auval and renders
+// silence. That is deliberate: a missing bank is not an error, it is an empty instrument, and it
+// is exactly how CI and a fresh install behave.
 #include "PluginProcessor.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <utility>
 
 #include "ParameterLayout.h"
 #include "PluginEditor.h"
+#include "gui/Widgets.h"
 
 namespace proteus::ui {
 
@@ -10,6 +47,47 @@ constexpr const char* kStateRoot    = "ProteusEmuState";
 constexpr const char* kBanksRootKey = "banksRoot";
 constexpr const char* kPatternKey   = "arpPattern";
 constexpr const char* kVersionKey   = "stateVersion";
+
+/// How long the master gain takes to reach a new value. Short enough to feel immediate on a
+/// fader, long enough that a jumped automation value is a ramp rather than an edge.
+constexpr double kGainRampSeconds = 0.02;
+
+/// Finds the bank to load under a file or directory. LOADER THREAD ONLY: this walks the file
+/// system, which must never happen on the audio thread and must not block the message thread
+/// either (docs/11: "nothing that blocks the UI thread waiting for IO").
+///
+/// The editor asks the player for "the folder holding syx/ and exb/", so `exb/` is searched first;
+/// PROTEUS_BANK usually names one bank's own directory, which is the second case. The result is
+/// sorted, so the same folder always yields the same bank — docs/11 section 4 asks for no
+/// dependence on load order, and "whichever the file system listed first" is exactly that.
+juce::File resolveBankFile(const juce::File& fileOrDir)
+{
+    if (fileOrDir == juce::File{}) return {};
+    if (fileOrDir.existsAsFile())
+        return fileOrDir.hasFileExtension("exb") ? fileOrDir : juce::File{};
+    if (!fileOrDir.isDirectory()) return {};
+
+    for (const juce::File& root : { fileOrDir.getChildFile("exb"), fileOrDir }) {
+        if (!root.isDirectory()) continue;
+        for (const bool recursive : { false, true }) {
+            auto found = root.findChildFiles(juce::File::findFiles, recursive, "*.exb");
+            if (found.isEmpty()) continue;
+            std::sort(found.begin(), found.end(), [](const juce::File& a, const juce::File& b) {
+                return a.getFullPathName() < b.getFullPathName();
+            });
+            return found.getFirst();
+        }
+    }
+    return {};
+}
+
+int presetIndexFromEnvironment()
+{
+    const char* env = std::getenv("PROTEUS_PRESET");
+    if (env == nullptr || *env == '\0') return 0;
+    const int n = std::atoi(env);
+    return n > 0 ? n : 0;
+}
 }  // namespace
 
 ProteusEmuProcessor::ProteusEmuProcessor()
@@ -25,9 +103,51 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     viewState.setProperty("step", 0, nullptr);
     viewState.setProperty("stepPage", 0, nullptr);
     viewState.setProperty("arpField", 0, nullptr);
+
+    sounding.fill(kNotSounding);
+
+    // Parameter pointers are resolved once, here. `getRawParameterValue` hashes a string, which
+    // has no business on the audio thread; the pointers it returns are stable for the life of the
+    // APVTS and the floats behind them are lock-free atomics.
+    const auto raw = [this](const juce::String& id) { return apvts.getRawParameterValue(id); };
+    engineParams.masterVolume    = raw(scopeParamId(params::Scope::Global, "master", "volume"));
+    engineParams.masterTranspose = raw(scopeParamId(params::Scope::Global, "master", "transpose"));
+    engineParams.voiceLimit      = raw(scopeParamId(params::Scope::Global, "engine", "voice_limit"));
+    engineParams.volAttack       = raw(layerParamId(1, 1, "volenv", "attack"));
+    engineParams.volHold         = raw(layerParamId(1, 1, "volenv", "hold"));
+    engineParams.volDecay        = raw(layerParamId(1, 1, "volenv", "decay"));
+    engineParams.volSustain      = raw(layerParamId(1, 1, "volenv", "sustain"));
+    engineParams.volRelease      = raw(layerParamId(1, 1, "volenv", "release"));
+
+    // Read from the contract rather than written here as a literal, so the bottom of the fader is
+    // silence even if the spec's minimum moves.
+    if (const auto* spec = params::findSpec(params::kGlobalSpecs, params::kNumGlobalSpecs,
+                                            "master", "volume"))
+        masterVolumeFloorDb = spec->minValue;
+
+    masterGain.setCurrentAndTargetValue(currentMasterGain());
+
+    loaderThread = std::thread([this] { loaderThreadMain(); });
+
+    // Startup-only environment override. A shipped build must not have a path to anybody's E-MU
+    // data compiled into it, and there is no bank parameter to persist one in, so this is how a
+    // test harness, auval and the reference renders name a bank.
+    if (const char* env = std::getenv("PROTEUS_BANK"); env != nullptr && *env != '\0')
+        requestBankLoad(juce::File(juce::String::fromUTF8(env)), presetIndexFromEnvironment());
 }
 
-ProteusEmuProcessor::~ProteusEmuProcessor() = default;
+ProteusEmuProcessor::~ProteusEmuProcessor()
+{
+    {
+        const std::lock_guard<std::mutex> lock(loaderMutex);
+        loaderQuit = true;
+    }
+    loaderCv.notify_one();
+    // Joined here, never on the audio thread. By the time the destructor runs the host has stopped
+    // calling processBlock, so every bank a voice could point into is safe to release.
+    if (loaderThread.joinable()) loaderThread.join();
+    reclaimRetiredBanks(true);
+}
 
 ArpPattern ProteusEmuProcessor::makeDefaultPattern()
 {
@@ -70,48 +190,224 @@ bool ProteusEmuProcessor::isBusesLayoutSupported(const BusesLayout& layout) cons
     return layout.getMainInputChannels() == 0;
 }
 
-void ProteusEmuProcessor::prepareToPlay(double, int)
+void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
+    engine.prepare(sampleRate);
+    // docs/11 section 3: a sample-rate or buffer-size change mid-session must not leave a voice
+    // behind at the old rate.
+    engine.allNotesOff();
+    sounding.fill(kNotSounding);
+    lastEnvRates.fill(-1);   // forces the envelope to be rebuilt on the first block
+
+    // The second channel a mono host does not give us. Sized here, on the message thread, and
+    // never resized on the audio thread.
+    scratchRight.setSize(1, juce::jmax(samplesPerBlock, 512), false, false, true);
+
+    masterGain.reset(sampleRate, kGainRampSeconds);
+    masterGain.setCurrentAndTargetValue(currentMasterGain());
+
+    // The host is not calling processBlock across this call, so nothing can still be inside a
+    // retired bank.
+    reclaimRetiredBanks(true);
+
     telemetry.reset();
-    telemetry.voiceLimit.store(
-        juce::roundToInt(apvts.getRawParameterValue(
-            scopeParamId(params::Scope::Global, "engine", "voice_limit"))->load()),
-        std::memory_order_relaxed);
+    telemetry.voiceLimit.store(latchedVoiceLimit(), std::memory_order_relaxed);
 }
 
 void ProteusEmuProcessor::releaseResources()
 {
+    engine.allNotesOff();
+    sounding.fill(kNotSounding);
+    reclaimRetiredBanks(true);
     telemetry.reset();
+}
+
+float ProteusEmuProcessor::currentMasterGain() const noexcept
+{
+    if (engineParams.masterVolume == nullptr) return 1.0f;
+    const float db = engineParams.masterVolume->load(std::memory_order_relaxed);
+    return juce::Decibels::decibelsToGain(db, masterVolumeFloorDb);
+}
+
+int ProteusEmuProcessor::latchedVoiceLimit() const noexcept
+{
+    if (engineParams.voiceLimit == nullptr) return proteus::VoiceEngine::kMaxVoices;
+    return static_cast<int>(std::lround(engineParams.voiceLimit->load(std::memory_order_relaxed)));
+}
+
+void ProteusEmuProcessor::latchParameters() noexcept
+{
+    const auto readInt = [](std::atomic<float>* p, int fallback) {
+        return p != nullptr ? static_cast<int>(std::lround(p->load(std::memory_order_relaxed)))
+                            : fallback;
+    };
+
+    transposeSemitones = readInt(engineParams.masterTranspose, 0);
+
+    // Rebuilt only when a rate actually moves: `envTimeFromRate` is a pow() per stage, and there
+    // is no reason to pay for five of them on every block of a set that never touches them.
+    const std::array<int, 5> rates{ { readInt(engineParams.volAttack, 0),
+                                      readInt(engineParams.volHold, 0),
+                                      readInt(engineParams.volDecay, 64),
+                                      readInt(engineParams.volSustain, 127),
+                                      readInt(engineParams.volRelease, 32) } };
+    if (rates != lastEnvRates) {
+        lastEnvRates = rates;
+        // Sustain is a LEVEL in the hardware's 0-127 space, not a rate; the other four are rate
+        // indices and go through the manual's rate table. Safe to write here and nowhere else:
+        // the engine reads this shape in noteOn(), on this same thread, so the write below is
+        // ordered against every read of it. Writing it from the message thread would be a race,
+        // which is what `setDefaultEnvelope`'s own comment warns about.
+        engine.setDefaultEnvelope(proteus::EnvShape::ahdsr(
+            proteus::envTimeFromRate(rates[0]), proteus::envTimeFromRate(rates[1]),
+            proteus::envTimeFromRate(rates[2]), static_cast<float>(rates[3]) / 127.0f,
+            proteus::envTimeFromRate(rates[4])));
+    }
+}
+
+void ProteusEmuProcessor::handleMidi(const std::uint8_t* data, int numBytes) noexcept
+{
+    if (data == nullptr || numBytes < 1) return;
+
+    const std::uint8_t status = static_cast<std::uint8_t>(data[0] & 0xF0u);
+
+    // Omni: every channel plays. `global_engine_midi_mode` and the per-part MIDI channels exist in
+    // the contract but there is one part to route to, so filtering here would only be able to
+    // silence the instrument, never to route anything. It is wired when the parts are.
+    switch (status) {
+        case 0x90: {  // note on
+            if (numBytes < 3) return;
+            const int played   = data[1] & 0x7F;
+            const int velocity = data[2] & 0x7F;
+            if (velocity == 0) { releaseKey(played); return; }   // running-status note-off
+
+            const auto key = static_cast<std::size_t>(played);
+            const int sounded = juce::jlimit(0, 127, played + transposeSemitones);
+
+            // A second note-on for a key that is already down (a host repeating, or a transpose
+            // that moved between the two) must not orphan the first: release it, or its key-up
+            // arrives for a note number we are no longer tracking and the note sticks.
+            if (sounding[key] != kNotSounding && sounding[key] != static_cast<std::uint8_t>(sounded))
+                engine.noteOff(sounding[key]);
+
+            sounding[key] = static_cast<std::uint8_t>(sounded);
+            engine.noteOn(static_cast<std::uint8_t>(sounded),
+                          static_cast<std::uint8_t>(velocity));
+            return;
+        }
+
+        case 0x80:    // note off
+            if (numBytes < 3) return;
+            releaseKey(data[1] & 0x7F);
+            return;
+
+        case 0xB0: {  // control change
+            if (numBytes < 3) return;
+            switch (data[1] & 0x7F) {
+                case 120:  // All Sound Off
+                case 121:  // Reset All Controllers
+                case 123:  // All Notes Off
+                    // docs/11: "MIDI panic: all-notes-off clears every voice ... immediately. A
+                    // stuck note is a bug of the same severity as a crash."
+                    engine.allNotesOff();
+                    sounding.fill(kNotSounding);
+                    return;
+                default:
+                    return;
+            }
+        }
+
+        default:
+            return;
+    }
+}
+
+void ProteusEmuProcessor::releaseKey(int playedNote) noexcept
+{
+    if (playedNote < 0 || playedNote > 127) return;
+    const auto key = static_cast<std::size_t>(playedNote);
+    if (sounding[key] == kNotSounding) return;
+    const auto sounded = sounding[key];
+    sounding[key] = kNotSounding;
+    engine.noteOff(sounded);
+}
+
+void ProteusEmuProcessor::renderSpan(float* left, float* right, int count) noexcept
+{
+    if (count <= 0) return;
+    if (right != nullptr) {
+        engine.render(left, right, count);
+        return;
+    }
+    // Mono host: the stereo render goes into the pre-sized scratch channel and is folded down,
+    // sliced to the scratch size so nothing is ever reallocated here.
+    float* scratch = scratchRight.getWritePointer(0);
+    const int capacity = juce::jmax(1, scratchRight.getNumSamples());
+    for (int offset = 0; offset < count;) {
+        const int len = juce::jmin(capacity, count - offset);
+        engine.render(left + offset, scratch, len);
+        for (int n = 0; n < len; ++n)
+            left[offset + n] = 0.5f * (left[offset + n] + scratch[n]);
+        offset += len;
+    }
 }
 
 void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
-    juce::ScopedNoDenormals noDenormals;
-
     // Denormals are flushed for the whole block, before anything else. One denormal storm mid-set
-    // is indistinguishable from a crash (docs/11-live-performance.md).
+    // is indistinguishable from a crash (docs/11-live-performance.md). Belt and braces over the
+    // engine's own flush: JUCE restores the host's FP mode on scope exit too.
+    const juce::ScopedNoDenormals noDenormals;
 
-    for (int ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
-        buffer.clear(ch, 0, buffer.getNumSamples());
+    const int numSamples  = buffer.getNumSamples();
+    const int numChannels = buffer.getNumChannels();
 
-    // There is no voice engine on this branch, so the output is silence. This is a real clear, not
-    // a placeholder that will later be forgotten: when the engine lands it renders into this
-    // buffer and the metering below starts reading something other than zero.
-    buffer.clear();
+    // Lets the loader thread see that the audio thread has moved on past a retired bank.
+    blockCount.fetch_add(1, std::memory_order_relaxed);
 
-    // MIDI passes straight through. The arpeggiator produces no notes yet; when it does, it will
-    // add them here. Clearing the buffer instead would eat the player's own notes, which is worse
-    // than silence because it looks like the plugin is broken rather than unfinished.
-    juce::ignoreUnused(midi);
+    if (numSamples <= 0 || numChannels <= 0) return;
+
+    // Note-on-latched values, sampled once for the whole block.
+    latchParameters();
+
+    float* const left  = buffer.getWritePointer(0);
+    float* const right = numChannels > 1 ? buffer.getWritePointer(1) : nullptr;
+
+    // Split the block at every MIDI event so notes land on the sample they were sent on, not on
+    // the block boundary. docs/03: "events sample-accurate within the block". `render` clears the
+    // span it writes, so there is no separate clear of channels 0 and 1.
+    int cursor = 0;
+    for (const juce::MidiMessageMetadata metadata : midi) {
+        const int at = juce::jlimit(0, numSamples, metadata.samplePosition);
+        if (at > cursor) {
+            renderSpan(left + cursor, right != nullptr ? right + cursor : nullptr, at - cursor);
+            cursor = at;
+        }
+        handleMidi(metadata.data, metadata.numBytes);
+    }
+    if (cursor < numSamples)
+        renderSpan(left + cursor, right != nullptr ? right + cursor : nullptr,
+                   numSamples - cursor);
+
+    for (int ch = 2; ch < numChannels; ++ch) buffer.clear(ch, 0, numSamples);
+
+    // Master volume, ramped across the block.
+    masterGain.setTargetValue(currentMasterGain());
+    masterGain.applyGain(buffer, numSamples);
+
+    // MIDI is left as it arrived: this plugin declares a MIDI output and the arpeggiator will add
+    // its notes to this same buffer when it produces any. Clearing it instead would eat the
+    // player's own notes, which looks like a broken plugin rather than an unfinished one. That is
+    // the choice this branch already made and nothing here changes it.
 
     // --- telemetry -----------------------------------------------------------------------
     // Relaxed atomic stores only. No allocation, no locks, no IO, nothing that can block.
-    float peakL = 0.0f, peakR = 0.0f;
-    if (buffer.getNumChannels() > 0)
-        peakL = buffer.getMagnitude(0, 0, buffer.getNumSamples());
-    if (buffer.getNumChannels() > 1)
-        peakR = buffer.getMagnitude(1, 0, buffer.getNumSamples());
+    telemetry.activeVoices.store(engine.activeVoiceCount(), std::memory_order_relaxed);
+    telemetry.voiceLimit.store(latchedVoiceLimit(), std::memory_order_relaxed);
 
+    float peakL = 0.0f, peakR = 0.0f;
+    if (numChannels > 0) peakL = buffer.getMagnitude(0, 0, numSamples);
+    if (numChannels > 1) peakR = buffer.getMagnitude(1, 0, numSamples);
     telemetry.peakLeft.store(peakL, std::memory_order_relaxed);
     telemetry.peakRight.store(peakR, std::memory_order_relaxed);
 
@@ -128,6 +424,17 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     } else {
         telemetry.transportRunning.store(false, std::memory_order_relaxed);
     }
+}
+
+double ProteusEmuProcessor::getTailLengthSeconds() const
+{
+    const int rate = engineParams.volRelease != nullptr
+                         ? static_cast<int>(std::lround(
+                               engineParams.volRelease->load(std::memory_order_relaxed)))
+                         : 32;
+    // The release time plus a margin, floored at the 0.25 s the previous wiring reported. A host
+    // that trusts a shorter figure would cut the tail of a long release off.
+    return juce::jmax(0.25, static_cast<double>(proteus::envTimeFromRate(rate)) + 0.05);
 }
 
 juce::AudioProcessorEditor* ProteusEmuProcessor::createEditor()
@@ -189,7 +496,13 @@ void ProteusEmuProcessor::setBanksRoot(const juce::File& dir)
         const juce::ScopedLock sl(pathLock);
         banksRoot = dir;
         loadMessage = "Scanning " + dir.getFileName() + "...";
+        bankMessage = "Looking for a bank in " + dir.getFileName() + "...";
     }
+
+    // The same folder feeds both halves of the plugin: `exb/` is where the voice engine's banks
+    // live and `syx/` is where the arp dumps live, which is why the editor asks for the folder
+    // holding both. Returns immediately — the walk and the load are the loader thread's work.
+    requestBankLoad(dir, presetIndexFromEnvironment());
 
     arpLibrary.onScanFinished = [this] {
         const auto idx = arpLibrary.getIndex();
@@ -211,7 +524,122 @@ void ProteusEmuProcessor::setBanksRoot(const juce::File& dir)
 juce::String ProteusEmuProcessor::getLoadMessage() const
 {
     const juce::ScopedLock sl(pathLock);
-    return loadMessage;
+    if (bankMessage.isEmpty()) return loadMessage;
+    if (loadMessage.isEmpty()) return bankMessage;
+    return bankMessage + "   |   " + loadMessage;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The loader thread
+// ---------------------------------------------------------------------------------------------
+void ProteusEmuProcessor::requestBankLoad(const juce::File& fileOrDir, int presetIndex)
+{
+    {
+        const std::lock_guard<std::mutex> lock(loaderMutex);
+        requestedPath   = fileOrDir.getFullPathName().toStdString();
+        requestedPreset = presetIndex;
+        requestPending  = true;
+    }
+    loaderCv.notify_one();
+}
+
+void ProteusEmuProcessor::reclaimRetiredBanks(bool force)
+{
+    // Message or loader thread only. docs/11: "Old data is reclaimed later, never freed under the
+    // audio thread."
+    const std::lock_guard<std::mutex> lock(retiredMutex);
+    if (force) {
+        retiredBanks.clear();
+        return;
+    }
+
+    // A voice copies a SampleRef that points into its bank's mapping, so a retired bank is only
+    // safe to free once no voice is running AND the audio thread has rendered at least one block
+    // since it was retired. Anything still held is freed at the next chance, or in the destructor.
+    if (telemetry.activeVoices.load(std::memory_order_relaxed) != 0) return;
+    const auto now = blockCount.load(std::memory_order_relaxed);
+    retiredBanks.erase(std::remove_if(retiredBanks.begin(), retiredBanks.end(),
+                                      [now](const auto& entry) { return now > entry.second + 1; }),
+                       retiredBanks.end());
+}
+
+void ProteusEmuProcessor::loaderThreadMain()
+{
+    for (;;) {
+        std::string path;
+        int preset = 0;
+        {
+            std::unique_lock<std::mutex> lock(loaderMutex);
+            loaderCv.wait(lock, [this] { return requestPending || loaderQuit; });
+            if (loaderQuit) return;
+            path           = requestedPath;
+            preset         = requestedPreset;
+            requestPending = false;
+        }
+
+        reclaimRetiredBanks(false);
+
+        const auto say = [this](const juce::String& text) {
+            const juce::ScopedLock sl(pathLock);
+            bankMessage = text;
+        };
+
+        if (path.empty()) { say({}); continue; }
+
+        const juce::File given{ juce::String::fromUTF8(path.c_str()) };
+        const juce::File exb = resolveBankFile(given);
+        if (exb == juce::File{}) {
+            say("No .exb bank found in " + given.getFileName());
+            continue;
+        }
+
+        auto bank = std::make_unique<proteus::Bank>();
+        std::string error;
+        if (!bank->load(exb.getFullPathName().toStdString(), error)) {
+            // docs/11 section 1: a bank that fails validation is rejected, with a message, and
+            // whatever was live stays live. Nothing is half-built.
+            say(exb.getFileName() + ": " + juce::String(error));
+            continue;
+        }
+
+        const auto presetCount = static_cast<int>(bank->presets().size());
+        if (presetCount == 0) {
+            say(exb.getFileName() + ": no presets");
+            continue;
+        }
+        const int index = (preset >= 0 && preset < presetCount) ? preset : 0;
+
+        auto* published = bank.get();
+        if (liveBank != nullptr) {
+            // Voices started from the outgoing bank are still holding pointers into it, so it is
+            // retired rather than freed. The audio thread is never blocked for this and never
+            // frees anything.
+            const std::lock_guard<std::mutex> lock(retiredMutex);
+            retiredBanks.emplace_back(std::move(liveBank),
+                                      blockCount.load(std::memory_order_relaxed));
+        }
+        liveBank = std::move(bank);
+
+        // Release store inside the engine: the audio thread sees a fully-built bank or no bank.
+        // Voices already sounding keep playing from the retired bank and finish normally, which is
+        // what makes a preset change under a held chord seamless (docs/11 section 2).
+        if (!engine.publishPreset(published, static_cast<std::uint16_t>(index))) {
+            say(exb.getFileName() + ": preset " + juce::String(index) + " could not be selected");
+            continue;
+        }
+
+        juce::String text = exb.getFileNameWithoutExtension() + ", preset " + juce::String(index)
+                          + " \"" + juce::String(published->presets()[static_cast<std::size_t>(index)]
+                                                     .name)
+                          + "\", " + juce::String(presetCount) + " presets, "
+                          + juce::String(static_cast<int>(published->resolvedSampleCount()))
+                          + "/" + juce::String(static_cast<int>(published->declaredSampleCount()))
+                          + " samples";
+        if (!published->diagnostics().empty())
+            text += ", " + juce::String(static_cast<int>(published->diagnostics().size()))
+                  + " diagnostics";
+        say(text);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
