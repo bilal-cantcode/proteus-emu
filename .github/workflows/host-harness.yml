@@ -14,7 +14,15 @@ name: host harness
 # ci.yml because PR #12 is in flight against the tail of that file; once that has landed, this
 # workflow's plugin build and its `plugin` job are the same build twice and should be folded
 # into one.
-on: [push, pull_request]
+# `[push, pull_request]` — what ci.yml uses — fires TWICE for a branch with an open PR, once per
+# event, with different concurrency groups, so neither cancels the other. For the fast core matrix
+# that is cheap. Here every job fetches and compiles JUCE, and running the whole thing twice at
+# once is what killed the first linux-x86_64 job on this branch: the runner ran out of memory and
+# was shut down mid-compile (exit 143). So: every pull request, and pushes to main.
+on:
+  pull_request:
+  push:
+    branches: [main]
 
 concurrency:
   group: host-harness-${{ github.ref }}
@@ -47,11 +55,20 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev \
             || sudo apt-get install -y libwebkit2gtk-4.0-dev
 
+      # --parallel with an explicit count, not a bare `-j`. A bare `-j` means UNLIMITED to make,
+      # and this tree has three JUCE-linking targets (the plugin, uishot, the host rig), so an
+      # unlimited build starts sixty-odd heavy translation units at once and a 2-core runner is
+      # killed for memory — which is exactly how this job first failed. And only the plugin
+      # formats are needed here; the rig has its own job.
       - name: Configure and build every format
+        shell: bash
         run: |
+          set -eo pipefail
+          jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+          echo "building with --parallel $jobs"
           cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF \
                 -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-plugin -j
+          cmake --build build-plugin --target ProteusEmuPlugin_All --parallel "$jobs"
 
       - name: Install pluginval
         shell: bash
@@ -133,11 +150,16 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev \
             || sudo apt-get install -y libwebkit2gtk-4.0-dev
 
+      # Bounded parallelism, for the reason given in the pluginval job above.
       - name: Configure and build the rig
+        shell: bash
         run: |
+          set -eo pipefail
+          jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+          echo "building with --parallel $jobs"
           cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF \
                 -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-plugin --target proteus_hostrig -j
+          cmake --build build-plugin --target proteus_hostrig --parallel "$jobs"
 
       - name: The rig must actually have been built
         shell: bash
