@@ -34,7 +34,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype6-dev \
             libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
-            libxrandr-dev libxrender-dev libwebkit2gtk-4.0-dev libglu1-mesa-dev
+            libxrandr-dev libxrender-dev libglu1-mesa-dev
+          # webkit2gtk went from 4.0 to 4.1 between Ubuntu 22.04 and 24.04, and asking 24.04 for
+          # 4.0 fails the whole step with "Unable to locate package". Only JUCE's GUI needs it and
+          # these jobs configure with -DPROTEUS_BUILD_PLUGIN=OFF, but it stays installed so that
+          # turning the plugin on does not need this file edited again.
+          sudo apt-get install -y libwebkit2gtk-4.1-dev \
+            || sudo apt-get install -y libwebkit2gtk-4.0-dev
 
       - name: Configure (core + tests only)
         run: cmake -B build -DPROTEUS_BUILD_PLUGIN=OFF -DCMAKE_BUILD_TYPE=Release

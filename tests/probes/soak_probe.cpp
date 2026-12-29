@@ -45,7 +45,10 @@
 #if defined(__APPLE__)
   #include <mach/mach.h>
 #else
-  #include <cstdio>
+  // sysconf and _SC_PAGESIZE. Missing this built fine on macOS, where the mach path is used
+  // instead, and failed on both Linux jobs — which is the whole argument for the Linux matrix
+  // entries rather than trusting one platform.
+  #include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
