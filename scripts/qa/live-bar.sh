@@ -2,7 +2,7 @@
 # The live-performance gate report.
 #
 #   scripts/qa/live-bar.sh [--build-dir build] [--plugin-build-dir build-plugin]
-#                          [--banks <dir>] [--quick] [--host-report <file>]
+#                          [--banks <dir>] [--quick] [--host-report <host-rig.log>]
 #                          [--host-soak-seconds N]
 #
 # Three things feed it: ctest (the core suite), scripts/qa/run-pluginval.sh (the built plugin
@@ -79,12 +79,18 @@ heading() { printf '\n%s\n' "$1"; printf '%s\n' "$(printf '%.0s-' {1..100})"; }
 # ---------------------------------------------------------------------------------------------
 HOST_OUTPUT=""
 
+# --host-report takes the rig's TEXT log (the `RESULT <id> <verdict> <detail>` lines), which is
+# what CI uploads as host-rig.log — not the JSON from --out. Stated here and checked below,
+# because handing it the JSON by mistake would otherwise read as "the rig reported nothing",
+# which is a PENDING for a reason that is not true.
 load_host_report() {
     if [[ -n "$HOST_REPORT" ]]; then
-        if [[ -r "$HOST_REPORT" ]]; then
-            HOST_OUTPUT="$(cat "$HOST_REPORT")"
-        else
+        if [[ ! -r "$HOST_REPORT" ]]; then
             HOST_OUTPUT="RESULT-MISSING cannot read $HOST_REPORT"
+        elif ! grep -q '^RESULT ' "$HOST_REPORT"; then
+            HOST_OUTPUT="RESULT-MISSING $HOST_REPORT has no 'RESULT <id>' lines. Pass the rig's text log (CI uploads it as host-rig.log), not the JSON written by --out."
+        else
+            HOST_OUTPUT="$(cat "$HOST_REPORT")"
         fi
         return
     fi
