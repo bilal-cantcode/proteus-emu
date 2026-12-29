@@ -36,7 +36,12 @@
 //   Alloc   every form of operator new  (all C++ allocation: vector, string, make_unique, ...)
 //   Free    every form of operator delete (freeing under the audio thread is a lock too)
 //   Lock    pthread_mutex_lock / trylock, pthread_rwlock_rdlock / wrlock, pthread_cond_wait
-//           (std::mutex, std::shared_mutex and std::condition_variable all land here)
+//           (std::mutex, std::shared_mutex and std::condition_variable all land here), plus
+//           __cxa_guard_acquire — the thread-safe-init guard around a function-local static
+//           with a runtime initialiser, which blocks any other thread that reaches it first.
+//           That one is interposed by name rather than inferred from the lock it takes, because
+//           libc++abi reaches pthread_mutex_lock and glibc uses a futex instead: without it the
+//           same defect is visible on macOS and invisible on Linux.
 //   FileIo  open, openat, read, pread, write, pwrite, fopen, fread, fsync
 //
 // WHAT IT DOES NOT CATCH — read this before trusting a green result

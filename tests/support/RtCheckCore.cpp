@@ -122,6 +122,7 @@ using PwriteFn = ssize_t (*)(int, const void*, size_t, off_t);
 using FopenFn  = FILE* (*)(const char*, const char*);
 using FreadFn  = size_t (*)(void*, size_t, size_t, FILE*);
 using FsyncFn  = int (*)(int);
+using GuardAcquireFn = int (*)(void*);
 
 struct Reals {
     MutexFn  mutexLock{nullptr};
@@ -138,6 +139,7 @@ struct Reals {
     FopenFn  fopen{nullptr};
     FreadFn  fread{nullptr};
     FsyncFn  fsync{nullptr};
+    GuardAcquireFn guardAcquire{nullptr};
 };
 Reals g_real{};
 #endif
@@ -168,6 +170,7 @@ __attribute__((constructor(101))) void proteusRtCheckInit() noexcept {
     g_real.fopen        = reinterpret_cast<FopenFn>(look("fopen"));
     g_real.fread        = reinterpret_cast<FreadFn>(look("fread"));
     g_real.fsync        = reinterpret_cast<FsyncFn>(look("fsync"));
+    g_real.guardAcquire = reinterpret_cast<GuardAcquireFn>(look("__cxa_guard_acquire"));
     g_ready.store(g_real.mutexLock != nullptr && g_real.open != nullptr
                       && g_real.read != nullptr && g_real.write != nullptr,
                   std::memory_order_relaxed);
@@ -192,6 +195,7 @@ __attribute__((constructor(101))) void proteusRtCheckInit() noexcept {
   #define PROTEUS_REAL_FOPEN          fopen
   #define PROTEUS_REAL_FREAD          fread
   #define PROTEUS_REAL_FSYNC          fsync
+  #define PROTEUS_REAL_GUARD_ACQUIRE  __cxa_guard_acquire
 #else
   #define PROTEUS_REAL_MUTEX_LOCK     g_real.mutexLock
   #define PROTEUS_REAL_MUTEX_TRYLOCK  g_real.mutexTryLock
@@ -207,7 +211,10 @@ __attribute__((constructor(101))) void proteusRtCheckInit() noexcept {
   #define PROTEUS_REAL_FOPEN          g_real.fopen
   #define PROTEUS_REAL_FREAD          g_real.fread
   #define PROTEUS_REAL_FSYNC          g_real.fsync
+  #define PROTEUS_REAL_GUARD_ACQUIRE  g_real.guardAcquire
 #endif
+
+extern "C" int __cxa_guard_acquire(void*);
 
 extern "C" {
 
@@ -297,6 +304,21 @@ int PROTEUS_RT_FN(fsync)(int fd) {
     return PROTEUS_REAL_FSYNC(fd);
 }
 
+// Thread-safe initialisation of a function-local static with a runtime initialiser. The
+// precise symbol, which is why it is interposed rather than being inferred from the lock it
+// takes: on macOS libc++abi reaches pthread_mutex_lock and the lock detector sees it, while on
+// glibc the same guard is a futex that never passes through any symbol here. Catching the guard
+// itself makes "a lazily initialised static on the audio thread" one finding on both platforms
+// instead of a macOS-only one.
+//
+// Counted as a lock because that is what it is, and because it blocks: a second thread reaching
+// the same guard while the first is still initialising waits for it.
+int PROTEUS_RT_FN(__cxa_guard_acquire)(void* g) {
+    record(Kind::Lock, "__cxa_guard_acquire (lazy static init)");
+    ReentrancyScope guard;
+    return PROTEUS_REAL_GUARD_ACQUIRE(g);
+}
+
 }  // extern "C"
 
 PROTEUS_INTERPOSE(pthread_mutex_lock)
@@ -313,6 +335,7 @@ PROTEUS_INTERPOSE(pwrite)
 PROTEUS_INTERPOSE(fopen)
 PROTEUS_INTERPOSE(fread)
 PROTEUS_INTERPOSE(fsync)
+PROTEUS_INTERPOSE(__cxa_guard_acquire)
 
 // =============================================================================================
 namespace proteus::qa::rt {

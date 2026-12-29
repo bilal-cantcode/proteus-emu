@@ -6,10 +6,23 @@
 // and passed, not because the audio thread was clean but because another test case had already
 // paid the cost.
 //
-//   proteus_first_note_probe
+//   proteus_first_note_probe                 diagnostic: prints what the first note did
+//   proteus_first_note_probe --expect-defect  ctest mode, see the exit codes below
 //
-// Exit 0 means the first noteOn of a fresh process allocated nothing, locked nothing and touched
-// no file. Non-zero means it did, and says what.
+// --expect-defect encodes the defect as the expected state, so the entry flips when it is fixed:
+//
+//   exit 0   the first note is not clean, as currently expected — or this platform cannot
+//            observe the guard at all, which is stated rather than reported as a pass
+//   exit 1   the first note IS clean on a platform that can observe the guard: the defect looks
+//            fixed, and this ctest entry should be deleted
+//   exit 2   the probe could not run
+//
+// CMake's WILL_FAIL is deliberately not used for this. It would make the entry pass wherever the
+// probe exits non-zero, including on a platform where the measurement is simply not possible —
+// and that is not hypothetical: on the first CI run this failed on both Linux jobs, because
+// glibc implements the same guard as a futex that never passes through pthread_mutex_lock. The
+// detector now interposes __cxa_guard_acquire by name, but the probe still checks for itself
+// whether the measurement works here before drawing any conclusion from it.
 //
 // WHAT THIS FOUND
 // ---------------
@@ -53,11 +66,57 @@ using proteus::qa::rt::Guard;
 using proteus::qa::rt::Kind;
 using proteus::qa::rt::Report;
 
-int main() {
+namespace {
+
+/// Forces the compiler to keep something it would otherwise fold away.
+inline void escape(void* p) {
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : "g"(p) : "memory");
+#else
+    static volatile void* sink;
+    sink = p;
+#endif
+}
+
+int runtimeSeed() {
+    static int seed = 0;
+    escape(&seed);
+    return seed;
+}
+
+/// A function-local static with a runtime initialiser — the same shape as the one in
+/// Envelope.cpp. Used to ask whether this platform's guard is observable at all, rather than
+/// assuming it from a clean result.
+double probeOwnLazyStatic() {
+    static const double v = 1.0 + static_cast<double>(runtimeSeed());
+    return v;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool expectDefect = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--expect-defect") == 0) expectDefect = true;
+    }
+
     if (!proteus::qa::rt::available()) {
         std::fprintf(stderr, "the real-time detector did not arm; this probe proves nothing\n");
         return 2;
     }
+
+    // Can this platform see a lazy static being initialised? Ask, do not assume: a clean result
+    // from a detector that cannot see the thing is indistinguishable from a clean code path.
+    bool guardObservable = false;
+    {
+        Guard guard{"the probe's own lazy static"};
+        const double v = probeOwnLazyStatic();
+        escape(const_cast<double*>(&v));
+        guardObservable = guard.report().count(Kind::Lock) > 0;
+    }
+    std::printf("lazy-static initialisation is %s on this platform (%s)\n",
+                guardObservable ? "observable" : "NOT observable",
+                proteus::qa::rt::backendName());
 
     proteus::qa::TempDir dir("firstnote");
     std::error_code ec;
@@ -132,7 +191,20 @@ int main() {
     std::printf("%s\n", proteus::qa::rt::describe(second, line, sizeof(line)));
 
     if (first.clean()) {
+        if (!guardObservable) {
+            std::printf("UNVERIFIED: the first noteOn looks clean, but this platform's "
+                        "lazy-static guard\n            is not observable by this detector, so "
+                        "that is not a result. The defect\n            is confirmed on macOS; "
+                        "see src/core/src/Envelope.cpp:43.\n");
+            return 0;   // not a pass claim; see the line above
+        }
         std::printf("the first noteOn of the process is real-time clean.\n");
+        if (expectDefect) {
+            std::printf("        This entry exists to track a defect that now appears to be "
+                        "FIXED.\n        Delete it from tests/CMakeLists.txt and keep the "
+                        "assertion in\n        tests/rt/test_rt_audio_path.cpp instead.\n");
+            return 1;
+        }
         return 0;
     }
 
@@ -149,5 +221,6 @@ int main() {
     }
     std::printf("        docs/11-live-performance.md §2: \"zero locks on the audio thread. "
                 "Not 'nearly zero'.\"\n");
-    return 1;
+    // Expected, under --expect-defect: this is the state the ctest entry is tracking.
+    return expectDefect ? 0 : 1;
 }

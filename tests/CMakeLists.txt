@@ -123,13 +123,17 @@ target_compile_options(proteus_first_note_probe PRIVATE
     $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra>)
 
 # KNOWN DEFECT, reported not fixed. VoiceEngine::noteOn reaches a function-local static with a
-# runtime initialiser (src/core/src/Envelope.cpp:43); its thread-safe-init guard takes a lock on
-# the audio thread, twice, on the first note of the process and never again. WILL_FAIL means this
-# entry passes while that stands and starts failing when it is fixed, which is when to delete it.
+# runtime initialiser (src/core/src/Envelope.cpp:43); its thread-safe-init guard locks on the
+# audio thread, on the first note of the process and never again.
+#
+# --expect-defect inverts inside the probe rather than through WILL_FAIL, because the probe first
+# checks whether this platform's guard is observable at all and says so. WILL_FAIL would turn
+# "cannot measure here" into a pass: on the first CI run it did exactly that in reverse, failing
+# both Linux jobs because glibc implements the guard as a futex rather than a mutex.
 add_test(NAME "KNOWN DEFECT: the first noteOn of a process takes a lock"
-         COMMAND proteus_first_note_probe)
+         COMMAND proteus_first_note_probe --expect-defect)
 set_tests_properties("KNOWN DEFECT: the first noteOn of a process takes a lock"
-                     PROPERTIES WILL_FAIL TRUE TIMEOUT 120 LABELS "rt;known-defect")
+                     PROPERTIES TIMEOUT 120 LABELS "rt;known-defect")
 
 add_executable(proteus_soak_probe "${CMAKE_CURRENT_SOURCE_DIR}/probes/soak_probe.cpp")
 target_link_libraries(proteus_soak_probe PRIVATE proteus_qa_support)

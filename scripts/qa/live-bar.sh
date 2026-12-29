@@ -130,14 +130,21 @@ status=$(ctest_status name 'gate: real-time safety')
 row "$status" "zero allocation, locks and file IO on the audio thread" \
     "tests/rt — steady state, engine included; the detector is proven against itself first"
 
-# The first note of a process is a separate, process-scoped question, and currently a defect.
-if grep -q 'KNOWN DEFECT: the first noteOn' <<<"$registered_tests"; then
+# The first note of a process is a separate, process-scoped question. Read the probe's own
+# verdict rather than the ctest entry's exit code, which is inverted while the defect is tracked.
+first_note_out="$("$BUILD_DIR/tests/proteus_first_note_probe" 2>&1 || true)"
+if grep -q '^DEFECT' <<<"$first_note_out"; then
     row FAIL "...including the FIRST note of the process" \
-        "function-local static in src/core/src/Envelope.cpp:43 locks on the first noteOn"
-else
-    status=$(ctest_status name 'first noteOn')
-    row "$status" "...including the FIRST note of the process" \
+        "lazy static in src/core/src/Envelope.cpp:43 locks on the first noteOn"
+elif grep -q '^UNVERIFIED' <<<"$first_note_out"; then
+    row PENDING "...including the FIRST note of the process" \
+        "this platform's lazy-static guard is not observable; confirmed broken on macOS"
+elif grep -q 'real-time clean' <<<"$first_note_out"; then
+    row PASS "...including the FIRST note of the process" \
         "tests/probes/first_note_probe.cpp"
+else
+    row PENDING "...including the FIRST note of the process" \
+        "probe did not run; build proteus_first_note_probe"
 fi
 
 status=$(ctest_status name 'voice stealing at the polyphony limit')
