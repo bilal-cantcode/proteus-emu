@@ -1,0 +1,19 @@
+# Third-party code
+
+This project is GPLv3 (see LICENSE). Anything here that was taken from another project is listed
+below with its origin and licence. Code that was *read for its design* and then written ourselves
+is not derivation and is not listed; code that was copied is.
+
+Keep original licence headers intact in the files themselves. This file is the index, not the
+licence.
+
+## Fetched at build time, not vendored
+
+- **JUCE 8.0.6** — GPLv3 or commercial, https://github.com/juce-framework/JUCE
+  Pulled by CMake FetchContent. We use it under GPLv3.
+- **Catch2 v3.7.1** — BSL-1.0, https://github.com/catchorg/Catch2
+  Test framework; test builds only.
+
+## Copied into this repository
+
+(none yet)

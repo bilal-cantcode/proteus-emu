@@ -1,0 +1,224 @@
+// The plugin wrapper: the host contract, MIDI-to-note translation, and the bank loader.
+//
+// SCOPE. This file owns the JUCE side and nothing else (ADR 0001). All the DSP is in src/core;
+// this class slices the block, feeds `proteus::VoiceEngine` and gets out of the way.
+//
+// WHAT IS CONNECTED AND WHAT IS NOT, stated plainly because the parameter contract is far ahead of
+// the engine. 597 parameters exist and are frozen; the engine behind them is being built. The
+// parameters that actually reach the engine today are listed at the top of PluginProcessor.cpp.
+// Everything else is inert: the value is stored, automated and recalled correctly, and changing it
+// changes nothing audible yet. A fake connection would be worse than an honest gap, because a
+// player would spend a set wondering why a control does nothing in particular rather than nothing
+// at all.
+//
+// WHAT processBlock IS ALLOWED TO DO (docs/11-live-performance.md). It reads atomics, splits the
+// block at MIDI event positions, renders, applies a smoothed gain and stores telemetry. It does
+// not allocate, lock, open a file, log, join a thread or throw. Banks are loaded on a dedicated
+// loader thread and published with a release store; a Bank is never destroyed while a voice could
+// still point into it.
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <juce_audio_processors/juce_audio_processors.h>
+
+#include "ArpLibrary.h"
+#include "UiTelemetry.h"
+#include "proteus/ArpPattern.h"
+#include "proteus/Bank.h"
+#include "proteus/Envelope.h"
+#include "proteus/ParameterIds.h"
+#include "proteus/VoiceEngine.h"
+
+namespace proteus::ui {
+
+class ProteusEmuProcessor : public juce::AudioProcessor {
+public:
+    ProteusEmuProcessor();
+    ~ProteusEmuProcessor() override;
+
+    void prepareToPlay(double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
+    bool isBusesLayoutSupported(const BusesLayout&) const override;
+    void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "Proteus Emu"; }
+    bool acceptsMidi() const override { return true; }
+    bool producesMidi() const override { return true; }
+    bool isMidiEffect() const override { return false; }
+    /// Derived from the volume envelope's release parameter, with the old wiring's 0.25 s as a
+    /// floor so a host never truncates a short release. Message thread; reads one atomic.
+    double getTailLengthSeconds() const override;
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram(int) override {}
+    const juce::String getProgramName(int) override { return "Default"; }
+    void changeProgramName(int, const juce::String&) override {}
+
+    void getStateInformation(juce::MemoryBlock&) override;
+    void setStateInformation(const void*, int) override;
+
+    // --- what the editor needs ----------------------------------------------------------------
+    [[nodiscard]] juce::AudioProcessorValueTreeState& getState() noexcept { return apvts; }
+    [[nodiscard]] Telemetry& getTelemetry() noexcept { return telemetry; }
+    [[nodiscard]] ArpLibrary& getArpLibrary() noexcept { return arpLibrary; }
+
+    /// The pattern the editor edits. Message thread only.
+    [[nodiscard]] const ArpPattern& getEditPattern() const noexcept { return editPattern; }
+
+    /// Replaces the edited pattern and publishes it to the audio thread. Message thread only.
+    void setEditPattern(const ArpPattern&);
+
+    /// Edits one field of one step and republishes. Message thread only.
+    void setStep(int stepIndex, const ArpStep&);
+
+    /// Called when the editor changes the pattern, so other open views refresh.
+    std::function<void()> onPatternChanged;
+
+    /// Where the player's banks live. Persisted in the plugin state, so a reloaded session finds
+    /// the same patterns without being asked again.
+    [[nodiscard]] juce::File getBanksRoot() const;
+    void setBanksRoot(const juce::File&);
+
+    /// Last load message, for the top bar. Empty when nothing has been loaded.
+    [[nodiscard]] juce::String getLoadMessage() const;
+
+    /// Editor-local view state that must survive the editor being closed and reopened: the
+    /// selected page, layer, step and browser facets. Not parameters — automating "which tab is
+    /// open" would change nothing audible, and a host would rightly show it as noise.
+    [[nodiscard]] juce::ValueTree& getViewState() noexcept { return viewState; }
+
+private:
+    juce::AudioProcessorValueTreeState apvts;
+    Telemetry telemetry;
+    ArpLibrary arpLibrary;
+
+    // --- the engine ---------------------------------------------------------------------------
+    proteus::VoiceEngine engine;
+
+    /// The second channel a mono host does not give us. Sized in prepareToPlay, on the message
+    /// thread, and never resized on the audio thread: if a host hands us a longer block than it
+    /// promised, renderSpan slices instead of reallocating.
+    juce::AudioBuffer<float> scratchRight;
+
+    /// Master volume as a linear gain, ramped. A hard jump on a 64-voice pad is a click, and
+    /// docs/11 ranks clicks with dropouts.
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> masterGain;
+
+    /// Raw parameter pointers, resolved once on the message thread. `getRawParameterValue` does a
+    /// hash lookup on a string, which has no business on the audio thread.
+    struct EngineParams {
+        std::atomic<float>* masterVolume{ nullptr };
+        std::atomic<float>* masterTranspose{ nullptr };
+        std::atomic<float>* voiceLimit{ nullptr };
+        std::atomic<float>* volAttack{ nullptr };
+        std::atomic<float>* volHold{ nullptr };
+        std::atomic<float>* volDecay{ nullptr };
+        std::atomic<float>* volSustain{ nullptr };
+        std::atomic<float>* volRelease{ nullptr };
+    };
+    EngineParams engineParams{};
+
+    // --- audio-thread-only state --------------------------------------------------------------
+    //
+    // Which note each played key is actually sounding. Master Transpose is latched at note-on, so a
+    // key pressed at +12 and released at 0 must still release the note it started: without this map
+    // the note sticks, and a stuck note is graded as severely as a crash. 0xFF means "not
+    // sounding". Written and read only on the audio thread.
+    static constexpr std::uint8_t kNotSounding = 0xFF;
+    std::array<std::uint8_t, 128> sounding{};
+
+    /// The envelope rates last pushed into the engine, so the shape is rebuilt only when a value
+    /// moves. Audio thread only.
+    std::array<int, 5> lastEnvRates{ { -1, -1, -1, -1, -1 } };
+
+    /// Master Transpose, latched per block and applied at note-on. Audio thread only.
+    int transposeSemitones{ 0 };
+
+    /// The dB value the master volume spec calls its minimum, read from the contract once rather
+    /// than written here as a number that could drift from it. Used as the gain's -inf point, so
+    /// the bottom of the control is silence and not -60 dB of audible signal.
+    float masterVolumeFloorDb{ -60.0f };
+
+    /// Blocks rendered. Lets the loader thread tell that the audio thread has moved on past a
+    /// retired bank. Stored relaxed; only ever compared for "has it advanced".
+    std::atomic<std::uint64_t> blockCount{ 0 };
+
+    // --- bank loading, off the audio thread -----------------------------------------------------
+    //
+    // One long-lived loader thread with a request slot, rather than a thread per load: joining a
+    // previous loader from the message thread would block the UI on file IO, which docs/11 forbids.
+    void loaderThreadMain();
+    /// Asks the loader to find and load a bank under `fileOrDir`. Returns immediately; the
+    /// filesystem walk happens on the loader thread, not here.
+    void requestBankLoad(const juce::File& fileOrDir, int presetIndex);
+    /// Frees retired banks the audio thread can no longer be inside. Loader/message threads only.
+    void reclaimRetiredBanks(bool force);
+
+    std::unique_ptr<proteus::Bank> liveBank;              ///< loader thread only
+    std::vector<std::pair<std::unique_ptr<proteus::Bank>, std::uint64_t>> retiredBanks;
+    std::mutex retiredMutex;                              ///< guards retiredBanks; never on audio
+
+    std::thread loaderThread;
+    std::mutex loaderMutex;
+    std::condition_variable loaderCv;
+    std::string requestedPath;                            ///< guarded by loaderMutex
+    int requestedPreset{ 0 };                             ///< guarded by loaderMutex
+    bool requestPending{ false };                         ///< guarded by loaderMutex
+    bool loaderQuit{ false };                             ///< guarded by loaderMutex
+
+    // The edited pattern, and the copy the audio thread reads.
+    //
+    // Two fixed slots and an index, so publishing is a store and the audio thread's read is a
+    // load. `docs/11-live-performance.md`: preset and bank changes are published atomically, the
+    // audio thread reads a pointer and keeps going, and nothing is freed under it. Nothing here
+    // allocates, so there is nothing to reclaim later either.
+    ArpPattern editPattern{};
+    std::array<ArpPattern, 2> publishedSlots{};
+    std::atomic<int> liveSlot{ 0 };
+
+    juce::ValueTree viewState{ "view" };
+
+    mutable juce::CriticalSection pathLock;  ///< guards the strings below. Never the audio thread.
+    juce::File banksRoot;
+    juce::String loadMessage;   ///< the arp dump scan
+    juce::String bankMessage;   ///< the .exb load, written by the loader thread
+
+    void publishPattern();
+    static ArpPattern makeDefaultPattern();
+
+    /// MIDI for one message, as raw bytes. Audio thread.
+    ///
+    /// Bytes rather than `juce::MidiMessage` on purpose: constructing a MidiMessage copies a
+    /// message longer than four bytes onto the heap, and a single SysEx arriving in the buffer
+    /// would then allocate on the audio thread. docs/11 says zero allocation, "not nearly zero".
+    void handleMidi(const std::uint8_t* data, int numBytes) noexcept;
+    /// Key-up for a played note number, releasing whatever it is actually sounding. Audio thread.
+    void releaseKey(int playedNote) noexcept;
+    /// Renders `count` samples. `right` is null on a mono host. Audio thread.
+    void renderSpan(float* left, float* right, int count) noexcept;
+    /// Pushes the note-on-latched parameters into the engine. Audio thread ONLY — the engine's
+    /// default envelope is read by noteOn() on this same thread, so writing it here is ordered
+    /// against every reader and is not a race. Doing it from the message thread would be.
+    void latchParameters() noexcept;
+    /// Master volume as a linear gain. Reads one atomic; safe from any thread.
+    [[nodiscard]] float currentMasterGain() const noexcept;
+    /// The voice-limit parameter, for the UI readout. Reads one atomic; safe from any thread.
+    [[nodiscard]] int latchedVoiceLimit() const noexcept;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ProteusEmuProcessor)
+};
+
+}  // namespace proteus::ui

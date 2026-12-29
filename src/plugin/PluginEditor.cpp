@@ -1,0 +1,314 @@
+#include "PluginEditor.h"
+
+#include "PluginProcessor.h"
+
+namespace proteus::ui {
+
+namespace t = theme;
+namespace p = params;
+
+ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
+    : AudioProcessorEditor(&proc), proteus(proc), synthPage(proc), arpPage(proc)
+{
+    setLookAndFeel(&lookAndFeel);
+
+    // --- resizing ----------------------------------------------------------------------
+    // A minimum, not a fixed size. 800x480 is the floor the layout is designed to stay operable
+    // at; below it the panels would be smaller than a fingertip and there is no honest way to draw
+    // them, so the constrainer refuses rather than letting the window become a liar.
+    constrainer.setSizeLimits(t::kMinWidth, t::kMinHeight, t::kMaxWidth, t::kMaxHeight);
+    setConstrainer(&constrainer);
+    setResizable(true, true);
+
+    // --- top bar -----------------------------------------------------------------------
+    pageTabs.onChange = [this](int page) { showPage(page); };
+    addAndMakeVisible(pageTabs);
+
+    loadBankButton.onClick = [this] { chooseBank(); };
+    addAndMakeVisible(loadBankButton);
+
+    for (int i = 1; i <= p::kNumParts; ++i)
+        partSelector.addItem("Part " + juce::String(i), i);
+    partSelector.setSelectedId(1, juce::dontSendNotification);
+    // Only part 1 has deep-edit parameters; see kDeepEditParts. The selector lists all 16 so the
+    // mixer strips are reachable once they are built, and says plainly why the others are inert
+    // rather than letting a player pick part 7 and wonder why the knobs do nothing.
+    partSelector.setTooltip("Parts 2-16 have their mixer parameters but no deep edit yet; "
+                            "see kDeepEditParts in ParameterIds.h.");
+    for (int i = 2; i <= p::kNumParts; ++i) partSelector.setItemEnabled(i, false);
+    addAndMakeVisible(partSelector);
+
+    patternName.setJustificationType(juce::Justification::centredLeft);
+    patternName.setColour(juce::Label::textColourId, t::text);
+    addAndMakeVisible(patternName);
+
+    statusLine.setJustificationType(juce::Justification::centredLeft);
+    statusLine.setColour(juce::Label::textColourId, t::textDim);
+    addAndMakeVisible(statusLine);
+
+    voiceReadout.setJustificationType(juce::Justification::centredRight);
+    voiceReadout.setColour(juce::Label::textColourId, t::textDim);
+    addAndMakeVisible(voiceReadout);
+
+    addAndMakeVisible(meter);
+
+    masterVolume = std::make_unique<ParamKnob>(
+        proteus.getState(), scopeParamId(p::Scope::Global, "master", "volume"), "Master", false);
+    addAndMakeVisible(*masterVolume);
+
+    // --- pages -------------------------------------------------------------------------
+    addChildComponent(synthPage);
+    addChildComponent(arpPage);
+
+    // The two step editors share one selection. A player who selects a step in the strip and then
+    // opens the arp page expects to find the same step waiting.
+    synthPage.onStepSelectionChanged = [this](int step) {
+        arpPage.setSelectedStep(step);
+        proteus.getViewState().setProperty("step", step, nullptr);
+    };
+    arpPage.onStepSelectionChanged = [this](int step) {
+        synthPage.setSelectedStep(step);
+        proteus.getViewState().setProperty("step", step, nullptr);
+    };
+    synthPage.onLayerChanged = [this](int layer) {
+        proteus.getViewState().setProperty("layer", layer - 1, nullptr);
+    };
+
+    proteus.onPatternChanged = [this] {
+        synthPage.refreshPattern();
+        arpPage.refreshPattern();
+        patternName.setText(juce::String(proteus.getEditPattern().name).trim(),
+                            juce::dontSendNotification);
+    };
+
+    proteus.getArpLibrary().onScanFinished = [this] { arpPage.refreshIndex(); };
+
+    // --- restore view state ---------------------------------------------------------------
+    auto& view = proteus.getViewState();
+    const int layer = juce::jlimit(0, p::kNumLayers - 1, static_cast<int>(view.getProperty("layer", 0)));
+    const int step = juce::jlimit(0, static_cast<int>(kArpMaxSteps) - 1,
+                                  static_cast<int>(view.getProperty("step", 0)));
+    synthPage.setLayer(layer + 1);
+    synthPage.setSelectedStep(step);
+    arpPage.setSelectedStep(step);
+
+    patternName.setText(juce::String(proteus.getEditPattern().name).trim(),
+                        juce::dontSendNotification);
+
+    const int page = juce::jlimit(0, 1, static_cast<int>(view.getProperty("page", 0)));
+    pageTabs.setSelected(page, juce::dontSendNotification);
+    showPage(page);
+
+    arpPage.refreshIndex();
+
+    setSize(t::kDefaultWidth, t::kDefaultHeight);
+
+    // 40 Hz: inside the 30-60 Hz the brief asks for, and a flat cost on a Pi. The callback only
+    // reads atomics and repaints what changed.
+    startTimerHz(40);
+}
+
+ProteusEmuEditor::~ProteusEmuEditor()
+{
+    stopTimer();
+    proteus.onPatternChanged = nullptr;
+    proteus.getArpLibrary().onScanFinished = nullptr;
+    setLookAndFeel(nullptr);
+}
+
+void ProteusEmuEditor::showPage(int page)
+{
+    currentPage = juce::jlimit(0, 1, page);
+    synthPage.setVisible(currentPage == 0);
+    arpPage.setVisible(currentPage == 1);
+    proteus.getViewState().setProperty("page", currentPage, nullptr);
+    resized();
+}
+
+void ProteusEmuEditor::chooseBank()
+{
+    // Async only. A modal `browseForDirectory` blocks the message thread, and a host whose UI
+    // thread is blocked is a host that can stop servicing audio callbacks on some platforms.
+    const auto start = proteus.getBanksRoot().isDirectory()
+                           ? proteus.getBanksRoot()
+                           : juce::File::getSpecialLocation(juce::File::userHomeDirectory);
+
+    fileChooser = std::make_unique<juce::FileChooser>(
+        "Choose your banks folder (the one holding syx/ and exb/)", start);
+
+    fileChooser->launchAsync(
+        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+        [this](const juce::FileChooser& chooser) {
+            const auto dir = chooser.getResult();
+            if (dir.isDirectory()) proteus.setBanksRoot(dir);
+        });
+}
+
+int ProteusEmuEditor::playheadStepFromTransport() const
+{
+    auto& tele = proteus.getTelemetry();
+    if (!tele.transportRunning.load(std::memory_order_relaxed)) return -1;
+
+    const auto& pattern = proteus.getEditPattern();
+    if (pattern.length == 0) return -1;
+
+    // Walk the pattern's own step durations to find where the transport is. Skip consumes no time,
+    // so it is passed over; every other step occupies DUR ticks times its repeat count.
+    std::int32_t total = 0;
+    for (int i = 0; i < pattern.length; ++i) {
+        const auto& s = pattern.steps[static_cast<std::size_t>(i)];
+        if (s.key == kArpKeySkip) continue;
+        const auto dur = kArpDurationTicks[juce::jlimit<std::size_t>(0, kArpDurMax, s.dur)];
+        total += dur * juce::jmax(1, static_cast<int>(s.rpt));
+    }
+    if (total <= 0) return -1;
+
+    const double ppq = tele.ppqPosition.load(std::memory_order_relaxed);
+    const auto ticks = static_cast<std::int32_t>(ppq * kArpPPQN);
+    auto position = ticks % total;
+    if (position < 0) position += total;
+
+    std::int32_t cursor = 0;
+    for (int i = 0; i < pattern.length; ++i) {
+        const auto& s = pattern.steps[static_cast<std::size_t>(i)];
+        if (s.key == kArpKeySkip) continue;
+        const auto dur = kArpDurationTicks[juce::jlimit<std::size_t>(0, kArpDurMax, s.dur)]
+                       * juce::jmax(1, static_cast<int>(s.rpt));
+        if (position < cursor + dur) return i;
+        cursor += dur;
+    }
+    return -1;
+}
+
+void ProteusEmuEditor::timerCallback()
+{
+    auto& tele = proteus.getTelemetry();
+
+    meter.push(tele.peakLeft.load(std::memory_order_relaxed),
+               tele.peakRight.load(std::memory_order_relaxed));
+
+    const int voices = tele.activeVoices.load(std::memory_order_relaxed);
+    const int limit = tele.voiceLimit.load(std::memory_order_relaxed);
+    voiceReadout.setText(juce::String(voices) + " / " + juce::String(limit) + " voices",
+                         juce::dontSendNotification);
+
+    const int step = playheadStepFromTransport();
+    synthPage.setPlayheadStep(step);
+    arpPage.setPlayheadStep(step);
+
+    if (currentPage == 0) synthPage.updateTelemetry();
+
+    const auto message = proteus.getLoadMessage();
+    if (statusLine.getText() != message) {
+        statusLine.setText(message.isEmpty() ? "No bank loaded" : message,
+                           juce::dontSendNotification);
+    }
+    if (proteus.getArpLibrary().isScanning()) arpPage.repaint();
+}
+
+void ProteusEmuEditor::applyScale()
+{
+    uiScale = t::scaleFor(getWidth());
+    lookAndFeel.setUiScale(uiScale);
+
+    pageTabs.setUiScale(uiScale);
+    meter.setUiScale(uiScale);
+    if (masterVolume) masterVolume->setUiScale(uiScale);
+    synthPage.setUiScale(uiScale);
+    arpPage.setUiScale(uiScale);
+
+    patternName.setFont(t::valueFont(t::fontSize(15.0f, uiScale, 12.0f), true));
+    statusLine.setFont(t::uiFont(t::fontSize(10.5f, uiScale, 9.0f)));
+    voiceReadout.setFont(t::valueFont(t::fontSize(10.5f, uiScale, 9.0f)));
+}
+
+void ProteusEmuEditor::paint(juce::Graphics& g)
+{
+    g.fillAll(t::ground);
+
+    if (topBarArea.isEmpty()) return;
+    t::drawPanel(g, topBarArea.toFloat().reduced(0.5f));
+
+    // The product name, drawn rather than set as a label so it can carry the accent mark. Nothing
+    // here imitates anyone else's artwork: it is a word and a dot.
+    auto r = topBarArea.reduced(juce::roundToInt(10.0f * uiScale), 0);
+    const int nameW = juce::roundToInt(118.0f * uiScale);
+    auto brand = r.removeFromLeft(nameW);
+
+    g.setColour(t::accent);
+    g.fillEllipse(juce::Rectangle<float>(6.0f * uiScale, 6.0f * uiScale)
+                      .withCentre({ static_cast<float>(brand.getX()) + 3.0f * uiScale,
+                                    static_cast<float>(brand.getCentreY()) - 5.0f * uiScale }));
+
+    g.setColour(t::text);
+    g.setFont(t::uiFont(t::fontSize(15.0f, uiScale, 12.0f), true));
+    g.drawText("PROTEUS EMU", brand.withTrimmedLeft(juce::roundToInt(11.0f * uiScale))
+                                   .removeFromTop(brand.getHeight() / 2 + 4),
+               juce::Justification::bottomLeft, false);
+
+    g.setColour(t::textDim);
+    g.setFont(t::uiFont(t::fontSize(9.0f, uiScale, 8.0f)));
+    g.drawText("E-MU Proteus 2000 / XL-7 playback",
+               brand.withTrimmedLeft(juce::roundToInt(11.0f * uiScale))
+                   .removeFromBottom(brand.getHeight() / 2),
+               juce::Justification::topLeft, false);
+}
+
+void ProteusEmuEditor::resized()
+{
+    applyScale();
+
+    auto r = getLocalBounds().reduced(juce::roundToInt(8.0f * uiScale));
+    const int gap = juce::jmax(3, juce::roundToInt(7.0f * uiScale));
+    const bool compact = getWidth() < t::kCompactWidth;
+
+    // Floor of 44, for the same reason the performance strip has one: master volume, the page
+    // tabs and the bank button all live here and all get used with the show running.
+    topBarArea = r.removeFromTop(juce::jmax(44, juce::roundToInt((compact ? 46.0f : 54.0f) * uiScale)));
+    r.removeFromTop(gap);
+
+    {
+        auto bar = topBarArea.reduced(juce::roundToInt(10.0f * uiScale),
+                                      juce::roundToInt(6.0f * uiScale));
+        bar.removeFromLeft(juce::roundToInt(118.0f * uiScale));  // brand, drawn in paint()
+        bar.removeFromLeft(gap);
+
+        pageTabs.setBounds(bar.removeFromLeft(juce::roundToInt(120.0f * uiScale)));
+        bar.removeFromLeft(gap);
+
+        if (masterVolume) {
+            masterVolume->setBounds(bar.removeFromRight(juce::roundToInt(72.0f * uiScale)));
+            bar.removeFromRight(gap);
+        }
+        meter.setBounds(bar.removeFromRight(juce::roundToInt(80.0f * uiScale))
+                            .withSizeKeepingCentre(juce::roundToInt(80.0f * uiScale),
+                                                   juce::roundToInt(10.0f * uiScale)));
+        bar.removeFromRight(gap);
+        voiceReadout.setBounds(bar.removeFromRight(juce::roundToInt(92.0f * uiScale)));
+        bar.removeFromRight(gap);
+
+        loadBankButton.setBounds(bar.removeFromLeft(juce::roundToInt(96.0f * uiScale))
+                                     .withSizeKeepingCentre(juce::roundToInt(96.0f * uiScale),
+                                                            juce::roundToInt(24.0f * uiScale)));
+        bar.removeFromLeft(gap);
+        partSelector.setBounds(bar.removeFromLeft(juce::roundToInt(84.0f * uiScale))
+                                   .withSizeKeepingCentre(juce::roundToInt(84.0f * uiScale),
+                                                          juce::roundToInt(24.0f * uiScale)));
+        bar.removeFromLeft(gap);
+
+        // Pattern name over the load status. At the compact width the status line is dropped
+        // rather than squeezed: a truncated message is worse than no message.
+        if (compact) {
+            patternName.setBounds(bar);
+            statusLine.setBounds({});
+        } else {
+            patternName.setBounds(bar.removeFromTop(bar.getHeight() / 2));
+            statusLine.setBounds(bar);
+        }
+    }
+
+    synthPage.setBounds(r);
+    arpPage.setBounds(r);
+}
+
+}  // namespace proteus::ui

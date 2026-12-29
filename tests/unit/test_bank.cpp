@@ -66,16 +66,28 @@ const std::string kBanksDir;
 // DECLARED counts (goldenCensus, 12,508, the preset/layer/zone totals, the dangling ids)
 // come from the .exb files alone. They are stable: every .exb in this corpus is complete.
 //
-// RESOLVED counts -- 12,307, the 4,630 EXLZ trailers, the 199 split-stereo samples, the
-// loop tallies and the PCM checksum -- are measured over the samples that are actually on
-// disk, and this corpus is short 201 .ebl files (45 in Mo'Phatt, 156 in Orbit-3). If those
-// downloads are ever completed, every RESOLVED number here moves and these tests will fail
-// loudly and correctly. Re-measure them against the completed pool rather than relaxing
-// them: a loose assertion here is how a mis-parse gets through.
+// RESOLVED counts -- the 4,640 EXLZ trailers, the 399 split-stereo samples, the loop
+// tallies, the frame totals and the PCM checksum -- are measured over the samples the pool
+// actually yields. They move whenever the set of readable pool files changes: a bank added
+// or removed, or files appearing that were not there before. If that happens, re-measure
+// against the new pool rather than relaxing an assertion: a loose number here is how a
+// mis-parse gets through.
 //
-// The brief this was built from quoted 399 split-stereo samples and 4,640 EXLZ trailers.
-// Measured over what is present: 199 and 4,630. Those gaps cannot be closed from this
-// corpus, because the 201 absent files cannot be inspected.
+// *** These RESOLVED numbers moved once already, and this is the record of it. ***
+//
+// Mo'Phatt and Orbit-3 ship 45 and 156 pool files whose FILENAMES were renumbered
+// sequentially (SL001 upward) instead of carrying the sample ids their .exb asks for. The
+// files were read as missing, so this suite used to assert 12,307 resolved, 4,630 trailers
+// and 199 split-stereo samples, and recorded that 201 files "cannot be inspected". They
+// could: every one of them carries the sample's NAME, and the loader now matches on it (see
+// SamplePool.h). Nothing in the corpus changed -- only the reader did.
+//
+// Two of those numbers are worth keeping in view, because they are the reason to believe
+// the 201 recovered samples are the right ones. The brief this suite was built from, drawn
+// from a source outside this corpus, quoted 399 split-stereo samples and 4,640 EXLZ
+// trailers. Measured over the incomplete pool they came to 199 and 4,630. With the 201
+// recovered they come to exactly 399 and 4,640 -- MARK agreeing with the computed loop on
+// all 4,640. A wrong id-to-file pairing would have resolved 201 samples and closed neither.
 // ---------------------------------------------------------------------------------
 
 /// Per-bank golden census: directory name -> number of samples the bank DECLARES in its
@@ -103,9 +115,11 @@ const std::map<std::string, std::size_t>& goldenCensus() {
     return table;
 }
 
-/// Sample files the bank declares but does not ship. Incomplete downloads, not corruption:
-/// a clear diagnostic and silent zones, never a crash and never a failed load.
-const std::map<std::string, std::size_t>& goldenMissing() {
+/// Samples whose <stem>SL<id>.ebl is absent and that resolve through an unclaimed pool file
+/// carrying the same name. These two banks renumbered their pool filenames; nothing is
+/// missing from either. Every other bank must be 0 here AND must never list its pool
+/// directory at all -- see the "complete banks" case below.
+const std::map<std::string, std::size_t>& goldenRecovered() {
     static const std::map<std::string, std::size_t> table = {
         {"Mo'Phatt", 45},
         {"Orbit-3", 156},
@@ -225,6 +239,31 @@ std::string truncatedCopy(const std::string& source, double fraction, const std:
     }
     dst.close();
     return (written > 0) ? out.string() : std::string{};
+}
+
+/// Copies AstroTones -- 4 samples, 700 KB, ids 1, 2, 3 and 44 with known names -- into a
+/// fresh scratch directory, so a fixture can rename and duplicate pool files freely. Empty
+/// on failure. Never touches banks/.
+fs::path stageAstroTones(const std::string& as) {
+    const std::string source = findExb(kBanksDir + "/AstroTones");
+    if (source.empty()) return {};
+
+    const fs::path staged = scratchDir() / as;
+    std::error_code ec;
+    fs::remove_all(staged, ec);
+    fs::create_directories(staged / "SamplePool", ec);
+    if (ec) return {};
+
+    fs::copy_file(source, staged / "AstroTones.exb", fs::copy_options::overwrite_existing, ec);
+    if (ec) return {};
+
+    const fs::path from = fs::path(kBanksDir) / "AstroTones" / "SamplePool";
+    for (const auto& item : fs::directory_iterator(from, ec)) {
+        fs::copy_file(item.path(), staged / "SamplePool" / item.path().filename(),
+                      fs::copy_options::overwrite_existing, ec);
+        if (ec) return {};
+    }
+    return staged;
 }
 
 }  // namespace
@@ -374,19 +413,203 @@ TEST_CASE("every bank loads and matches its golden sample census", "[banks][cens
         CHECK(bank->declaredSampleCount() == expected);
         grandTotal += bank->declaredSampleCount();
 
-        // Resolved == declared minus whatever is genuinely absent from disk.
-        const auto missingIt = goldenMissing().find(dirName);
-        const std::size_t expectedMissing =
-            (missingIt == goldenMissing().end()) ? 0u : missingIt->second;
-        CHECK(bank->pool().missing().size() == expectedMissing);
-        CHECK(bank->resolvedSampleCount() == expected - expectedMissing);
+        // Every declared sample resolves, in every bank. Nothing in this corpus is
+        // unresolvable: the 201 that used to be counted missing are renumbered, not absent.
+        CHECK(bank->pool().missing().empty());
+        CHECK(bank->resolvedSampleCount() == expected);
 
-        // A missing file must produce a diagnostic, never silence.
-        if (expectedMissing > 0) {
+        // Of those, the ones that came through the name fallback.
+        const auto recoveredIt = goldenRecovered().find(dirName);
+        const std::size_t expectedRecovered =
+            (recoveredIt == goldenRecovered().end()) ? 0u : recoveredIt->second;
+        CHECK(bank->pool().recoveredByName().size() == expectedRecovered);
+
+        // A pool that is not laid out as its .exb says must say so, even though every
+        // sample resolved. A clean census is not the same as a clean bank.
+        if (expectedRecovered > 0) {
             CHECK_FALSE(bank->diagnostics().empty());
         }
     }
     CHECK(grandTotal == 12508);
+}
+
+TEST_CASE("Mo'Phatt and Orbit-3 recover their renumbered pool files by name",
+          "[banks][census][recovery]") {
+    if (!banksAvailable()) { SUCCEED("skipped, no banks"); return; }
+
+    // The counts this whole change exists for. Before the name fallback these two came up
+    // 45 and 156 short and reported those samples as missing files.
+    struct Expected {
+        const char* dir;
+        std::size_t declared;
+        std::size_t recovered;
+    };
+    for (const Expected& e : {Expected{"Mo'Phatt", 1283, 45}, Expected{"Orbit-3", 1298, 156}}) {
+        INFO("bank: " << e.dir);
+        const Bank* bank = bankByDirectory(e.dir);
+        REQUIRE(bank != nullptr);
+        REQUIRE(bank->isLoaded());
+        REQUIRE(bank->layout() == PoolLayout::OnePerFile);
+
+        CHECK(bank->declaredSampleCount() == e.declared);
+        CHECK(bank->resolvedSampleCount() == e.declared);
+        CHECK(bank->pool().missing().empty());
+        CHECK(bank->pool().recoveredByName().size() == e.recovered);
+
+        // The scan happened, and it considered exactly the orphans: these pools hold one
+        // file per declared sample, so the number of unclaimed files equals the number of
+        // ids whose own filename is absent.
+        CHECK(bank->pool().nameIndexBuilt());
+        CHECK(bank->pool().nameIndexSize() == e.recovered);
+
+        // And it is reported rather than quietly papered over.
+        bool mentioned = false;
+        for (const std::string& line : bank->diagnostics()) {
+            if (line.find("renumbered") != std::string::npos) mentioned = true;
+        }
+        CHECK(mentioned);
+    }
+
+    // The two the brief named, end to end: the .exb asks for an id, the file that answers
+    // is named for a completely different number, and the name is what ties them together.
+    const Bank* mophatt = bankByDirectory("Mo'Phatt");
+    REQUIRE(mophatt != nullptr);
+    const SamplePool::Entry* clap = mophatt->pool().findEntry(1742);
+    REQUIRE(clap != nullptr);
+    CHECK(clap->name == "Clap Group");
+    CHECK_FALSE(fs::exists(fs::path(kBanksDir) / "Mo'Phatt" / "SamplePool"
+                           / "Mo'PhattSL1742.ebl"));
+    CHECK(fs::exists(fs::path(kBanksDir) / "Mo'Phatt" / "SamplePool" / "Mo'PhattSL001.ebl"));
+
+    const Bank* orbit = bankByDirectory("Orbit-3");
+    REQUIRE(orbit != nullptr);
+    const SamplePool::Entry* snare = orbit->pool().findEntry(1362);
+    REQUIRE(snare != nullptr);
+    CHECK(snare->name == "808 SNR1STERE");
+    CHECK_FALSE(fs::exists(fs::path(kBanksDir) / "Orbit-3" / "SamplePool"
+                           / "Orbit-3SL1362.ebl"));
+}
+
+TEST_CASE("recovered samples decode to real audio, not merely to a pointer",
+          "[banks][recovery][samples]") {
+    if (!banksAvailable()) { SUCCEED("skipped, no banks"); return; }
+
+    // Resolving 201 extra samples proves nothing on its own -- a wrong pairing resolves just
+    // as many. This is the check that they decode: sane extents, a believable rate, loops
+    // inside the buffer, a name that matches the id's own TOC entry, and audio with actual
+    // level in it. Every one of the 201 is checked, not a sample of them.
+    //
+    // Measured independently (a separate decoder, over the same 201 files): all are header
+    // version 2 with data start 188, 200 of the 201 are split stereo, none is all-zero, the
+    // quietest peaks at 12,902 of 32,768 and the median is at full scale. If an id had been
+    // paired with the wrong file the extents would still be sane -- but the name check below
+    // would fail, and so would the corpus-wide MARK and checksum cases.
+    std::size_t checked = 0, stereo = 0, looped = 0;
+    int quietestPeak = 32767;
+
+    for (const char* dirName : {"Mo'Phatt", "Orbit-3"}) {
+        const Bank* bank = bankByDirectory(dirName);
+        REQUIRE(bank != nullptr);
+
+        // The .exb's own names, to check the pairing against its source rather than against
+        // the entry the loader built from the same bytes.
+        MappedFile file;
+        std::string error;
+        REQUIRE(file.open(bank->path(), error) == MappedFile::Status::Ok);
+        Container container;
+        REQUIRE(readContainer(file.view(), bank->path(), container, error));
+        std::map<std::uint16_t, std::string> tocNames;
+        for (const TocEntry& entry : container.toc) {
+            if (entry.tag == tags::E5SL || entry.tag == tags::EXSL) {
+                tocNames[entry.index] = entry.name;
+            }
+        }
+
+        for (const SamplePool::RecoveredSample& rec : bank->pool().recoveredByName()) {
+            INFO(dirName << " id " << rec.id << " \"" << rec.name << "\" from " << rec.path);
+            ++checked;
+
+            // The file it came from is not the file its id names.
+            CHECK(rec.path != SamplePool::pathFor(Bank::poolDirFor(bank->path()), bank->name(),
+                                                  rec.id, PoolLayout::OnePerFile));
+
+            // The pairing agrees with the .exb, exactly.
+            const auto tocIt = tocNames.find(rec.id);
+            REQUIRE(tocIt != tocNames.end());
+            CHECK(tocIt->second == rec.name);
+
+            const SamplePool::Entry* sample = bank->pool().findEntry(rec.id);
+            REQUIRE(sample != nullptr);
+            CHECK(sample->id == rec.id);
+            CHECK(sample->name == rec.name);
+
+            // Decoded extents, held to exactly the bar every other sample is held to.
+            const SampleRef& ref = sample->ref;
+            REQUIRE(ref.valid());
+            CHECK(ref.frames > 0);
+            CHECK(ref.sampleRate >= 2001);
+            CHECK(ref.sampleRate <= 192000);
+            REQUIRE(ref.data[0] != nullptr);
+            REQUIRE(ref.data[1] != nullptr);
+            if (ref.channels == 2) {
+                ++stereo;
+                CHECK(ref.data[1] != ref.data[0]);
+            } else {
+                CHECK(ref.data[1] == ref.data[0]);
+            }
+            if (ref.loopEnabled) {
+                ++looped;
+                CHECK(ref.loopStart < ref.loopEnd);
+                CHECK(ref.loopEnd <= ref.frames);
+            } else {
+                CHECK(ref.loopStart == 0);
+                CHECK(ref.loopEnd == 0);
+            }
+
+            // And it is audio. A mis-paired or mis-offset read lands on padding or on
+            // header bytes, which is near-silent or wildly discontinuous; this is neither.
+            int peak = 0;
+            std::int64_t energy = 0;
+            for (std::uint8_t c = 0; c < ref.channels; ++c) {
+                for (std::uint32_t i = 0; i < ref.frames; ++i) {
+                    const int v = std::abs(static_cast<int>(ref.data[c][i]));
+                    peak = std::max(peak, v);
+                    energy += v;
+                }
+            }
+            quietestPeak = std::min(quietestPeak, peak);
+            CHECK(peak > 1000);
+            CHECK(energy > 0);
+        }
+    }
+
+    INFO("quietest recovered peak: " << quietestPeak);
+    CHECK(checked == 201);
+    CHECK(stereo == 200);   // 200 of the 201 are split stereo; one Orbit-3 sample is mono
+    CHECK(looped == 10);    // and 10 carry a real loop -- see the MARK case
+    CHECK(quietestPeak > 10000);
+}
+
+TEST_CASE("the 15 complete banks never list their pool directory",
+          "[banks][census][recovery]") {
+    if (!banksAvailable()) { SUCCEED("skipped, no banks"); return; }
+
+    // The fallback must cost a well-formed bank nothing. The index is built lazily, on the
+    // first file that is actually absent, so a bank with no absent file must never have
+    // scanned -- and this is the assertion that says so rather than trusting the comment.
+    std::size_t clean = 0;
+    for (const auto& bank : allBanks()) {
+        const std::string dir = fs::path(bank->path()).parent_path().filename().string();
+        if (goldenRecovered().count(dir) != 0) continue;
+        INFO("bank: " << dir);
+        ++clean;
+        CHECK_FALSE(bank->pool().nameIndexBuilt());
+        CHECK(bank->pool().nameIndexSize() == 0);
+        CHECK(bank->pool().recoveredByName().empty());
+        CHECK(bank->pool().missing().empty());
+        CHECK(bank->resolvedSampleCount() == bank->declaredSampleCount());
+    }
+    CHECK(clean == 15);
 }
 
 TEST_CASE("Beat Garden yields 767 samples from one monolithic .ebl, not 1",
@@ -458,7 +681,11 @@ TEST_CASE("TOC name equals body name for all 12,508 samples", "[banks][names]") 
         }
     }
     CHECK(declared == 12508);
-    CHECK(compared == 12508 - 201);  // 45 Mo'Phatt + 156 Orbit-3 files are not on disk
+    // All 12,508, not 12,307: the 201 renumbered files resolve by name, and this case is
+    // what proves the pairing is right. Their body names must equal the TOC name of the id
+    // they were matched to -- which is the very thing the match was made on, so a wrong
+    // pairing shows up here as a mismatch rather than as a missing comparison.
+    CHECK(compared == 12508);
     CHECK(mismatched == 0);
 }
 
@@ -486,7 +713,9 @@ TEST_CASE("MARK in the EXLZ trailer agrees with the computed loop, 4,630 times",
             }
         }
     }
-    CHECK(withTrailer == 4630);
+    // 4,640 -- the figure the external brief quoted, reached only once the 201 renumbered
+    // files are read. 10 of them carry a trailer, and MARK agrees on all 10.
+    CHECK(withTrailer == 4640);
     CHECK(disagree == 0);
     CHECK(agree == withTrailer);
 }
@@ -588,9 +817,11 @@ TEST_CASE("split stereo channels always have equal frame counts", "[banks][stere
         }
     }
     INFO("split " << split << " code-2 " << monoShaped << " mono " << plainMono);
-    CHECK(split == 199);
+    // 399, the external brief's figure: 200 of the 201 recovered samples are split stereo,
+    // which is why the incomplete pool came to 199.
+    CHECK(split == 399);
     CHECK(monoShaped == 174);
-    CHECK(split + monoShaped + plainMono == 12508 - 201);
+    CHECK(split + monoShaped + plainMono == 12508);
 }
 
 TEST_CASE("PROcussion's placeholder headers still decode to playable mono samples",
@@ -676,12 +907,15 @@ TEST_CASE("every sample in the corpus decodes to a sane extent", "[banks][sample
 
     INFO("rates " << minRate << " .. " << maxRate << ", " << looped << " of " << total
          << " looped");
-    CHECK(total == 12508 - 201);
-    // 4,383 samples carry a disabled-loop sentinel: 4,242 park loopLast at loopStart - 2
+    CHECK(total == 12508);
+    // 4,574 samples carry a disabled-loop sentinel: 4,433 park loopLast at loopStart - 2
     // and 141 (all of them PROcussion) park it exactly at loopStart. A further 36 pass the
     // sentinel test but name a loop that leaves the data; see the next test case.
-    CHECK(looped == 7924 - 36);
-    CHECK(total - looped == 4383 + 36);
+    //
+    // Of the 201 recovered by name, 191 carry the loopLast < loopStart sentinel and 10 have
+    // a real loop, which is where 4,383 + 191 and 7,888 + 10 come from.
+    CHECK(looped == 7934 - 36);
+    CHECK(total - looped == 4574 + 36);
     CHECK(minRate == 2001);
     CHECK(maxRate == 192000);
 
@@ -779,17 +1013,23 @@ TEST_CASE("every frame of every sample is actually readable", "[banks][samples][
     INFO("frames " << frameTotal << ", words read " << samplesRead << ", checksum "
          << checksum << ", all-zero samples " << silent);
 
-    CHECK(frameTotal == 182449289u);
-    CHECK(samplesRead == 187822029u);  // 199 split-stereo samples counted twice
+    CHECK(frameTotal == 184765100u);
+    CHECK(samplesRead == 192452083u);  // 399 split-stereo samples counted twice
 
     // The sum of every PCM word in the corpus. This number was produced by a separate,
     // independently written decoder and agrees exactly, which is what makes it worth
     // pinning: it says the data is read from the right offset, in the right byte order,
-    // for the right length, for all 12,307 samples. A one-frame shift anywhere, or the
+    // for the right length, for all 12,508 samples. A one-frame shift anywhere, or the
     // wrong payload base, changes it.
-    CHECK(checksum == 88038279);
+    //
+    // It moved from 88,038,279 when the 201 renumbered files started resolving. The same
+    // independent decoder was pointed at those 201 on their own and produced the delta
+    // (-15,742,584, over 2,315,811 added frames) exactly, so the new total is a second
+    // measurement and not this reader agreeing with itself.
+    CHECK(checksum == 72295695);
 
-    // Nine samples really are all-zero. Hundreds would mean a mis-parse reading padding.
+    // Still nine, not 210: not one of the 201 recovered samples is all-zero. That is the
+    // cheapest evidence that the name fallback found audio rather than padding.
     CHECK(silent == 9);
 }
 
@@ -1083,6 +1323,177 @@ TEST_CASE("an absent SamplePool is a diagnostic, not a crash", "[banks][missing]
     for (const Bank::Zone& zone : bank.zones()) {
         CHECK(zone.sample == nullptr);
     }
+
+    fs::remove_all(staged, ec);
+}
+
+TEST_CASE("an ambiguous name is left missing rather than guessed",
+          "[banks][recovery][ambiguous]") {
+    if (!banksAvailable()) { SUCCEED("skipped, no banks"); return; }
+
+    // Reproduces Mo'Phatt's and Orbit-3's problem in miniature, then makes it unanswerable.
+    // AstroTones id 44 is "Space Ahhs C"; moving its file to a filename no declared id asks
+    // for leaves the id absent and the file unclaimed, exactly as those two banks ship.
+    const fs::path staged = stageAstroTones("ambiguous-fixture");
+    REQUIRE_FALSE(staged.empty());
+    std::error_code ec;
+
+    const fs::path pool = staged / "SamplePool";
+    REQUIRE(fs::exists(pool / "AstroTonesSL044.ebl"));
+    fs::rename(pool / "AstroTonesSL044.ebl", pool / "AstroTonesSL007.ebl", ec);
+    REQUIRE_FALSE(ec);
+
+    SECTION("one unclaimed file carrying the name is recovered") {
+        Bank bank;
+        std::string error;
+        INFO("error: " << error);
+        REQUIRE(bank.load((staged / "AstroTones.exb").string(), error));
+        CHECK(bank.declaredSampleCount() == 4);
+        CHECK(bank.resolvedSampleCount() == 4);
+        CHECK(bank.pool().missing().empty());
+        CHECK(bank.pool().nameIndexBuilt());
+        CHECK(bank.pool().nameIndexSize() == 1);
+
+        REQUIRE(bank.pool().recoveredByName().size() == 1);
+        CHECK(bank.pool().recoveredByName().front().id == 44);
+        CHECK(bank.pool().recoveredByName().front().name == "Space Ahhs C");
+
+        const SamplePool::Entry* sample = bank.pool().findEntry(44);
+        REQUIRE(sample != nullptr);
+        CHECK(sample->name == "Space Ahhs C");
+        CHECK(sample->ref.frames > 0);
+        CHECK(sample->ref.sampleRate > 0);
+    }
+
+    SECTION("two unclaimed files carrying it are not guessed between") {
+        fs::copy_file(pool / "AstroTonesSL007.ebl", pool / "AstroTonesSL008.ebl",
+                      fs::copy_options::overwrite_existing, ec);
+        REQUIRE_FALSE(ec);
+
+        Bank bank;
+        std::string error;
+        INFO("error: " << error);
+        // Still a load, not a failure: ambiguity is a silent zone, like any unresolved id.
+        REQUIRE(bank.load((staged / "AstroTones.exb").string(), error));
+        CHECK(bank.isLoaded());
+        CHECK(bank.declaredSampleCount() == 4);
+        CHECK(bank.resolvedSampleCount() == 3);
+        CHECK(bank.pool().recoveredByName().empty());
+        CHECK(bank.pool().nameIndexSize() == 2);
+
+        REQUIRE(bank.pool().missing().size() == 1);
+        const SamplePool::MissingSample& miss = bank.pool().missing().front();
+        CHECK(miss.id == 44);
+        INFO("diagnostic: " << miss.path);
+        CHECK(miss.path.find("ambiguous") != std::string::npos);
+        CHECK(miss.path.find("Space Ahhs C") != std::string::npos);
+        CHECK_FALSE(bank.diagnostics().empty());
+
+        // Neither candidate was picked, and the zones that wanted it play silence.
+        CHECK(bank.pool().find(44) == nullptr);
+        std::size_t silentFor44 = 0;
+        for (const Bank::Zone& zone : bank.zones()) {
+            if (zone.sampleId != 44) continue;
+            CHECK(zone.sample == nullptr);
+            ++silentFor44;
+        }
+        CHECK(silentFor44 > 0);
+    }
+
+    fs::remove_all(staged, ec);
+}
+
+TEST_CASE("one pool file is never claimed for two ids", "[pool][recovery][ambiguous]") {
+    if (!banksAvailable()) { SUCCEED("skipped, no banks"); return; }
+
+    // No bank in the corpus declares two ids under one name, so this drives SamplePool
+    // directly: three ids whose own files are all absent, one unclaimed file between them.
+    const fs::path staged = scratchDir() / "double-claim-fixture";
+    std::error_code ec;
+    fs::remove_all(staged, ec);
+    fs::create_directories(staged, ec);
+    REQUIRE_FALSE(ec);
+
+    // AstroTonesSL001.ebl holds "AstroSound 1 C". Under a filename no request asks for, it
+    // is the single unclaimed candidate.
+    fs::copy_file(fs::path(kBanksDir) / "AstroTones" / "SamplePool" / "AstroTonesSL001.ebl",
+                  staged / "AstroTonesSL900.ebl", fs::copy_options::overwrite_existing, ec);
+    REQUIRE_FALSE(ec);
+
+    const std::vector<SampleRequest> requests = {
+        SampleRequest{500, PoolLayout::OnePerFile, "AstroSound 1 C"},
+        SampleRequest{501, PoolLayout::OnePerFile, "AstroSound 1 C"},
+        SampleRequest{502, PoolLayout::OnePerFile, ""},  // no name: unrecoverable by design
+    };
+
+    SamplePool pool;
+    std::string error;
+    INFO("error: " << error);
+    REQUIRE(pool.load(staged.string(), "AstroTones", requests, error));
+
+    // Exactly one id got the file. The lowest id wins because requests are processed in id
+    // order, which is also what makes the outcome the same on every load.
+    CHECK(pool.size() == 1);
+    REQUIRE(pool.recoveredByName().size() == 1);
+    CHECK(pool.recoveredByName().front().id == 500);
+    CHECK(pool.find(500) != nullptr);
+    CHECK(pool.find(501) == nullptr);
+    CHECK(pool.find(502) == nullptr);
+
+    REQUIRE(pool.missing().size() == 2);
+    CHECK(pool.missing()[0].id == 501);
+    INFO("501: " << pool.missing()[0].path);
+    CHECK(pool.missing()[0].path.find("already claimed") != std::string::npos);
+    CHECK(pool.missing()[1].id == 502);
+    INFO("502: " << pool.missing()[1].path);
+    CHECK(pool.missing()[1].path.find("no name") != std::string::npos);
+
+    fs::remove_all(staged, ec);
+}
+
+TEST_CASE("a sample with no file and no name to match is still a clean diagnostic",
+          "[banks][recovery][missing]") {
+    if (!banksAvailable()) { SUCCEED("skipped, no banks"); return; }
+
+    // The case the fallback must not swallow: a file that is genuinely gone. The scan runs,
+    // finds nothing carrying the name, and the result is what it always was -- a diagnostic
+    // and a silent zone, never a crash and never a failed load.
+    const fs::path staged = stageAstroTones("absent-fixture");
+    REQUIRE_FALSE(staged.empty());
+    std::error_code ec;
+
+    REQUIRE(fs::remove(staged / "SamplePool" / "AstroTonesSL044.ebl", ec));
+    REQUIRE_FALSE(ec);
+
+    Bank bank;
+    std::string error;
+    INFO("error: " << error);
+    REQUIRE(bank.load((staged / "AstroTones.exb").string(), error));
+    CHECK(bank.isLoaded());
+    CHECK(bank.declaredSampleCount() == 4);
+    CHECK(bank.resolvedSampleCount() == 3);
+    CHECK(bank.pool().recoveredByName().empty());
+
+    // It looked, and there was nothing unclaimed to look at.
+    CHECK(bank.pool().nameIndexBuilt());
+    CHECK(bank.pool().nameIndexSize() == 0);
+
+    REQUIRE(bank.pool().missing().size() == 1);
+    const SamplePool::MissingSample& miss = bank.pool().missing().front();
+    CHECK(miss.id == 44);
+    INFO("diagnostic: " << miss.path);
+    CHECK(miss.path.find("AstroTonesSL044.ebl") != std::string::npos);
+    CHECK(miss.path.find("Space Ahhs C") != std::string::npos);
+    CHECK_FALSE(bank.diagnostics().empty());
+
+    // And the other three are untouched by their neighbour's absence.
+    for (std::uint16_t id : {std::uint16_t{1}, std::uint16_t{2}, std::uint16_t{3}}) {
+        INFO("id " << id);
+        const SamplePool::Entry* sample = bank.pool().findEntry(id);
+        REQUIRE(sample != nullptr);
+        CHECK(sample->ref.valid());
+    }
+    CHECK(bank.pool().find(44) == nullptr);
 
     fs::remove_all(staged, ec);
 }

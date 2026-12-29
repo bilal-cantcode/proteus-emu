@@ -5,6 +5,39 @@
 //   E5SL  one file per sample, SamplePool/<stem>SL<id>.ebl with id zero-padded to at least
 //         three digits, holding exactly one E5S1.                (the other 15 banks)
 //
+// ---------------------------------------------------------------------------------
+// The renumbered pool, and why the one-per-file loader falls back to the name
+// ---------------------------------------------------------------------------------
+// Two banks in this corpus -- Mo'Phatt and Orbit-3 -- ship pool files whose FILENAMES carry
+// sequential low numbers instead of the sample ids their .exb asks for. Mo'Phatt declares
+// ids 1591..2904 and 45 of them have no <stem>SL<id>.ebl; its SamplePool holds exactly 45
+// files named Mo'PhattSL001.ebl .. SL045.ebl that no TOC entry asks for. Orbit-3 declares
+// 1342..2668, is short 156, and ships exactly 156 orphans SL001.ebl .. SL156.ebl. The other
+// 15 banks have no absent file and no orphan.
+//
+// Nothing was lost and nothing is corrupt: those files were renumbered, not truncated. The
+// id cannot be recovered from inside the file -- every orphan's E5S1 header reports index 0,
+// because in this layout the id lives only in the filename (see above) -- but the NAME can:
+// each orphan carries the sample's name, and the .exb TOC carries a name for every id it
+// asks for. Measured here over the whole corpus: 45 of 45 and 156 of 156 orphan names equal
+// the TOC name of a wanted id, exactly, with no duplicate name on either side.
+//
+// So when <stem>SL<id>.ebl is absent, the loader looks the id's TOC name up among the pool
+// directory's unclaimed files and uses that file. The rules it holds to:
+//
+//   - The directory listing and the name index are built ONCE per pool and only when a file
+//     is actually found absent. The 15 complete banks never list their pool directory.
+//   - A name matching more than one unclaimed file is ambiguous and is NOT guessed: that id
+//     stays missing, and the diagnostic says why.
+//   - One file is never claimed for two ids.
+//   - Names are compared exactly. Both sides go through ByteView::readName, so the TOC name
+//     and the header name are decoded identically, and the comparison is byte-for-byte on
+//     the result -- no case folding, no extra trimming, no prefix matching.
+//   - A file found by name is validated exactly as the file that should have been there:
+//     the FORM header, the chunk walk landing exactly, the TOC/body agreement, the extent
+//     bounds and the loop check all still apply. Recovery is not a validation discount.
+//   - A genuinely absent sample is still a diagnostic and a silent zone, never a failure.
+//
 // The monolith is the general case and one-per-file is its degenerate form: both are
 // "find the E5S1 for this id inside this mapping", differing only in which mapping and
 // how the id is matched. A reader that special-cases one of them returns 1 sample for
@@ -102,6 +135,11 @@ enum class PoolLayout : std::uint8_t {
 struct SampleRequest {
     std::uint16_t id{0};
     PoolLayout layout{PoolLayout::OnePerFile};
+
+    /// The name this id carries in the .exb's TOC. Load-time only: it is the key the
+    /// one-per-file loader falls back to when <stem>SL<id>.ebl is not on disk. Empty is
+    /// legal and simply means that id can never be recovered by name.
+    std::string name;
 };
 
 class SamplePool {
@@ -119,12 +157,26 @@ public:
         std::uint32_t markLoopEnd{0};
     };
 
-    /// A sample the .exb referenced whose backing file is simply not on disk. Mo'Phatt is
-    /// missing 45 and Orbit-3 156 in this corpus: incomplete downloads, not corruption.
-    /// Zones pointing at these are silent; the bank still loads.
+    /// A sample the .exb referenced that could not be resolved: no <stem>SL<id>.ebl, and
+    /// no unclaimed pool file that unambiguously carries its name either. Empty for every
+    /// bank in this corpus. Zones pointing at these are silent; the bank still loads.
+    ///
+    /// `path` is the path the loader looked for, with the reason appended when the file was
+    /// absent but something else stood in the way of recovering it (an ambiguous name, a
+    /// name already claimed, a monolith holding no E5S1 with that index).
     struct MissingSample {
         std::uint16_t id{0};
         std::string path;
+    };
+
+    /// A sample whose <stem>SL<id>.ebl was absent and that was resolved instead through an
+    /// unclaimed pool file carrying the same name. 45 in Mo'Phatt, 156 in Orbit-3, none
+    /// anywhere else. Reported rather than hidden: the pool is not laid out as its .exb
+    /// says it is, and a user re-downloading the bank should be told.
+    struct RecoveredSample {
+        std::uint16_t id{0};
+        std::string name;   ///< the TOC name both sides agreed on
+        std::string path;   ///< the file actually used
     };
 
     SamplePool() = default;
@@ -139,9 +191,11 @@ public:
     /// walk that does not land exactly on the end, a declared extent outside the mapping,
     /// a zero sample rate. Nothing is left half-built -- on failure the pool is cleared.
     ///
-    /// Returns true when every request either resolved or was absent from disk; absent
-    /// ones land in missing(). Ids are deduplicated; id 0 is the "no sample" sentinel and
-    /// is skipped rather than reported.
+    /// Returns true when every request either resolved -- by id, or by name through the
+    /// fallback described at the top of this header -- or could not be resolved at all;
+    /// the unresolved ones land in missing() and the name-resolved ones in
+    /// recoveredByName(). Ids are deduplicated; id 0 is the "no sample" sentinel and is
+    /// skipped rather than reported.
     bool load(const std::string& poolDir, const std::string& stem,
               const std::vector<SampleRequest>& requests, std::string& error);
 
@@ -157,6 +211,17 @@ public:
     const Entry& at(std::size_t i) const { return entries_[i]; }
     const std::vector<Entry>& entries() const noexcept { return entries_; }
     const std::vector<MissingSample>& missing() const noexcept { return missing_; }
+
+    /// Samples resolved through the name fallback rather than through their own filename.
+    const std::vector<RecoveredSample>& recoveredByName() const noexcept { return recovered_; }
+
+    /// True once this pool has listed its directory and indexed the unclaimed files by
+    /// name. False unless a requested file was actually found absent -- a complete bank
+    /// never pays for the scan, and a test can assert that it did not.
+    bool nameIndexBuilt() const noexcept { return nameIndexBuilt_; }
+
+    /// How many unclaimed .ebl files the scan considered. 0 while nameIndexBuilt() is false.
+    std::size_t nameIndexSize() const noexcept { return nameIndexSize_; }
 
     /// Samples whose loop fields did not survive validation and were disabled. Empty for
     /// every bank in this corpus; a non-empty list means the file is odd but playable.
@@ -175,7 +240,14 @@ private:
     std::vector<MappedFile> maps_;
     std::vector<Entry> entries_;          ///< sorted by id; never resized after load
     std::vector<MissingSample> missing_;
+    std::vector<RecoveredSample> recovered_;
     std::vector<std::uint16_t> disabledLoops_;
+
+    /// Set when the one-per-file loader had to list the pool directory. The index itself
+    /// is a local of loadOnePerFile -- it is scaffolding for one load and nothing outside
+    /// needs its shape -- so only these two facts about it are kept.
+    bool nameIndexBuilt_{false};
+    std::size_t nameIndexSize_{0};
 };
 
 /// Decodes one E5S1 chunk into a SampleRef. `what` names the file for messages.
