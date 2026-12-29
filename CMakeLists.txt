@@ -24,6 +24,7 @@ add_subdirectory(src/core)
 if(PROTEUS_BUILD_TOOLS)
     add_subdirectory(tools/inspect)
     add_subdirectory(tools/paramdoc)
+    add_subdirectory(tools/census)
 endif()
 
 if(PROTEUS_BUILD_PLUGIN)

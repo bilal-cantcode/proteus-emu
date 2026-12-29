@@ -1,28 +1,186 @@
 name: CI
 on: [push, pull_request]
+
+# A second push to the same branch should not leave two runs fighting over the same answer.
+# cancel-in-progress is deliberately false: a cancelled run reads as "cancelled", not "failed",
+# and this repository has already lost months of macOS coverage to a conclusion nobody read.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
+    name: build (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
         include:
           # macos-14 as a label went unsatisfied: every run was cancelled in ~1s with no
-          # runner assigned and zero steps, so nothing was checking macOS at all.
-          - { os: macos-latest, name: macOS-arm64 }
-          - { os: ubuntu-22.04, name: linux-x86_64 }
+          # runner assigned and zero steps, so nothing was checking macOS at all. The `gate`
+          # job below exists so the next version of that mistake cannot go unnoticed.
+          - { os: macos-latest,   name: macOS-arm64 }
+          - { os: ubuntu-22.04,   name: linux-x86_64 }
+          # The Pi target. docs/agents/qa.md puts Linux ARM64 in scope and nothing was
+          # building it. If this label is ever unsatisfiable the job will be cancelled with
+          # zero steps, exactly as macos-14 was — and `gate` will fail the run for it.
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
       - name: Linux deps
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype6-dev \
             libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
-            libxrandr-dev libxrender-dev libwebkit2gtk-4.0-dev libglu1-mesa-dev
+            libxrandr-dev libxrender-dev libglu1-mesa-dev
+          # webkit2gtk went from 4.0 to 4.1 between Ubuntu 22.04 and 24.04, and asking 24.04 for
+          # 4.0 fails the whole step with "Unable to locate package". Only JUCE's GUI needs it and
+          # these jobs configure with -DPROTEUS_BUILD_PLUGIN=OFF, but it stays installed so that
+          # turning the plugin on does not need this file edited again.
+          sudo apt-get install -y libwebkit2gtk-4.1-dev \
+            || sudo apt-get install -y libwebkit2gtk-4.0-dev
+
       - name: Configure (core + tests only)
         run: cmake -B build -DPROTEUS_BUILD_PLUGIN=OFF -DCMAKE_BUILD_TYPE=Release
+
       - name: Build
         run: cmake --build build -j
+
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+      # The whole point of the real-time gate is that it is armed. An unarmed detector reports a
+      # clean run for code that allocates on every block, so "the gate did not run" must not look
+      # like "the gate passed" — the same failure mode as the cancelled macOS job.
+      - name: The real-time gate must actually be armed
+        run: |
+          set -eo pipefail
+          out=$(./build/tests/proteus_rt_tests "[selftest]" --success 2>&1 | tee /dev/stderr)
+          grep -q "the real-time detector is live on this platform" <<<"$out"
+          ./build/tests/proteus_rt_tests \
+            "the real-time detector is live on this platform"
+
+      # Corpus-dependent cases skip in CI because banks/ is never committed. Print how many, so
+      # a suite that silently stopped testing anything is visible rather than green.
+      - name: Report what was skipped
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.name }}"
+            echo
+            echo '```'
+            ctest --test-dir build -N | tail -1
+            echo '```'
+            echo
+            echo "Skipped (these need \`PROTEUS_TEST_BANKS\`, or the voice engine):"
+            echo
+            echo '```'
+            ctest --test-dir build 2>&1 | grep -E '^\s+[0-9]+ - .*Skipped' || echo "none"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------------------
+  # Coverage-guided fuzzing.
+  #
+  # AppleClang does not ship -fsanitize=fuzzer, so the macOS job above builds only the portable
+  # driver. This job gets the real one, with ASan and UBSan, on clang.
+  # ---------------------------------------------------------------------------------------
+  fuzz:
+    name: fuzz (libFuzzer + ASan + UBSan)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure with clang
+        run: |
+          cmake -B build-fuzz -DPROTEUS_BUILD_PLUGIN=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+                -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+      - name: Build
+        run: cmake --build build-fuzz -j
+
+      # If libFuzzer did not get built, this job has not fuzzed anything and must say so rather
+      # than reporting a pass.
+      - name: libFuzzer must have been built
+        run: test -x build-fuzz/tests/fuzz/proteus_fuzz
+
+      - name: Fuzz for 5 minutes
+        run: ./scripts/qa/run-fuzz.sh --minutes 5 --build-dir build-fuzz
+
+      - name: Upload any reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-reproducers
+          path: |
+            crash-*
+            timeout-*
+            oom-*
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------------------
+  # The gate.
+  #
+  # This job exists because of what happened to the macOS build: `macos-14` was an unsatisfiable
+  # label, so that matrix entry was cancelled in about a second with no runner and zero steps, on
+  # every run since the repository was created. The run's own conclusion was "cancelled" — not
+  # "failure" — and PR #1 merged with it. Nothing was checking the primary platform and nothing
+  # said so.
+  #
+  # `needs` plus `if: always()` means this job runs whatever the others did, and it fails unless
+  # every one of them actually succeeded. A job that never starts is "skipped" or "cancelled",
+  # both of which fail here. Make THIS the required status check.
+  #
+  # NOTE FOR THE OWNER: required status checks cannot be configured on this repository's current
+  # GitHub plan (branch protection and rulesets both return 403: "Upgrade to GitHub Pro or make
+  # this repository public"). So nothing can mechanically block a merge today — this job makes
+  # the run's conclusion correct and loud, but somebody still has to read it. See the PR.
+  # ---------------------------------------------------------------------------------------
+  gate:
+    name: gate (every job must have actually run)
+    if: always()
+    needs: [build, fuzz]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check every job's result
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          FUZZ_RESULT: ${{ needs.fuzz.result }}
+        run: |
+          set -u
+          status=0
+          for pair in "build:$BUILD_RESULT" "fuzz:$FUZZ_RESULT"; do
+            job="${pair%%:*}"
+            result="${pair#*:}"
+            case "$result" in
+              success)
+                echo "ok       $job: success"
+                ;;
+              skipped|cancelled)
+                echo "FAIL     $job: '$result' — this job never ran. That is not a pass."
+                echo "         A matrix entry whose runner label cannot be satisfied is"
+                echo "         cancelled with zero steps and looks like nothing happened."
+                status=1
+                ;;
+              *)
+                echo "FAIL     $job: '$result'"
+                status=1
+                ;;
+            esac
+          done
+          {
+            echo "### Gate"
+            echo
+            echo "| job | result |"
+            echo "| --- | --- |"
+            echo "| build | \`$BUILD_RESULT\` |"
+            echo "| fuzz | \`$FUZZ_RESULT\` |"
+            echo
+            if [ "$status" -ne 0 ]; then
+              echo "**This run did not pass.** A \`skipped\` or \`cancelled\` job has not"
+              echo "verified anything — treat it exactly as a failure."
+            else
+              echo "Every job ran and succeeded."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
