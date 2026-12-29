@@ -446,3 +446,125 @@ They are in `CLAUDE.md` rather than here because every session reads that file a
 reads a conversation. §7's lessons are only worth the paper they are on if they are enforced
 somewhere a future agent will actually look.
 
+
+---
+
+# Addendum 2 — the CI unblock, the modulation result, and the part engine
+
+Written later the same day. Everything here was measured or read, not recalled.
+
+## A. One correction to this log
+
+**§4 step 3 and §2.5 say `kMaxVoices` 64 → 128 is "in progress on branch `fix/128-voices`, not yet
+pushed". That branch holds nothing.** It sits at `d464500`, which is plain old `main`; the change
+was written, built, tested and then deliberately reverted, and the branch was never committed to.
+So there was nothing to push and nobody should go looking for it. The change has since been made
+properly, with the shared voice pool it belongs to — see §D.
+
+## B. Why nothing could merge, which was not the code
+
+All seven pull requests were BLOCKED, and §3.1's diagnosis — exhausted Actions minutes — was only
+half of it and stopped being true when the repo went public. The real cause, measured over 14
+macOS jobs on 2026-12-29:
+
+| | count |
+|---|---|
+| macOS jobs that succeeded | **5**, each taking 15–19 minutes |
+| macOS jobs CANCELLED with zero steps | **9**, after waiting 15–29 minutes |
+
+**This account gets one macOS runner at a time, and a macOS job that cannot have it within
+roughly 15–25 minutes is cancelled rather than left queued.** Whenever several were wanted at
+once, one got the runner and the rest died. `gate` correctly failed those runs, branch protection
+requires `gate`, so a pull request whose code was fine could not merge. Same `steps=0` signature
+as §7.4's eleven cancelled `macos-14` runs.
+
+Two fixes, both on PR #12:
+
+1. `on: [push, pull_request]` ran the whole workflow **twice per branch on the identical SHA**.
+   Branches now run on `pull_request` alone and `main` on push.
+2. Halving the demand was **not sufficient**, and this is the part worth remembering: #17's macOS
+   job was cancelled again on a re-run with no duplicate of its own in flight, because four macOS
+   jobs from other branches held the slot. So every macOS job now takes **one repo-wide
+   concurrency group** and they queue for each other instead of racing.
+
+The group keys off `matrix.os`, not `runner.os` — a job-level `concurrency` is evaluated before a
+runner exists, so `runner.os` is empty there and every job would land in one group, serialising
+Linux too.
+
+**Known wart, not yet fixed:** the non-macOS group is `ci-<matrix.name>-<ref>`, and `matrix.name`
+is `linux-x86_64` in *both* the `build` and `plugin` jobs, so those two serialise unnecessarily.
+It costs a few minutes per run and breaks nothing. Fix it by putting the job name in the group.
+
+**Process lesson, which cost a cancelled job.** Pushing a branch that does NOT yet carry these
+fixes, while another PR's macOS job is queued, fires two un-serialised runs and can kill it. Until
+every branch is rebased onto a `main` carrying PR #12, push one branch at a time.
+
+## C. The modulation matrix: 28.6% → 48.4%
+
+**`docs/13-modulation-matrix.md` §1.10 is the section to read.** The cord code numbering is
+**8-aligned blocks, one per module, in the manual's printed order**. That is testable rather than
+suggestive: counting the destination list's groups puts "Cord 1-24 Amount" at block 21, and
+8 × 21 = **168**, which is exactly where §1.1 had already *proven* it sits by a completely
+different argument. The same arithmetic independently lands Filter on 56 and Amp on 64. Three
+predictions, three hits, nothing fitted.
+
+The three envelopes are now identified as sources, which is the thing that makes a preset move:
+source blocks 72, 80 and 88, each using exactly offsets 0, 1 and 2 — the (+, ±, <) triple. The
+**80 block routes to filter frequency in 99.44% of its 104,891 cords**, and the **72 block has 69
+cords in the entire corpus**, which is the confirmation rather than a weakness because the manual
+lists the volume envelope as *permanently connected*. So **source 81 → destination 56, 87,047
+cords across 5,833 presets, is the factory filter sweep, and it plays.**
+
+Still unmapped on purpose, with reasoning in §3: sources 20/21/22 (195,448 cords, the two manuals
+disagree), sources 96/104 (the two LFOs by position, but six offsets where an LFO needs two and
+"+" outnumbering "±" 163:1), the envelopes' own stage destinations (167,066 cords, blocked on
+three `ModDest` enumerators), and destination 8 (102,743 cords, block position says Key Sustain
+which makes no sense of an active cord in 92,342 layers).
+
+**One of this project's own claims retracted.** §1.6 leant on destination 56 being 23:1
+filter-selective. Filter-selectivity does not discriminate: **sixteen** destination codes show
+ratios between 50:1 and 1,611:1, and there are not sixteen filter parameters — a layer with a
+filter is a layer somebody edited. 56's 23:1 is the *lowest* of the sixteen. Its mapping survives
+on other evidence; the ratio must not be cited again as independent.
+
+**What opened it was reading the Proteus 2000 manual's copy of the PatchCord table**, which the
+text extraction renders as two clean columns where the XL-7's interleaves them. Both manuals had
+been on disk since the first hour. §7.1, again.
+
+## D. The Raspberry Pi builds, and the part engine
+
+**PR #17 merged and `plugin (linux-x86_64)` passed with "Every expected format must exist" green.
+The Pi target has produced a plugin for the first time in this project's life.** One line of CMake.
+It had to be verified by CI and could not have been verified locally, which is exactly why it
+survived the whole project.
+
+**PR #12 merged** and both macOS jobs succeeded in the same run, which had not happened all day.
+
+ADR 0004 is **accepted in full** — the owner settled per-part controls (all three sets: mute/solo/
+transpose, key and velocity range, FX sends) and voice priority (design a modern scheme; the
+hardware documents none).
+
+The engine core is built and tested. The finding worth carrying: **the shared pool forces a change
+to `VoiceGroup`'s output contract.** `VoiceEngine.h` planned "16 parts … will own 16 of these",
+which is sixteen pools of 64 and not one shared pool of 128. The part dimension went inside one
+engine instead — and then a 4-lane batch can hold voices from four parts bound for three buses, so
+`addToBuses()` takes per-lane routing with the original branch-free accumulate kept as the fast
+path for when every active lane shares a bus.
+
+`kMaxVoices` is **128** now. The cost is real and unmeasured: worst case doubles and `docs/02`'s
+budget table is still TODO for every target, so **the Pi CPU measurement is the thing standing
+behind that number** — and it is newly possible, because the Pi finally builds.
+
+## E. State at the time of writing
+
+- `main` is at the merge of **PR #12**. PRs **#17** and **#12** are merged.
+- Open, in the order they should merge: **#14** (ADR 0004) → **#16** (this log) → **#13** (host
+  test rig) → **#15** (modulation matrix) → **#18** (CLAUDE.md rules), then the two stacked
+  branches below.
+- Branch protection: `strict` is **false**, so a branch does not need to be up to date to merge —
+  but it *does* need rebasing onto a `main` carrying PR #12 or its CI will race (see §B).
+- Two branches stacked above #15, not yet pushed: the cord code mappings (§C) and the part engine
+  (§D). They sit above #15 because they build on its `CordMap` and `ModMatrix`.
+- Still open and unchanged: the filter type code mapping (presets select the **wrong filter**),
+  the FX bus, `COMPANY_NAME` still literally `"TODO"`, and the plugin side of multitimbral —
+  bus layout, part-aware parameter contract, sixteen arpeggiators, GUI part selector.
