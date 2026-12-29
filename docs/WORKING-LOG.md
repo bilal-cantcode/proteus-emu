@@ -394,3 +394,55 @@ counted once per layer.
 
 **Lesson: count presets, not cords. Check your base rate. This corpus will confirm almost any
 hypothesis if you let it.**
+
+---
+
+## Addendum — found after this log was first written
+
+### The Raspberry Pi target has never built. One line.
+
+`proteus_core` is a STATIC library linked into shared objects: the VST3 and the LV2 are both
+shared libraries. Linux requires position-independent code in every object they absorb, or the
+link fails outright. **So there has never been a Linux VST3 or LV2, and the Pi target — a stated
+shipping platform — has never produced anything.**
+
+macOS does not need PIC, and until the `plugin` CI job existed no job built the plugin on any
+platform, so nothing ever reported it. Two sessions hit the identical link error independently on
+the same day, which is how it finally surfaced.
+
+Fix: `set_target_properties(proteus_core PROPERTIES POSITION_INDEPENDENT_CODE ON)` — **PR #17**.
+
+**It is verified by CI, not locally.** A Linux link cannot be tested from the development Mac,
+which is the whole reason this survived the project's entire life. PR #12's
+`plugin (linux-x86_64)` job is the thing that proves it, so #17 and #12 belong together and
+**#17 must merge first** — otherwise `main` inherits a CI job that fails on every run, and a
+permanently red `main` teaches everyone to ignore red. That is exactly how eleven cancelled
+macOS runs went unnoticed.
+
+This is the strongest argument in this document for the general point: an untested layer hides
+defects indefinitely, and the cost of the blind spot is paid later and by someone else.
+
+### Repository and CI state at the time of writing
+
+- The repo is **public** (GPLv3). This was done to resolve exhausted Actions minutes, and
+  simultaneously unblocked branch protection, which had been impossible all day on a free
+  private repo. Three problems, one decision.
+- **Branch protection is on**, requiring `gate (every job must have actually run)`. That check
+  was deliberately chosen over the build jobs: it fails the run when any job was skipped or
+  cancelled, so a job that never starts can no longer merge.
+- Open PRs, in the order they should merge:
+  **#17** (`-fPIC`) → **#12** (plugin CI) → **#14** (ADR 0004) → **#16** (this log) →
+  **#13** (host test rig) → **#15** (modulation matrix) → **#18** (CLAUDE.md rules).
+- At the time of writing all are BLOCKED purely on CI queue time, not on code. `main` remains
+  `d464500`, still the last verified-green commit, and nothing has merged since.
+
+### The CLAUDE.md rules (PR #18)
+
+Five rules were added, each one a specific failure from this day: fetch before stating repo
+state; never poll CI; never background what the harness already backgrounds; target pull
+requests at `main`; prefer one verified step to six batched ones.
+
+They are in `CLAUDE.md` rather than here because every session reads that file and no session
+reads a conversation. §7's lessons are only worth the paper they are on if they are enforced
+somewhere a future agent will actually look.
+
