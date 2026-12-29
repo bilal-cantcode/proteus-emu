@@ -15,10 +15,21 @@ last cheap moment, which is why it is being settled now rather than later.
 
 ## Decisions
 
-### 1. Audio routing: stereo main **plus** 16 individual stereo part outs
+**32 MIDI channels: not wanted.** The hardware offers 32 via a second input. The owner has
+confirmed 16 is enough, so this is a deliberate scope choice rather than an oversight.
 
-Not either/or. The main mix for quick work and standalone use; the individual outs when each part
-wants its own channel strip and processing in a host.
+**Chorus doubling a layer's polyphony: accepted as the hardware behaves.**
+
+### 1. Audio routing: copy the hardware — Main, Sub 1, Sub 2
+
+**Revised.** An earlier version of this ADR specified a stereo main plus 16 individual part outs.
+The owner reversed that once the manual showed the hardware's own model, and copying the hardware
+is now the decision: **three programmable stereo pairs, Main, Sub 1 and Sub 2**, with each preset
+or MIDI channel directed to one of them.
+
+This has the considerable advantage that the preset data's existing Main/Sub1/Sub2 assignment maps
+straight onto it instead of needing somewhere invented to go. On the hardware the Sub jacks also
+double as effect sends and returns, which is worth preserving in spirit.
 
 Rendering to separate buses costs essentially nothing over rendering to one — the summing is
 skipped rather than added. The real cost is host-side.
@@ -33,10 +44,18 @@ full layout and falls back cleanly to stereo-only where a host asks for that, so
 As the hardware did. A fixed per-part reservation wastes voices that a quiet part is not using,
 and the musical behaviour people remember from these machines comes from the shared pool.
 
-**Consequence that needs handling, not ignoring:** a busy part can starve another. With decision 3
-below, sixteen arpeggiators can be running simultaneously, so this is an ordinary Tuesday rather
-than a pathological case. Voice stealing must stay well-behaved under that load — stealing already
-fades rather than cuts, and that property must survive the change.
+**Consequence:** a busy part can starve another, and with sixteen arpeggiators running that is an
+ordinary Tuesday rather than a pathological case.
+
+**Decision on stealing: design a good modern one rather than copy the hardware.** The manuals
+document no voice-priority or reservation scheme, so there is nothing to be faithful to — and as
+the owner put it, we do not have the limitations of 1990. Faithfulness governs how it *sounds*,
+not how it manages a resource the original was merely constrained by.
+
+Requirements: stealing already fades rather than cuts and that must survive; at 128 voices the
+pressure is halved relative to the 64 assumed before; and the aim is that a busy drum part cannot
+silence a held lead. Priority or a per-part floor is permitted here, which plain hardware
+emulation would not have allowed.
 
 ### 3. Each part gets its own arpeggiator, running independently
 
@@ -50,8 +69,6 @@ clock.
 
 ## Still open
 
-- **MIDI input.** Part 1 fixed to channel 1, or freely assignable? Does a part listen to one
-  channel or several?
 - **Per-part controls** beyond volume and pan: mute, solo, FX send, transpose, key range for
   splits, velocity range for layering parts.
 - **Voice priority under a shared pool**, which falls out of decisions 2 and 3 together. With
@@ -99,12 +116,12 @@ rather than being silently dropped.**
 brief asserted "36 per layer, 12 of them hardwired" — that was inference presented as fact and it
 has been retracted. **Settle against the corpus before building on either number.**
 
-**Filter order.** `docs/07-filter-types.md`, extracted from the XL-7 manual's table, records 33
-types at order 12 and the Z-plane architecture rests on "the 12-pole types are the real Z-plane
-filters". The Proteus 2000 manual states "2nd to 6th order resonant & modeling filters" and
-"selectable 2, 4, and 6-pole low-pass filters". These cannot both describe the same thing. Either
-the two machines genuinely differ, the XL-7 table's Order column means something other than poles,
-or the extraction misread it. This is load-bearing for the filter DSP and needs resolving.
+**Filter order — RESOLVED, no contradiction.** `docs/07-filter-types.md` is correct and the filter
+architecture stands. The Proteus 2000 manual carries the *same* 50-filter table with the same
+Order column and the same 12 values, identical to the XL-7's. The apparent conflict was a
+misreading on my part: "selectable 2, 4, and 6-pole low-pass filters" describes only the three
+simple lowpasses, and "2nd to 6th order" in the product blurb does not match the machine's own
+table. The 12-order types are real and the measurement rig is aimed correctly.
 
 ## Consequences
 
