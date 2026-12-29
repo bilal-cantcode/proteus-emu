@@ -1,0 +1,8 @@
+LICENCE NOT YET CHOSEN — DECISION REQUIRED BEFORE FIRST PUBLIC PUSH.
+
+JUCE 8 is dual-licensed: GPLv3, or a paid commercial licence.
+  - Use the GPL path and this project must be GPLv3. Fine for open source; it rules out ever
+    selling it closed-source, and it means code may be reused from other GPL emulators.
+  - Buy the commercial licence and this can be closed-source and sold. There is a cost per year.
+
+Pick one, replace this file with the real licence text, and record the choice in docs/adr/.

@@ -1,0 +1,28 @@
+# ── User-supplied E-MU data: NEVER commit. No samples, presets or firmware. ──
+banks/
+reference/manuals/
+reference/audio/
+*.exb
+*.ebl
+*.EBL
+*.syx
+
+# Third-party sources fetched at build time
+external/
+
+# Build output
+build/
+build-*/
+cmake-build-*/
+_deps/
+
+# Built plugin bundles
+*.vst3
+*.component
+*.lv2
+*.app
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
