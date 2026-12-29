@@ -105,7 +105,10 @@ int presetIndexFromEnvironment()
 }  // namespace
 
 ProteusEmuProcessor::ProteusEmuProcessor()
-    : AudioProcessor(BusesProperties().withOutput("Out", juce::AudioChannelSet::stereo(), true)),
+    : AudioProcessor(BusesProperties()
+                         .withOutput("Main",  juce::AudioChannelSet::stereo(), true)
+                         .withOutput("Sub 1", juce::AudioChannelSet::stereo(), false)
+                         .withOutput("Sub 2", juce::AudioChannelSet::stereo(), false)),
       apvts(*this, nullptr, "params", buildParameterLayout())
 {
     editPattern = makeDefaultPattern();
@@ -200,11 +203,24 @@ ArpPattern ProteusEmuProcessor::makeDefaultPattern()
 
 bool ProteusEmuProcessor::isBusesLayoutSupported(const BusesLayout& layout) const
 {
-    // Stereo or mono out, and nothing in. A host that offers something else gets a clean no
-    // rather than a plugin that loads and then produces nothing anybody expected.
+    // The hardware's three programmable stereo pairs -- Main, Sub 1, Sub 2 (ADR 0004). Main is
+    // stereo or mono and always on; each Sub is stereo or disabled.
+    //
+    // ADR 0004 is explicit that the full layout must not be forced on anyone: "it never forces a
+    // 17-bus setup on someone who only wants to play". So the Subs ship DISABLED, a host that
+    // offers plain stereo is accepted unchanged, and in that case every part folds into Main
+    // whatever its output assignment. Generic Raspberry Pi support is a shipping target and some
+    // LV2 hosts are awkward about multi-bus plugins.
     const auto& out = layout.getMainOutputChannelSet();
     if (out != juce::AudioChannelSet::stereo() && out != juce::AudioChannelSet::mono())
         return false;
+
+    for (int b = 1; b < proteus::VoiceEngine::kNumBuses; ++b) {
+        if (b >= layout.outputBuses.size()) continue;
+        const auto& sub = layout.outputBuses.getReference(b);
+        if (sub != juce::AudioChannelSet::stereo() && !sub.isDisabled())
+            return false;
+    }
     return layout.getMainInputChannels() == 0;
 }
 
@@ -436,26 +452,61 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     // Note-on-latched values, sampled once for the whole block.
     latchParameters();
 
+    // The enabled output buses, in order, stopping at the first that is off: the engine's bus
+    // indices are Main, Sub 1, Sub 2 and it writes bus b to busL[b], so they have to be
+    // contiguous from zero. A layout that enables Sub 2 while Sub 1 is off therefore falls back
+    // to Main-only, which sums every part rather than dropping the ones routed to a Sub -- the
+    // wrong bus is recoverable, silence is not.
+    float* busL[proteus::VoiceEngine::kNumBuses]{};
+    float* busR[proteus::VoiceEngine::kNumBuses]{};
+    int liveBuses = 0;
+    for (int b = 0; b < proteus::VoiceEngine::kNumBuses; ++b) {
+        const auto* bus = getBus(false, b);
+        if (bus == nullptr || !bus->isEnabled()) break;
+        auto view = getBusBuffer(buffer, false, b);
+        if (view.getNumChannels() < 2) break;        // a mono bus takes the single-bus path below
+        busL[b] = view.getWritePointer(0);
+        busR[b] = view.getWritePointer(1);
+        ++liveBuses;
+    }
+
     float* const left  = buffer.getWritePointer(0);
     float* const right = numChannels > 1 ? buffer.getWritePointer(1) : nullptr;
+    const bool multiBus = liveBuses >= 2;
 
     // Split the block at every MIDI event so notes land on the sample they were sent on, not on
-    // the block boundary. docs/03: "events sample-accurate within the block". `render` clears the
-    // span it writes, so there is no separate clear of channels 0 and 1.
+    // the block boundary. docs/03: "events sample-accurate within the block". Both render paths
+    // clear the span they write, so there is no separate clear of what they cover.
+    auto renderChunkAt = [&](int offset, int count) {
+        if (count <= 0) return;
+        if (multiBus) {
+            float* l[proteus::VoiceEngine::kNumBuses];
+            float* r[proteus::VoiceEngine::kNumBuses];
+            for (int b = 0; b < liveBuses; ++b) { l[b] = busL[b] + offset; r[b] = busR[b] + offset; }
+            engine.renderBuses(l, r, liveBuses, count);
+        } else {
+            renderSpan(left + offset, right != nullptr ? right + offset : nullptr, count);
+        }
+    };
+
     int cursor = 0;
     for (const juce::MidiMessageMetadata metadata : midi) {
         const int at = juce::jlimit(0, numSamples, metadata.samplePosition);
         if (at > cursor) {
-            renderSpan(left + cursor, right != nullptr ? right + cursor : nullptr, at - cursor);
+            renderChunkAt(cursor, at - cursor);
             cursor = at;
         }
         handleMidi(metadata.data, metadata.numBytes);
     }
     if (cursor < numSamples)
-        renderSpan(left + cursor, right != nullptr ? right + cursor : nullptr,
-                   numSamples - cursor);
+        renderChunkAt(cursor, numSamples - cursor);
 
-    for (int ch = 2; ch < numChannels; ++ch) buffer.clear(ch, 0, numSamples);
+    // Only the channels nothing wrote. In the single-bus path that is everything past the Main
+    // pair, INCLUDING any Sub the host enabled -- folding every part into Main means the Subs
+    // must be silent rather than stale. In the multi-bus path the Subs were just rendered, so
+    // only channels past the last live bus are cleared.
+    for (int ch = multiBus ? liveBuses * 2 : 2; ch < numChannels; ++ch)
+        buffer.clear(ch, 0, numSamples);
 
     // Master volume, ramped across the block.
     masterGain.setTargetValue(currentMasterGain());
