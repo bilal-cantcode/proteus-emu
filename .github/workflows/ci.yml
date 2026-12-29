@@ -218,8 +218,12 @@ jobs:
       - name: Configure with the plugin ON
         run: cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
 
+      # Bounded parallelism on purpose. An unbounded -j builds four plugin formats'
+      # worth of JUCE translation units at once and the Linux runner's OOM killer takes
+      # cc1plus, which surfaces as "Killed signal terminated program cc1plus" and looks
+      # like a compile error rather than a memory limit. macOS runners cope; Linux does not.
       - name: Build every format
-        run: cmake --build build-plugin -j
+        run: cmake --build build-plugin --parallel ${{ runner.os == 'Linux' && 2 || 3 }}
 
       # A format that silently stopped being produced is the same failure mode as a
       # job that never ran: absence must fail, not pass quietly.
