@@ -104,6 +104,27 @@ proteus_hostrig write-fixture --state-version 1
 The fixture carries no banks path by construction — a committed state must not name anybody's
 E-MU folder, whatever machine it was minted on.
 
+## The Linux plugin does not build
+
+`pluginval` cannot validate a Linux VST3 or LV2 because **there is no Linux VST3 or LV2**.
+`src/core/CMakeLists.txt:10` builds `proteus_core` as a STATIC library with no
+`POSITION_INDEPENDENT_CODE`, so the shared-module formats fail to link:
+
+```
+relocation R_X86_64_PC32 against symbol ... can not be used when making a shared object;
+recompile with -fPIC
+```
+
+The Standalone links (it is an executable) and so does the host rig, which is why the rig still
+runs on all three platforms and only the validator is blocked. That means the **Raspberry Pi and
+Zynthian half of this project's stated platform goal does not currently build** — and it was
+invisible because until now no CI job ever built the plugin at all.
+
+Reported, not fixed: `src/core` belongs to another agent. The known-defect step in
+`.github/workflows/host-harness.yml` is the pin, and it is the usual shape for this repository —
+it passes while the defect stands and **fails once the artefacts appear**, which is the signal to
+delete it.
+
 ## What is still not measured, and why
 
 Two lines need hardware nobody here has, and no amount of test code will change that:

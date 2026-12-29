@@ -67,7 +67,12 @@ jobs:
       # unlimited build starts sixty-odd heavy translation units at once and a 2-core runner is
       # killed for memory. That is exactly how this workflow first failed: exit 143, "the runner
       # has received a shutdown signal", mid-compile.
-      - name: Build the plugin and the rig
+      #
+      # The RIG IS BUILT FIRST AND ON ITS OWN, because it is an executable and links everywhere.
+      # The plugin's VST3 and LV2 targets are shared modules and currently do not link on Linux at
+      # all (see the known-defect step below), so building them together would mean losing the
+      # rig's results on two platforms for a defect that has nothing to do with it.
+      - name: Build the host rig
         shell: bash
         run: |
           set -eo pipefail
@@ -75,15 +80,68 @@ jobs:
           echo "building with --parallel $jobs"
           cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF \
                 -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-plugin --target ProteusEmuPlugin_All --parallel "$jobs"
           cmake --build build-plugin --target proteus_hostrig --parallel "$jobs"
 
-      # A format that silently stopped being produced, or a rig that did not get built, is the
-      # same failure mode as a job that never ran: absence must fail, not pass quietly.
-      - name: Everything expected must actually exist
+      - name: The rig must actually have been built
         shell: bash
         run: |
           set -eo pipefail
+          rig="$(find build-plugin -name proteus_hostrig -type f | head -1)"
+          test -n "$rig"
+          echo "rig: $rig"
+
+      # The soak here is deliberately short: enough to catch a leak that grows per preset change,
+      # not a substitute for the hours-long run in qa-nightly.yml. The rig reports the 4-hour gate
+      # as PENDING for exactly that reason, and that is correct on this job.
+      - name: Host checks
+        shell: bash
+        run: |
+          set -eo pipefail
+          # The rig creates the plugin editor for the UI check, so Linux needs a display.
+          WRAP=""
+          [ "$RUNNER_OS" = "Linux" ] && WRAP="xvfb-run -a"
+          $WRAP ./scripts/qa/run-host-checks.sh --build-dir build-plugin \
+            --soak-seconds 180 --out host-report.json all | tee host-rig.log
+          {
+            echo "### host rig — ${{ matrix.name }}"
+            echo
+            echo '```'
+            grep -E '^(RESULT|  note)' host-rig.log || echo "no verdicts printed"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------------------------------------------------------------------------------
+      # The plugin formats, which pluginval needs. Allowed to fail, for ONE known reason.
+      # ---------------------------------------------------------------------------------
+      - name: Build every plugin format
+        id: formats
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+          cmake --build build-plugin --target ProteusEmuPlugin_All --parallel "$jobs" \
+            2>&1 | tee formats-build.log
+
+      # KNOWN DEFECT, reported not fixed. src/core/CMakeLists.txt:10 builds proteus_core as a
+      # STATIC library with no POSITION_INDEPENDENT_CODE, so on Linux the VST3 and LV2 shared
+      # modules cannot link against it:
+      #
+      #   relocation R_X86_64_PC32 against symbol ... can not be used when making a shared
+      #   object; recompile with -fPIC
+      #
+      # That means there is NO Linux VST3 and NO Linux LV2 — the Raspberry Pi and Zynthian half
+      # of this project's stated platform goal does not currently build. It was invisible because
+      # until now no CI job ever built the plugin; PR #12 found the same thing independently on
+      # the same day. src/core belongs to another agent, so this is recorded, not fixed.
+      #
+      # This step is the pin, in the same shape as the repository's other known-defect markers:
+      # it passes while the defect stands and FAILS once the artefacts appear, and that failure
+      # is the signal to delete this step and let the build step gate normally again.
+      - name: Linux VST3/LV2 link is a known defect
+        shell: bash
+        run: |
+          set -uo pipefail
           root="build-plugin/src/plugin/ProteusEmuPlugin_artefacts/Release"
           if [ "$RUNNER_OS" = "macOS" ]; then
             expected=("VST3/Proteus Emu.vst3" "AU/Proteus Emu.component" "LV2/Proteus Emu.lv2")
@@ -95,10 +153,46 @@ jobs:
             if [ -e "$root/$f" ]; then echo "  ok      $f"
             else echo "  MISSING $f"; missing=1; fi
           done
-          rig="$(find build-plugin -name proteus_hostrig -type f | head -1)"
-          if [ -n "$rig" ]; then echo "  ok      $rig"
-          else echo "  MISSING proteus_hostrig"; missing=1; fi
-          [ "$missing" = "0" ] || { echo "::error::something expected was not produced"; exit 1; }
+
+          if [ "$missing" = "0" ]; then
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              echo "::error::Every format built on Linux. The -fPIC defect in"
+              echo "::error::src/core/CMakeLists.txt is FIXED — delete this step so the build"
+              echo "::error::step gates normally again."
+              {
+                echo "### Linux VST3/LV2 now links"
+                echo
+                echo "The known defect is fixed. Delete the \"Linux VST3/LV2 link is a known"
+                echo "defect\" step from .github/workflows/host-harness.yml and remove"
+                echo "\`continue-on-error\` from the build step above it."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            echo "every expected format is present"
+            exit 0
+          fi
+
+          if grep -q 'recompile with -fPIC' formats-build.log 2>/dev/null; then
+            {
+              echo "### KNOWN DEFECT — no Linux VST3 or LV2"
+              echo
+              echo "\`src/core/CMakeLists.txt:10\` builds \`proteus_core\` STATIC with no"
+              echo "\`POSITION_INDEPENDENT_CODE\`, so the shared-module formats cannot link:"
+              echo
+              echo '```'
+              grep -m2 -E 'relocation|fPIC' formats-build.log
+              echo '```'
+              echo
+              echo "There is no Linux VST3 and no LV2, so pluginval has nothing to validate on"
+              echo "this platform and reports PENDING for it. The Raspberry Pi target does not"
+              echo "build. Reported, not fixed: \`src/core\` belongs to another agent."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "KNOWN DEFECT: no Linux VST3/LV2, src/core is not built -fPIC"
+            exit 0
+          fi
+
+          echo "::error::a plugin format was not produced, and not for the known -fPIC reason"
+          exit 1
 
       - name: Install pluginval
         shell: bash
@@ -136,26 +230,6 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The soak here is deliberately short: enough to catch a leak that grows per preset change,
-      # not a substitute for the hours-long run in qa-nightly.yml. The rig reports the 4-hour gate
-      # as PENDING for exactly that reason, and that is correct on this job.
-      - name: Host checks
-        shell: bash
-        run: |
-          set -eo pipefail
-          # The rig creates the plugin editor for the UI check, so Linux needs a display.
-          WRAP=""
-          [ "$RUNNER_OS" = "Linux" ] && WRAP="xvfb-run -a"
-          $WRAP ./scripts/qa/run-host-checks.sh --build-dir build-plugin \
-            --soak-seconds 180 --out host-report.json all | tee host-rig.log
-          {
-            echo "### host rig — ${{ matrix.name }}"
-            echo
-            echo '```'
-            grep -E '^(RESULT|  note)' host-rig.log || echo "no verdicts printed"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Upload the logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -165,6 +239,7 @@ jobs:
             pluginval.log
             host-rig.log
             host-report.json
+            formats-build.log
           if-no-files-found: ignore
 
   # -------------------------------------------------------------------------------------
