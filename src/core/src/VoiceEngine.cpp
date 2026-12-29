@@ -185,9 +185,16 @@ void VoiceEngine::noteOn(std::uint8_t note, std::uint8_t velocity) noexcept {
             const LayerProgram* program = bank.layerProgram(sel->firstLayer + li);
             if (program != nullptr && !program->valid) program = nullptr;
 
+            // Velocity reaches the amplifier through the preset's own cord when the preset has
+            // one; see `LayerProgram::modulatesAmpVolume`. Applying it here as well would square
+            // it.
+            const float voiceGain = (program != nullptr && program->modulatesAmpVolume)
+                                        ? kVoiceHeadroom
+                                        : gain;
+
             int voice = allocateVoice();
             if (voice >= 0) {
-                startVoice(voice, zone.sample, zone.rootKey, note, velocity, gain, program);
+                startVoice(voice, zone.sample, zone.rootKey, note, velocity, voiceGain, program);
             } else {
                 voice = chooseVictim();
                 if (pending_[voice].valid) ++dropped_;
@@ -200,7 +207,7 @@ void VoiceEngine::noteOn(std::uint8_t note, std::uint8_t velocity) noexcept {
                 p.rootKey  = zone.rootKey;
                 p.note     = note;
                 p.velocity = velocity;
-                p.gain     = gain;
+                p.gain     = voiceGain;
                 p.program  = program;
                 p.valid    = true;
             }

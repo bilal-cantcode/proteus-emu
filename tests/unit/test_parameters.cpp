@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "proteus/ArpPattern.h"
+#include "proteus/ModMatrix.h"
 #include "proteus/ParameterIds.h"
 
 using namespace proteus;
@@ -167,10 +168,45 @@ TEST_CASE("filter Q is latched at note-on and Freq is not", "[parameters][filter
 
 TEST_CASE("the modulation destination marked note-on is the one the manual marks", "[parameters]")
 {
+    // The names are now the manual's own PatchCord-screen abbreviations rather than our prose, so
+    // the destination reads "FiltRes" and not "Filter Res (note-on)". The note-on fact therefore
+    // has to come from the engine instead of from the string -- which is better, because the UI
+    // reads it from there too and the two can no longer disagree.
     REQUIRE(p::kModDestFilterRes < static_cast<int>(p::kNumModDests));
     const std::string dest = p::kModDests[p::kModDestFilterRes];
-    REQUIRE(dest.find("Filter Res") != std::string::npos);
-    REQUIRE(dest.find("note-on") != std::string::npos);
+    REQUIRE(dest == "FiltRes");
+    REQUIRE(proteus::isLatchedDest(
+        static_cast<proteus::ModDest>(p::kModDestFilterRes)));
+    REQUIRE(proteus::modDestName(proteus::ModDest::FilterRes) == dest);
+}
+
+TEST_CASE("the contract's choice lists are the engine's own enumerations", "[parameters]")
+{
+    // The choice index IS the enumerator. If these ever drift, a cord the player patches points
+    // at a different destination from the one the UI shows them, which is the kind of bug that
+    // reads as "the emulation is off" rather than as a bug.
+    REQUIRE(p::kNumModSources == proteus::kNumModSources);
+    REQUIRE(p::kNumModDests == proteus::kNumModDests);
+
+    for (std::size_t i = 0; i < p::kNumModSources; ++i) {
+        INFO("source index " << i);
+        REQUIRE(std::string(p::kModSources[i])
+                == proteus::modSourceName(static_cast<proteus::ModSource>(i)));
+    }
+    for (std::size_t i = 0; i < p::kNumModDests; ++i) {
+        INFO("destination index " << i);
+        REQUIRE(std::string(p::kModDests[i])
+                == proteus::modDestName(static_cast<proteus::ModDest>(i)));
+    }
+
+    // The cord parameters' choice ranges have to cover the whole list, or the last sources and
+    // destinations are unselectable.
+    const auto* src = p::findSpec(p::kCordSpecs, p::kNumCordSpecs, "cord", "source");
+    const auto* dst = p::findSpec(p::kCordSpecs, p::kNumCordSpecs, "cord", "dest");
+    REQUIRE(src != nullptr);
+    REQUIRE(dst != nullptr);
+    REQUIRE(src->maxValue == static_cast<float>(p::kNumModSources - 1));
+    REQUIRE(dst->maxValue == static_cast<float>(p::kNumModDests - 1));
 }
 
 TEST_CASE("defaults sit inside their ranges", "[parameters]")
@@ -312,14 +348,20 @@ TEST_CASE("macro CC defaults are legal CC numbers", "[parameters]")
 TEST_CASE("every macro appears as a modulation source", "[parameters]")
 {
     // A macro has no destination of its own: it is routed in the matrix. If the source list did
-    // not name all six, two of the knobs would be unroutable and therefore dead.
-    for (int i = 1; i <= p::kNumMacros; ++i) {
-        const std::string wanted = "RT Knob " + std::to_string(i);
-        bool found = false;
-        for (std::size_t j = 0; j < p::kNumModSources; ++j)
-            if (wanted == p::kModSources[j]) { found = true; break; }
-        INFO("looking for: " << wanted);
-        REQUIRE(found);
+    // not name them all, some of the knobs would be unroutable and therefore dead.
+    //
+    // The names are the hardware's: the XL-7 manual says its sixteen real-time knobs are "shown
+    // in the PatchCord menu as MIDI A through MIDI P", and a preset carries sixteen controller
+    // labels and sixteen initial amounts to match. So macro *n* is MIDI A + n, and there is room
+    // for ten more macros than the plugin currently has.
+    REQUIRE(p::kNumMacros <= proteus::kNumRealtimeControllers);
+    for (int i = 0; i < p::kNumMacros; ++i) {
+        const auto source = proteus::realtimeControllerSource(i);
+        INFO("macro " << (i + 1) << " -> " << proteus::modSourceName(source));
+        REQUIRE(source != proteus::ModSource::Off);
+        const auto index = static_cast<std::size_t>(source);
+        REQUIRE(index < p::kNumModSources);
+        REQUIRE(std::string(p::kModSources[index]) == proteus::modSourceName(source));
     }
 }
 

@@ -491,14 +491,31 @@ inline constexpr float kFilterFreqSpanAtFullScale = 1.0f;
 /// at note-on.
 inline constexpr float kFilterResSpanAtFullScale = 1.0f;
 
-/// Amp Volume modulation is in dB, and 96 dB is not arbitrary: the layer's own volume range is
-/// exactly [-96, +10] dB (measured over all 104,329 layers, and the manual says "-96 dB to
-/// +10 dB"), so -96 dB is the hardware's silence. That makes the corpus's commonest routing come
-/// out right without a special case: `Vel <` into `AmpVol` at +100 reads -1 at zero velocity,
-/// which is -96 dB, which is silent, and 0 at full velocity, which leaves the layer's volume
-/// alone. INFERRED that the summing is in dB rather than in linear gain; the manual does not say,
-/// and this is the reading in which the documented standard routing behaves as documented.
-inline constexpr float kAmpVolumeDbAtFullScale = 96.0f;
+/// Amp Volume modulation is a LINEAR GAIN OFFSET, not a decibel offset: the modulated gain is
+/// `1 + sum`, clamped. The manual does not state which, and the two readings are far apart, so
+/// here is the argument for this one.
+///
+/// The manual's worked example is "if the Amplifier Volume were set to +3 dB and you patched
+/// Vel < to AmpVol, the volume would be at +3 dB only when maximum key velocity were applied.
+/// Lower key velocities would scale back the volume" — "scale back" being the language of a
+/// multiply. Taking it linearly, `Vel <` into `AmpVol` at +100 — which is the corpus's single
+/// commonest routing, at exactly that amount — works out as a gain of `1 + (v/127 - 1)`, i.e.
+/// exactly `v/127`: the ordinary velocity-to-amplitude law every sampler uses, arrived at from the
+/// manual's own polarity table rather than assumed.
+///
+/// Read as decibels instead, with the layer volume range's own 96 dB as full scale, the same
+/// standard routing puts a velocity-100 note 20 dB below a velocity-127 one. That is far outside
+/// what any instrument does with its default velocity response, which is the evidence that the
+/// decibel reading is the wrong one.
+///
+/// Both readings agree on the ends, which is why only the middle of the curve distinguishes them:
+/// a sum of -1 is silence either way (-96 dB is the layer volume range's floor, and a gain of 0 is
+/// silence), and a sum of 0 leaves the layer's own volume alone.
+inline constexpr float kAmpVolumeGainOffsetAtFullScale = 1.0f;
+
+/// The gain ceiling for a destination that sums above zero. +10 dB is the layer volume
+/// parameter's own maximum, measured as exactly the top of [-96, +10] across all 104,329 layers.
+inline constexpr float kAmpVolumeGainCeiling = 3.16227766f;   // +10 dB
 
 /// Pan is -64..+63 on the panel ("64L to 0 and 0 to 63R"), so a full-scale cord is the full
 /// sweep.

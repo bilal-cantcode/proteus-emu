@@ -221,6 +221,11 @@ private:
     /// default envelope is read by noteOn() on this same thread, so writing it here is ordered
     /// against every reader and is not a race. Doing it from the message thread would be.
     void latchParameters() noexcept;
+
+    /// Converts a version 1 APVTS tree in place, per ADR 0003. Message thread only; see the
+    /// comment on the definition for what moved and why loading it raw would be worse than
+    /// failing.
+    static void migrateStateToV2(juce::ValueTree& params);
     /// Master volume as a linear gain. Reads one atomic; safe from any thread.
     [[nodiscard]] float currentMasterGain() const noexcept;
     /// The voice-limit parameter, for the UI readout. Reads one atomic; safe from any thread.

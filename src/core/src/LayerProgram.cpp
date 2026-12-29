@@ -115,6 +115,10 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
 
     // ---- modulation ---------------------------------------------------------------------------
     compileCords(in, out.cords);
+    for (std::size_t i = 0; i < out.cords.count; ++i)
+        if (out.cords.cord[i].source != ModSource::Off
+            && out.cords.cord[i].dest == ModDest::AmpVolume)
+            out.modulatesAmpVolume = true;
 
     out.valid = true;
 }

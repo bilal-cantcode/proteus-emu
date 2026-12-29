@@ -257,12 +257,22 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     const float savedQ    = filterQ01_;
     const float savedFreq = filterFreq01_;
 
-    // ADR 0003 part 1: the stored type code is carried, not reinterpreted. `filterTypeForCode`
-    // answers a model index of 0 for every code but bypass, so until the mapping is closed against
-    // a unit a preset's layer plays unfiltered rather than through a guessed filter. That is the
-    // conservative failure and it is deliberate.
+    // ADR 0003 part 1: the stored type code is carried, not reinterpreted.
+    //
+    // THREE CASES, AND THE MIDDLE ONE IS THE INTERESTING ONE.
+    //   * The bypass code is settled (51,648 of 104,329 layers), so the layer plays unfiltered.
+    //   * A code whose model is known selects it. No code is, yet.
+    //   * A code whose model is UNKNOWN leaves the engine's current filter type alone, which is
+    //     whatever the player has selected on the filter page. It does not force bypass. Forcing
+    //     bypass would take the filter away from half the library AND make the player's own
+    //     filter control do nothing on a loaded preset, which is a worse answer than "we do not
+    //     know which of the fifty this is, so your selection stands". The preset's Freq and Q
+    //     apply either way, and both of those are PROVEN.
     const FilterTypeInfo type = filterTypeForCode(program->filterTypeCode);
-    filterType_   = type.modelIndex;
+    if (type.bypass) filterType_ = 0;
+    else if (type.known) filterType_ = type.modelIndex;
+    // else: leave filterType_ as the engine set it.
+
     filterQ01_    = program->filterQ01;
     filterFreq01_ = program->filterFreq01;
 
@@ -623,7 +633,8 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         const float panMod = mod_.value(l, ModDest::AmpPan);
         float gain = baseGain_[l];
         if (volMod != 0.0f)
-            gain *= dbToGain(clampf(volMod * modscale::kAmpVolumeDbAtFullScale, -96.0f, 10.0f));
+            gain *= clampf(1.0f + volMod * modscale::kAmpVolumeGainOffsetAtFullScale,
+                           0.0f, modscale::kAmpVolumeGainCeiling);
         const float pan = basePan_[l] + panMod * modscale::kAmpPanUnitsAtFullScale;
         if (pan != 0.0f) {
             float pl = 1.0f, pr = 1.0f;

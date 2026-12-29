@@ -66,6 +66,20 @@ struct LayerProgram {
     // --- modulation ------------------------------------------------------------------------------
     LayerCords cords{};
 
+    /// True when at least one of this layer's cords reaches Amp Volume.
+    ///
+    /// WHY THE ENGINE NEEDS TO KNOW. Velocity reaching the amplifier is a CORD on this hardware,
+    /// not a permanent routing — the manual names only three permanent ones (volume envelope to
+    /// amplifier, pitch wheel to pitch, key to pitch) and velocity is not among them. The engine
+    /// has always scaled a new voice's gain by `velocity / 127` as a stand-in for that cord. Now
+    /// that the cord itself plays, applying both would square the velocity term and a mezzo-forte
+    /// note would come out at 62% of where it belongs.
+    ///
+    /// So: a layer that routes its own Amp Volume gets velocity through the matrix and the engine
+    /// contributes headroom only; a layer that does not keeps the stand-in, which is what makes a
+    /// bank whose cords did not resolve still respond to how hard the player hits the keys.
+    bool modulatesAmpVolume{false};
+
     /// False when the layer carries no usable amplitude envelope, in which case the voice uses
     /// the engine's fallback envelope instead of this one.
     ///
