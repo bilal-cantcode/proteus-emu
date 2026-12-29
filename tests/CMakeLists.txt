@@ -108,10 +108,13 @@ set_tests_properties("nested LIST chunks at depth 1000 do not crash the reader"
 #
 # When the recursion is capped, --find-limit finds no boundary, exits 0, WILL_FAIL turns that
 # into a failure, and that is the signal to delete this entry.
-add_test(NAME "KNOWN DEFECT: nested LIST chunks overflow the stack at some depth"
+# FIXED: the recursion is now capped, so --find-limit finds no crashing depth and exits 0.
+# The WILL_FAIL inversion is retired and the probe stays as an ordinary gate: if nesting ever
+# becomes unbounded again it will find a boundary, exit non-zero, and fail here.
+add_test(NAME "nested LIST chunks do not overflow the stack at any depth"
          COMMAND proteus_nesting_probe --find-limit)
-set_tests_properties("KNOWN DEFECT: nested LIST chunks overflow the stack at some depth"
-                     PROPERTIES WILL_FAIL TRUE TIMEOUT 300 LABELS "malformed;known-defect")
+set_tests_properties("nested LIST chunks do not overflow the stack at any depth"
+                     PROPERTIES TIMEOUT 300 LABELS "malformed")
 
 # "Is the FIRST note of the process real-time clean?" needs its own process: one-time lazy
 # initialisation is paid once, so inside a shared test binary whichever case runs first hides it.
@@ -136,17 +139,13 @@ target_compile_options(proteus_first_note_probe PRIVATE
 #
 # Measured, not assumed: CI showed macOS dirty and both Linux jobs clean with the guard
 # confirmed observable on each, which is the probe's own self-check talking.
-if(APPLE)
-    add_test(NAME "KNOWN DEFECT: the first noteOn of a process takes a lock"
-             COMMAND proteus_first_note_probe --expect-defect)
-    set_tests_properties("KNOWN DEFECT: the first noteOn of a process takes a lock"
-                         PROPERTIES TIMEOUT 120 LABELS "rt;known-defect")
-else()
-    add_test(NAME "the first noteOn of a process is real-time clean"
-             COMMAND proteus_first_note_probe)
-    set_tests_properties("the first noteOn of a process is real-time clean"
-                         PROPERTIES TIMEOUT 120 LABELS "rt")
-endif()
+# FIXED on every platform. The probe self-checks that lazy-static initialisation is observable
+# here before it reports clean, so a pass means "measured and clean", never "could not measure".
+# One gate now, no platform split and no --expect-defect inversion.
+add_test(NAME "the first noteOn of a process is real-time clean"
+         COMMAND proteus_first_note_probe)
+set_tests_properties("the first noteOn of a process is real-time clean"
+                     PROPERTIES TIMEOUT 120 LABELS "rt")
 
 add_executable(proteus_soak_probe "${CMAKE_CURRENT_SOURCE_DIR}/probes/soak_probe.cpp")
 target_link_libraries(proteus_soak_probe PRIVATE proteus_qa_support)
