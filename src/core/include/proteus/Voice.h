@@ -19,8 +19,34 @@
 //           Branch-free and vectorises across lanes.
 // The voice filter drops in between the two passes with no change to either, which
 // is the point: ZPlaneVoiceFilter<Lanes>::process() already takes exactly the
-// lane-pointer block that pass 1 produces. The filter is bypassed in this pass
-// (see docs/02 and the brief) but the seam is where it belongs.
+// lane-pointer block that pass 1 produces.
+//
+// THE FILTER IS NOW IN THE PATH. It runs between the two passes, in place, on the
+// pointer block, at chunk granularity — kChunk is 32 and so is
+// ZPlaneVoiceFilter::kControlBlock, so one chunk is exactly one control block and
+// there is no second scratch buffer anywhere.
+//
+// ORDER: sample -> filter -> amplitude envelope, which is the hardware's order
+// (filter, then DCA) and not an arbitrary one. It also means a lane that retires
+// cannot leave a resonant tail ringing after the envelope has closed, because the
+// envelope gates the filter's OUTPUT.
+//
+// TWO FILTER BANKS, L AND R, and only the one that is needed runs. A stereo sample
+// plays in one lane here, so its two channels need two independent filter states;
+// the hardware instead spends two voices on a stereo sample and gives each its own
+// filter. The right-hand bank is therefore configured identically to the left and
+// processed only while some lane in the group is actually stereo. A mono lane's
+// right channel is a copy of its filtered left channel, never the right bank's
+// output, so a mono voice can never hear the right bank's state at all and the cost
+// of stereo is paid only by groups that contain a stereo voice.
+//
+// WHAT "NO FILTER" MEANS. Model index 0 is not a placeholder: it is a real,
+// bit-exact bypass, and roughly half of the factory presets store the hardware's
+// bypass code (ADR 0003). A bypassed lane's buffers are not handed to the filter at
+// all — its pointer in the block is swapped for a scratch buffer — so its output is
+// bit-for-bit what it was before the filter existed, even when it shares a group
+// with three filtered lanes. A group nobody has configured is in this state, which
+// is why wiring the filter changed no existing measurement.
 //
 // INTERPOLATION: cubic Hermite, 4-point, as docs/02-dsp-spec.md requires ("linear is
 // audibly wrong on transposed one-shots"). Catmull-Rom tangents, Horner form:
@@ -60,6 +86,7 @@
 
 #include "proteus/Envelope.h"
 #include "proteus/SamplePool.h"
+#include "proteus/ZPlaneFilter.h"
 
 namespace proteus {
 
@@ -99,6 +126,32 @@ public:
     void start(int lane, const SampleRef* sample, std::uint8_t rootKey,
                std::uint8_t note, float velocityGain, const EnvShape& env) noexcept;
 
+    // --- the voice filter ---------------------------------------------------
+    //
+    // MODEL AND Q ARE LATCHED AT NOTE-ON; FREQ IS THE ONLY LIVE AXIS. That split is
+    // the hardware's (docs/05: "The Q parameter can be modulated only at note-on
+    // time"), and ZPlaneVoiceFilter enforces it structurally by having no setQ() at
+    // all — Q is an argument to its noteOn(). So setFilterType() and setFilterQ01()
+    // set what the NEXT note-on on a lane will latch and never touch a sounding
+    // voice, while setFilterFreq01() moves every lane immediately.
+    //
+    // `modelIndex` is 1..kNumFilterTypes, numbered as docs/07 numbers them, which is
+    // also the order of the filter-type parameter's own choice list. 0 is no filter.
+    //
+    // Freq is routed PER BLOCK, not per sample: the filter recomputes coefficients
+    // once per 32-sample control block and ramps (g, k) between boundaries, so a
+    // per-sample Freq would be thrown away. Call this once per render block.
+
+    void setFilterType(int modelIndex) noexcept;   ///< latched at the next note-on
+    void setFilterQ01(float q01) noexcept;         ///< latched at the next note-on
+    void setFilterFreq01(float freq01) noexcept;   ///< live, every lane, per block
+
+    int   filterType() const noexcept { return filterType_; }
+    float filterQ01() const noexcept { return filterQ01_; }
+    float filterFreq01() const noexcept { return filterFreq01_; }
+    /// The model `lane` latched when it started. 0 == this voice is unfiltered.
+    int   laneFilterType(int lane) const noexcept { return laneModel_[lane]; }
+
     void release(int lane) noexcept;                   ///< key-up
     void fadeOut(int lane, float seconds) noexcept;    ///< voice stealing
     void kill(int lane) noexcept;                      ///< panic: silence now
@@ -115,9 +168,22 @@ public:
     // --- diagnostics, not on the audio path ---
     std::uint64_t phase(int lane) const noexcept { return phase_[lane]; }
     std::uint32_t loopWraps(int lane) const noexcept { return wraps_[lane]; }
+    /// Chunks in which the filter handed back a non-finite sample, and the lane was
+    /// silenced for that chunk and its filter reinitialised. Expected to be zero
+    /// forever; it exists so "never" is a number somebody can read rather than a
+    /// claim. docs/11 grades a NaN in the audio path with a crash.
+    unsigned long long filterFaults() const noexcept { return filterFaults_; }
+    void clearFilterFaults() noexcept { filterFaults_ = 0; }
 
 private:
     void renderChunk(int len) noexcept;
+    /// Runs the filter over the chunk pass 1 just produced. Returns with srcL_/srcR_
+    /// holding the filtered block for every filtered lane and the untouched block for
+    /// every bypassed one.
+    void filterChunk(int len) noexcept;
+    /// Non-finite sweep over the whole chunk, every filtered lane. A lane that fails
+    /// is zeroed for the chunk and its filter state reinitialised.
+    void guardFinite(int len) noexcept;
     void fillLane(int lane, int len) noexcept;
     /// Maps a tap index onto a real frame, wrapping through the loop. Returns the
     /// frame to read; always inside [0, frames).
@@ -146,11 +212,36 @@ private:
     bool  silent_[Lanes]{};      ///< live voice, no sample: envelope only
     bool  ended_[Lanes]{};       ///< one-shot has passed its last frame
 
+    // --- the voice filter, structure of arrays like everything else ---------
+    //
+    // Two banks, left and right. Both are configured identically at note-on, so a
+    // lane's two channels sit on the same coefficients and differ only in state,
+    // which is what two channels of one sample need.
+    ZPlaneVoiceFilter<Lanes> filtL_{};
+    ZPlaneVoiceFilter<Lanes> filtR_{};
+
+    int   filterType_   = 0;      ///< what the next note-on latches; 0 == no filter
+    float filterQ01_    = 0.0f;   ///< ditto
+    float filterFreq01_ = 1.0f;   ///< live; 1.0 == wide open, the parameter's default
+    int   laneModel_[Lanes]{};    ///< what each lane actually latched
+    unsigned long long filterFaults_ = 0;
+
     // --- chunk scratch. Fixed size, lives in the object, never allocated. ---
     float envBuf_[Lanes][kChunk]{};
     float srcL_[Lanes][kChunk]{};
     float srcR_[Lanes][kChunk]{};
+    /// Where a BYPASSED lane's pointer in the filter block points instead of at its
+    /// real buffer. The filter still runs over every lane — it is one SIMD bank and
+    /// there is no per-lane skip, nor should there be — so a bypassed lane has to be
+    /// given somewhere harmless to be written. Zeroed before each use, so nothing
+    /// a bypassed lane sees can feed back into itself across chunks.
+    float bypass_[Lanes][kChunk]{};
     float* envPtr_[Lanes]{};
+    /// The lane-pointer block handed to the filter: per lane, either that lane's own
+    /// srcL_/srcR_ or, for a bypassed lane, bypass_. Rebuilt per chunk, which is 4
+    /// pointer stores against 32 samples of 12-pole filtering.
+    float* filtPtrL_[Lanes]{};
+    float* filtPtrR_[Lanes]{};
 };
 
 extern template class VoiceGroup<1>;

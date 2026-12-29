@@ -71,6 +71,120 @@ Cheapest first test: hand-design three models, render the manual's own suggested
 them, and A/B against any recording of the hardware. An afternoon, and it tells you whether
 hand-design lands within 6 dB or 20.
 
+## Where the measurement actually stands
+
+Written after building the rig in `tools/sweep/`. Short version: **Proteus VX
+runs on this Mac and renders audio headlessly, which nobody expected; the rig
+that measures it is built and verified; and the thing now in the way is not Wine
+but getting a bank of measurement presets into the plugin.**
+
+### Proteus VX runs under Wine on Apple Silicon
+
+The estimate before trying was about a one-in-three chance, resting on the
+assumption that Apple Silicon cannot execute 32-bit x86 at all. **That assumption
+was wrong.** Rosetta 2 cannot run 32-bit *Mac* applications, because macOS has
+shipped no 32-bit system libraries since Catalina, but it does translate 32-bit
+x86 instructions. Wine does not need those libraries, so a 32-bit Windows
+application is a different and much easier case.
+
+What works, verified:
+
+- Wine Staging 11.23 (x86_64 build, under Rosetta) runs a 32-bit Windows binary.
+- `ProteusVX.dll` loads and instantiates: *Proteus VX VSTi*, Creative
+  Professional, VST 2.2, a synth with 0 inputs and 2 outputs, **256 parameters**
+  (16 MIDI channels x the Proteus 16 real-time controllers, "Ctrl A".."Ctrl P"),
+  1 program, and program-chunk support (a 2867-byte state blob).
+- It accepts MIDI, processes blocks and renders to WAV through our own headless
+  host with no audio device, no window and no GUI anywhere.
+
+**The InstallShield installer was never needed.** `Bin.cab` inside the download is
+an ordinary Microsoft cabinet, so `cabextract` lifts `ProteusVX.dll`,
+`ProteusVX.exe` and the bundled *Proteus X Composer* bank straight out of it. That
+sidesteps the 2006 InstallShield package and Creative's registration components
+entirely — the exact thing the plan expected to fail on.
+
+### The VST plugin is the headless path; the standalone is not
+
+This question was worth settling early and the answer is clear. The **VST2 plugin
+driven by our own host is fully scriptable**: parameters and MIDI on the command
+line, WAV out, no GUI. The **standalone is not** a viable offline path, and under
+Wine it does not currently start at all — it wants a COM class the installer
+would have registered, it tries to allocate about 2.2 GB (a sample-streaming
+buffer sized from registry settings that do not exist in an un-installed prefix),
+and it looks for `Library.mdb`, an Access catalogue needing ODBC/Jet that Wine has
+no driver for. None of that blocks the plugin, which reads none of it.
+
+### What is actually blocking a measurement
+
+The filter *type* is not a VST parameter. Those 256 parameters are the 16
+real-time controller knobs per channel, nothing more. A Proteus filter type lives
+in the **preset**, so measuring 18 types means 18 presets that differ only in
+filter type, over a known sample, with controllers routed to Filter Freq and
+Filter Res. Three ways to get them, and none is free:
+
+1. **Load the bundled bank and use its presets.** The plugin has no registry
+   setting naming a startup bank and its state chunk holds only the 16-part multi
+   setup, so a bank gets in through the plugin's own editor window — i.e. a GUI,
+   once. Afterwards `--dump-chunk` / `--chunk` should make every later render
+   headless again. This is the cheapest route and the one to try next. It needs
+   somebody at the machine with the screen, which is why this session stopped
+   here rather than guessing.
+2. **Author a measurement bank.** Ideal — one bank, 50 presets, a known
+   excitation, controllers wired to Freq and Q — and out of reach today: it needs
+   an `.exb` *writer*, and the preset parser does not exist yet (`docs/07` still
+   lists computing filter usage across the 11,904 presets as future work). Worth
+   revisiting once that parser lands, because it would make the whole measurement
+   a single unattended run.
+3. **Cloud Windows.** Still viable and now clearly a fallback rather than the
+   plan. It would need: a Windows instance, the installer run properly (which
+   fixes COM registration, the registry defaults and `Library.mdb` in one go),
+   then the same `tools/sweep` rig unchanged — the host is a plain Win32 binary
+   and does not care that it is not under Wine. Offline rendering to WAV means
+   there is no audio-routing problem at all.
+
+### The rig is built and verified
+
+`tools/sweep/` is complete: a headless 32-bit VST2 host, the ratio-based
+analysis, the frame fitter, and JSON output in exactly the shape `FilterModel.h`
+loads.
+
+It is verified rather than merely written. `tools/sweep/host/refplug.c` is a
+reference VST2 plugin whose filter coefficients are written down in
+`refplug_truth.json`, and `verify_rig.py` points the entire chain at it — Wine,
+the host, MIDI, CC handling, the offline render, the ratio method, the fitter —
+and checks the answer comes back. It does: **0.08 dB and 0.02 dB RMS** for the two
+frames, section centre frequencies inside **0.2%**, Q inside **5%**. So the rig is
+not the limiting factor on accuracy; whatever we eventually measure will be
+limited by the measurement conditions, not the maths.
+
+Three things that building it taught, all of which would have quietly corrupted
+real measurements:
+
+- **One note is not enough.** A sampled tone excites only its harmonics, spaced
+  f0 apart, and a resonance narrower than that spacing falls between them and is
+  not measured. Rendering several notes per setting interleaves their combs:
+  usable band coverage went from 55% to 88% and the fit error dropped about
+  fourfold. The REZ and VOW types — narrow peaks, exactly the tier-C ones that
+  need measuring — are the ones this matters most for.
+- **A narrow dynamic-range gate throws away the band.** Discarding bins more than
+  20 dB below the reference peak sounds conservative and is ruinous: a sampled
+  tone's harmonics fall away steeply, and the gate left the fitter a handful of
+  bins near the fundamental. It is 60 dB now, which only has to clear the
+  numerical floor of a float render.
+- **A section's `gain` is not identifiable on its own.** `gain` multiplies the
+  output mix, so (gain 2, mBP 0.5) and (gain 1, mBP 1) are the same filter.
+  Comparing gains reported an 81% error for a fit that was correct to 0.08 dB.
+  Compare responses, not parameters — and when QA reads `fitErrorDb`, read
+  `bandCoverage` next to it, because a good fit over poor coverage means the
+  fitter interpolated across a gap.
+
+One correction to the plan's framing, worth recording: the reference render
+cannot be frame A. Dividing frame B by frame A gives only their ratio and leaves
+both unknown. The reference has to be a filter whose response we can compute — one
+of the 13 tier-A conventional types, wide open — whose known response is then
+added back. Get that wrong and every fitted frame is wrong by that filter's
+response, so the config states it and each output file records it.
+
 ## Sources
 Zavalishin, *The Art of VA Filter Design* (TPT SVF op counts and stability proof, normalised
 bandpass, saturation placement, cascading identical filters). ARM Cortex-A72 Software Optimization

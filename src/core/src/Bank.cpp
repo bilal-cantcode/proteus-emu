@@ -25,9 +25,24 @@ constexpr std::size_t kEtwMinBytes = 8;
 ///
 /// `onFound(childrenBegin, childrenEnd)` is called for each match. Returns false, with
 /// `error` set, if any stream in the subtree is malformed.
+///
+/// `depth` is not a tidiness limit, it is a safety one. Bank files come from outside and are
+/// not ours; this function descends into every LIST it meets, so a file whose LISTs nest
+/// arbitrarily deep recursed until the stack ran out and KILLED THE PROCESS. Measured at
+/// 220 KB of input, but on a 512 KB worker stack a ~13 KB file is enough, which puts it within
+/// reach of a malformed download rather than only of malice. docs/11 requires a clean rejection
+/// that leaves the previously loaded bank intact, so exceeding the limit is an ordinary parse
+/// error. Real banks nest about four deep; 64 is far beyond anything legitimate.
+constexpr int kMaxListDepth = 64;
+
 template <typename Fn>
 bool forEachList(const ByteView& view, std::size_t begin, std::size_t end, FourCC wantType,
-                 const std::string& what, Fn&& onFound, std::string& error) {
+                 const std::string& what, Fn&& onFound, std::string& error, int depth = 0) {
+    if (depth > kMaxListDepth) {
+        error = what + ": LIST nesting deeper than " + decimal(kMaxListDepth)
+              + "; refusing to descend further";
+        return false;
+    }
     ChunkWalker walker(view, begin, end);
     Chunk chunk{};
     while (walker.next(chunk)) {
@@ -48,7 +63,7 @@ bool forEachList(const ByteView& view, std::size_t begin, std::size_t end, FourC
         if (listType == wantType) {
             if (!onFound(childrenBegin, chunk.end())) return false;
         } else if (!forEachList(view, childrenBegin, chunk.end(), wantType, what,
-                                onFound, error)) {
+                                onFound, error, depth + 1)) {
             return false;
         }
     }

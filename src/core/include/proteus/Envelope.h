@@ -190,4 +190,9 @@ extern template class EnvelopeBank<4>;
 using Envelope     = EnvelopeBank<1>;
 using EnvelopeQuad = EnvelopeBank<4>;
 
+/// True when the written-out curve-span constant still matches 1 - e^-kEnvCurve.
+/// Exists because that constant cannot be constexpr-computed and must not be a lazy static:
+/// a function-local static takes a lock on first use, on the audio thread, on the first note.
+bool envelopeCurveSpanIsExact() noexcept;
+
 }  // namespace proteus

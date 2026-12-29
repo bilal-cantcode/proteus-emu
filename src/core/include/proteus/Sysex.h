@@ -141,7 +141,13 @@ struct PresetRecord {
     char          name[kPresetNameChars + 1];  // NUL-terminated; non-printable bytes sanitised
     char          category[4];                 // name[0..2] + NUL, when name[3] == ':'
     std::uint16_t presetNumber;
+    /// Frame 0's device id, which is what a caller normally wants.
     std::uint8_t  deviceId;
+    /// Every frame's device id, because they are not required to agree and real files exist
+    /// where they do not. Storing only one made encodePreset write frame 0's id to all eight,
+    /// which silently broke the byte-for-byte round-trip this file promises. Found by fuzzing,
+    /// not by inspection.
+    std::uint8_t  frameDeviceId[kPresetFrameCount];
     std::uint8_t  hasCategory;
     // Raw, exactly as it came off the wire. Offsets 0..15 are the name; 16..1508 are undecoded.
     std::uint8_t  payload[kPresetPayloadBytes];

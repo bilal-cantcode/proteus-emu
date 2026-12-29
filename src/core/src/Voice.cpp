@@ -28,8 +28,13 @@ template <int Lanes>
 void VoiceGroup<Lanes>::prepare(double sampleRate) noexcept {
     sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
     env_.prepare(sampleRate_);
+    filtL_.prepare(sampleRate_);
+    filtR_.prepare(sampleRate_);
     for (int l = 0; l < Lanes; ++l) envPtr_[l] = envBuf_[l];
     reset();
+    // The filter's own prepare() parks every lane mid-range; push the group's Freq so
+    // the two agree before a note is ever started.
+    setFilterFreq01(filterFreq01_);
 }
 
 template <int Lanes>
@@ -37,6 +42,35 @@ void VoiceGroup<Lanes>::reset() noexcept {
     for (int l = 0; l < Lanes; ++l) {
         envPtr_[l] = envBuf_[l];
         kill(l);
+    }
+    filtL_.reset();
+    filtR_.reset();
+    filterFaults_ = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Filter parameters. Model and Q are stored and latched by the next note-on; Freq
+// goes straight through to both banks for every lane.
+// ---------------------------------------------------------------------------
+template <int Lanes>
+void VoiceGroup<Lanes>::setFilterType(int modelIndex) noexcept {
+    filterType_ = (modelIndex < 0 || modelIndex > kNumFilterTypes) ? 0 : modelIndex;
+}
+
+template <int Lanes>
+void VoiceGroup<Lanes>::setFilterQ01(float q01) noexcept {
+    if (!(q01 > 0.0f)) q01 = 0.0f;              // also catches NaN
+    filterQ01_ = q01 > 1.0f ? 1.0f : q01;
+}
+
+template <int Lanes>
+void VoiceGroup<Lanes>::setFilterFreq01(float freq01) noexcept {
+    if (!(freq01 > 0.0f)) freq01 = 0.0f;        // also catches NaN
+    if (freq01 > 1.0f) freq01 = 1.0f;
+    filterFreq01_ = freq01;
+    for (int l = 0; l < Lanes; ++l) {
+        filtL_.setFreq01(l, freq01);
+        filtR_.setFreq01(l, freq01);
     }
 }
 
@@ -57,6 +91,14 @@ void VoiceGroup<Lanes>::retire(int lane) noexcept {
     inc_[lane]     = 0;
     gainL_[lane]   = 0.0f;
     gainR_[lane]   = 0.0f;
+
+    // The lane leaves the filter as well. Its states are zeroed so a reused lane can
+    // never start inside another note's resonance, and laneModel_ going to 0 is what
+    // takes it out of the filter block, so a group with no live filtered voice does
+    // no filter work at all.
+    laneModel_[lane] = 0;
+    filtL_.resetLane(lane);
+    filtR_.resetLane(lane);
 }
 
 template <int Lanes>
@@ -73,6 +115,17 @@ void VoiceGroup<Lanes>::start(int lane, const SampleRef* sample, std::uint8_t ro
     retire(lane);
     wraps_[lane] = 0;
     active_[lane] = true;
+
+    // THE FILTER LATCHES HERE. Model, Q and the Freq the voice starts from are fixed
+    // for this note; only Freq moves afterwards. Both banks get the same call, so the
+    // two channels of a stereo sample sit on identical coefficients. A silent or
+    // malformed lane latches too: it is a live voice, and if the type changes while
+    // it is held, it must still be playing the type it started with.
+    laneModel_[lane] = filterType_;
+    if (filterType_ > 0) {
+        filtL_.noteOn(lane, filterType_, filterQ01_, filterFreq01_);
+        filtR_.noteOn(lane, filterType_, filterQ01_, filterFreq01_);
+    }
 
     if (velocityGain < 0.0f) velocityGain = 0.0f;
     gainL_[lane] = velocityGain;
@@ -236,6 +289,88 @@ void VoiceGroup<Lanes>::fillLane(int lane, int len) noexcept {
 }
 
 // ---------------------------------------------------------------------------
+// The filter, between the two passes, in place, on the block pass 1 produced.
+// ---------------------------------------------------------------------------
+template <int Lanes>
+void VoiceGroup<Lanes>::filterChunk(int len) noexcept {
+    int filtered = 0;
+    bool stereoAny = false;
+
+    for (int l = 0; l < Lanes; ++l) {
+        if (laneModel_[l] > 0) {
+            filtPtrL_[l] = srcL_[l];
+            filtPtrR_[l] = srcR_[l];
+            stereoAny = stereoAny || stereo_[l];
+            ++filtered;
+        } else {
+            // Bypassed: the filter is one bank across all lanes and does not skip, so
+            // this lane is pointed at scratch and its real buffers are left exactly
+            // as pass 1 wrote them. Zeroed first so the bank sees a defined input.
+            for (int n = 0; n < len; ++n) bypass_[l][n] = 0.0f;
+            filtPtrL_[l] = bypass_[l];
+            filtPtrR_[l] = bypass_[l];
+        }
+    }
+
+    if (filtered == 0) return;
+
+    filtL_.process(filtPtrL_, filtPtrL_, len);
+
+    if (stereoAny) {
+        // Some lane in this group really is two channels. The right bank is
+        // configured identically to the left, so a stereo lane's two channels are the
+        // same filter with two states.
+        filtR_.process(filtPtrR_, filtPtrR_, len);
+    }
+
+    // A mono lane's right channel is its filtered left channel, always — never the
+    // right bank's output. Pass 1 made srcR a copy of srcL for a mono lane, and the
+    // filter has just moved srcL out from under it, so the copy is renewed here. It
+    // also means the right bank's state is invisible to every mono voice, which is
+    // what makes "only run it when some lane is stereo" safe rather than a race
+    // between a cold bank and a warm one.
+    for (int l = 0; l < Lanes; ++l) {
+        if (laneModel_[l] > 0 && !stereo_[l])
+            for (int n = 0; n < len; ++n) srcR_[l][n] = srcL_[l][n];
+    }
+
+    guardFinite(len);
+}
+
+// ---------------------------------------------------------------------------
+// Finiteness. Checked on EVERY chunk of every render, for every filtered lane, not
+// at one probe point: docs/11 grades a NaN in the audio path with a crash, because
+// that is what it sounds like. A 12-pole bank at high Q is the only thing in this
+// file that can produce one, so this runs with the filter and not without it — the
+// sample data is int16 and the envelope is bounded by construction.
+//
+// Summing |x| over the chunk and testing the sum once per lane is what makes this
+// affordable: NaN and infinity both propagate through addition, so one test catches
+// anything anywhere in the chunk for 2*kChunk adds instead of 2*kChunk branches.
+// ---------------------------------------------------------------------------
+template <int Lanes>
+void VoiceGroup<Lanes>::guardFinite(int len) noexcept {
+    for (int l = 0; l < Lanes; ++l) {
+        if (laneModel_[l] <= 0) continue;
+
+        float sum = 0.0f;
+        for (int n = 0; n < len; ++n) sum += std::fabs(srcL_[l][n]) + std::fabs(srcR_[l][n]);
+        if (std::isfinite(sum)) continue;
+
+        // Silence for this chunk and a clean filter for the next one. The note stays
+        // alive and its envelope keeps running: a dropped voice is a stuck note
+        // waiting to happen, and docs/11 grades that with a crash too.
+        ++filterFaults_;
+        for (int n = 0; n < len; ++n) { srcL_[l][n] = 0.0f; srcR_[l][n] = 0.0f; }
+        // noteOn() zeroes the lane's section states and rebuilds its coefficients from
+        // the model it latched — the same call start() makes, so nothing here is on a
+        // path the audio thread does not already take.
+        filtL_.noteOn(l, laneModel_[l], filterQ01_, filterFreq01_);
+        filtR_.noteOn(l, laneModel_[l], filterQ01_, filterFreq01_);
+    }
+}
+
+// ---------------------------------------------------------------------------
 template <int Lanes>
 void VoiceGroup<Lanes>::renderChunk(int len) noexcept {
     for (int l = 0; l < Lanes; ++l) {
@@ -246,8 +381,9 @@ void VoiceGroup<Lanes>::renderChunk(int len) noexcept {
         fillLane(l, len);
     }
 
-    // >>> The voice filter goes here: ZPlaneVoiceFilter<Lanes>::process() takes
-    //     exactly this lane-pointer block, in place. Bypassed this pass. <<<
+    // The voice filter: ZPlaneVoiceFilter<Lanes>::process() takes exactly this
+    // lane-pointer block, in place, and kChunk == its kControlBlock.
+    filterChunk(len);
 
     env_.process(envPtr_, len);
 }
@@ -255,6 +391,13 @@ void VoiceGroup<Lanes>::renderChunk(int len) noexcept {
 template <int Lanes>
 void VoiceGroup<Lanes>::addToBus(float* left, float* right, int numSamples) noexcept {
     if (!anyActive()) return;
+
+    // FTZ/DAZ for the whole render, restored on scope exit. ZPlaneVoiceFilter sets it
+    // for its own process() already; setting it here as well covers the interpolator,
+    // the envelope multiply and the bus accumulate, which is where a 12-pole tail at
+    // high Q leaves subnormals once the envelope has taken the signal far enough down.
+    // docs/11: "One denormal storm mid-set is indistinguishable from a crash."
+    ScopedFlushDenormals flush;
 
     int done = 0;
     while (done < numSamples) {

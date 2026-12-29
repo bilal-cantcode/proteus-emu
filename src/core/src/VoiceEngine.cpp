@@ -21,6 +21,30 @@ void VoiceEngine::reset() noexcept {
 }
 
 // ---------------------------------------------------------------------------
+// The voice filter. Type and Q are mirrored into every group, which latches them at
+// each note-on; Freq goes to every lane of every group now. All three are one store
+// plus a walk over 16 groups — 64 lanes of pointer-free work, called once per block.
+// ---------------------------------------------------------------------------
+
+void VoiceEngine::setFilterType(int modelIndex) noexcept {
+    filterType_ = (modelIndex < 0 || modelIndex > kNumFilterTypes) ? 0 : modelIndex;
+    for (int g = 0; g < kNumGroups; ++g) groups_[g].setFilterType(filterType_);
+}
+
+void VoiceEngine::setFilterQ01(float q01) noexcept {
+    if (!(q01 > 0.0f)) q01 = 0.0f;              // also catches NaN
+    filterQ01_ = q01 > 1.0f ? 1.0f : q01;
+    for (int g = 0; g < kNumGroups; ++g) groups_[g].setFilterQ01(filterQ01_);
+}
+
+void VoiceEngine::setFilterFreq01(float freq01) noexcept {
+    if (!(freq01 > 0.0f)) freq01 = 0.0f;        // also catches NaN
+    if (freq01 > 1.0f) freq01 = 1.0f;
+    filterFreq01_ = freq01;
+    for (int g = 0; g < kNumGroups; ++g) groups_[g].setFilterFreq01(freq01);
+}
+
+// ---------------------------------------------------------------------------
 // Loader thread
 // ---------------------------------------------------------------------------
 
@@ -228,6 +252,18 @@ int VoiceEngine::pendingVoiceCount() const noexcept {
     for (int v = 0; v < kMaxVoices; ++v)
         if (pending_[v].valid) ++n;
     return n;
+}
+
+unsigned long long VoiceEngine::filterFaultCount() const noexcept {
+    unsigned long long n = 0;
+    for (int g = 0; g < kNumGroups; ++g) n += groups_[g].filterFaults();
+    return n;
+}
+
+void VoiceEngine::clearCounters() noexcept {
+    steals_ = 0;
+    dropped_ = 0;
+    for (int g = 0; g < kNumGroups; ++g) groups_[g].clearFilterFaults();
 }
 
 }  // namespace proteus

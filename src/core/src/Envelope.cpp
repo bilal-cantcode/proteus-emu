@@ -38,12 +38,24 @@ EnvShape EnvShape::ahdsr(float attack, float hold, float decay,
 // ---------------------------------------------------------------------------
 
 namespace {
-/// 1 - e^-c, the normalisation denominator. Computed once, not per note.
-inline float curveSpan() noexcept {
-    static const float v = 1.0f - std::exp(-kEnvCurve);
-    return v;
-}
+/// 1 - e^-c, the envelope curve's normalisation denominator.
+///
+/// This MUST NOT be a function-local static. `curveSpan()` is called from the render path, and
+/// a lazily-initialised static carries a guard variable: AppleClang emits an atomic acquire and
+/// takes a lock the first time through, so the FIRST NOTE OF EVERY SESSION locked on the audio
+/// thread -- a direct violation of docs/11-live-performance.md, on the primary platform, at
+/// exactly the moment someone starts a set. GCC folds the guard away, which is why CI never saw
+/// it and why this comment exists.
+///
+/// std::exp is not constexpr, so the value is written out. `envelopeCurveSpanIsExact()` below
+/// is the guard against it drifting from kEnvCurve, and a test asserts it.
+inline constexpr float kCurveSpan = 0.981684361f;
+inline constexpr float curveSpan() noexcept { return kCurveSpan; }
 }  // namespace
+
+bool envelopeCurveSpanIsExact() noexcept {
+    return std::abs(kCurveSpan - (1.0f - std::exp(-kEnvCurve))) < 1.0e-7f;
+}
 
 template <int Lanes>
 void EnvelopeBank<Lanes>::prepare(double sampleRate) noexcept {

@@ -686,8 +686,10 @@ TEST_CASE("real .syx dumps truncated at 50% are rejected cleanly", "[malformed][
 // Known defects, pinned so they cannot be forgotten or silently fixed
 // =============================================================================================
 
-TEST_CASE("KNOWN DEFECT: a preset whose frames carry different device ids does not round-trip",
-          "[malformed][known-defect][!shouldfail]") {
+// FIXED: the round-trip now holds, so the [!shouldfail] inversion is retired and this is an
+// ordinary assertion again.
+TEST_CASE("a preset whose frames carry different device ids round-trips",
+          "[malformed]") {
     // `proteus/Sysex.h` promises of encodePreset: "Re-encodes a parsed preset to its original
     // 1615 bytes, byte-for-byte." It does not, for one class of input.
     //
