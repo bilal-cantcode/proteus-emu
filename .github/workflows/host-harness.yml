@@ -9,17 +9,23 @@ name: host harness
 #
 # WHY THIS IS ITS OWN WORKFLOW FILE
 # --------------------------------
-# It needs the plugin built, which means fetching JUCE, which is slow — so it must not sit in
-# front of the fast core matrix in ci.yml. It is also a separate file rather than more jobs in
-# ci.yml because PR #12 is in flight against the tail of that file; once that has landed, this
-# workflow's plugin build and its `plugin` job are the same build twice and should be folded
-# into one.
-# `[push, pull_request]` — what ci.yml uses — fires TWICE for a branch with an open PR, once per
-# event, with different concurrency groups, so neither cancels the other. For the fast core matrix
-# that is cheap. Here every job fetches and compiles JUCE, and running the whole thing twice at
-# once is what killed the first linux-x86_64 job on this branch: the runner ran out of memory and
-# was shut down mid-compile (exit 143). So: every pull request, and pushes to main.
+# It needs the plugin built, which means fetching and compiling JUCE, so it must not sit in front
+# of the fast core-only matrix in ci.yml. It is also a separate file because PR #12 is in flight
+# against the tail of ci.yml and two branches appending to the same place is a conflict nobody
+# needs.
+#
+# WHY ONE JOB PER PLATFORM RATHER THAN ONE PER GATE
+# -------------------------------------------------
+# Because a macOS runner minute is billed at TEN TIMES a Linux one, and building this plugin takes
+# most of a quarter of an hour. The first version of this file had a `pluginval` job and a
+# `host rig` job, each of which built the whole plugin on macOS — the same expensive build twice
+# per run, for no benefit, on a private repository paying by the minute. One job per platform
+# builds once and runs both gates against it.
 on:
+  # Not `[push, pull_request]`, which ci.yml uses: that fires the whole workflow TWICE at once for
+  # a branch with an open PR, in two concurrency groups that do not cancel each other. For the
+  # fast core matrix that is cheap. Here it doubled the memory pressure enough to get a runner
+  # killed mid-compile, and doubled the bill.
   pull_request:
   push:
     branches: [main]
@@ -29,19 +35,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # -------------------------------------------------------------------------------------
-  # The validator. This is the gate docs/11 §5 names first, and until now nothing ran it.
-  # -------------------------------------------------------------------------------------
-  pluginval:
-    name: pluginval 10 + auval (${{ matrix.name }})
+  harness:
+    name: host harness (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, name: macOS-arm64 }
-          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: macos-latest, name: macOS-arm64, auval: true }
+          - { os: ubuntu-22.04, name: linux-x86_64, auval: false }
+          # The Pi target. docs/11 §2 wants a worst-case CPU figure from ARM Linux and nobody has
+          # a Pi on the bench. This is not a Pi, and the report says so — but a figure from ARM
+          # Linux is a measurement rather than an extrapolation from an M-series Mac.
+          - { os: ubuntu-24.04-arm, name: linux-arm64, auval: false }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
@@ -51,16 +58,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype6-dev \
             libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
-            libxrandr-dev libxrender-dev libglu1-mesa-dev xvfb
+            libxrandr-dev libxrender-dev libglu1-mesa-dev xvfb unzip
           sudo apt-get install -y libwebkit2gtk-4.1-dev \
             || sudo apt-get install -y libwebkit2gtk-4.0-dev
 
-      # --parallel with an explicit count, not a bare `-j`. A bare `-j` means UNLIMITED to make,
+      # --parallel with an explicit count, never a bare `-j`. A bare `-j` means UNLIMITED to make,
       # and this tree has three JUCE-linking targets (the plugin, uishot, the host rig), so an
       # unlimited build starts sixty-odd heavy translation units at once and a 2-core runner is
-      # killed for memory — which is exactly how this job first failed. And only the plugin
-      # formats are needed here; the rig has its own job.
-      - name: Configure and build every format
+      # killed for memory. That is exactly how this workflow first failed: exit 143, "the runner
+      # has received a shutdown signal", mid-compile.
+      - name: Build the plugin and the rig
         shell: bash
         run: |
           set -eo pipefail
@@ -69,6 +76,29 @@ jobs:
           cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF \
                 -DCMAKE_BUILD_TYPE=Release
           cmake --build build-plugin --target ProteusEmuPlugin_All --parallel "$jobs"
+          cmake --build build-plugin --target proteus_hostrig --parallel "$jobs"
+
+      # A format that silently stopped being produced, or a rig that did not get built, is the
+      # same failure mode as a job that never ran: absence must fail, not pass quietly.
+      - name: Everything expected must actually exist
+        shell: bash
+        run: |
+          set -eo pipefail
+          root="build-plugin/src/plugin/ProteusEmuPlugin_artefacts/Release"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            expected=("VST3/Proteus Emu.vst3" "AU/Proteus Emu.component" "LV2/Proteus Emu.lv2")
+          else
+            expected=("VST3/Proteus Emu.vst3" "LV2/Proteus Emu.lv2")
+          fi
+          missing=0
+          for f in "${expected[@]}"; do
+            if [ -e "$root/$f" ]; then echo "  ok      $f"
+            else echo "  MISSING $f"; missing=1; fi
+          done
+          rig="$(find build-plugin -name proteus_hostrig -type f | head -1)"
+          if [ -n "$rig" ]; then echo "  ok      $rig"
+          else echo "  MISSING proteus_hostrig"; missing=1; fi
+          [ "$missing" = "0" ] || { echo "::error::something expected was not produced"; exit 1; }
 
       - name: Install pluginval
         shell: bash
@@ -90,84 +120,21 @@ jobs:
       - name: pluginval must actually be installed
         run: test -x "$PLUGINVAL"
 
-      - name: pluginval --strictness-level 10, every format
+      - name: pluginval --strictness-level 10, every format, and auval
         shell: bash
         run: |
           set -eo pipefail
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a ./scripts/qa/run-pluginval.sh --build-dir build-plugin --strictness 10 \
-              | tee pluginval.log
-          else
-            ./scripts/qa/run-pluginval.sh --build-dir build-plugin --strictness 10 \
-              | tee pluginval.log
-          fi
-
-          # The script's own exit code already fails on a real failure. This re-reads the log so
-          # the step summary carries the per-format verdicts, PENDING included.
+          WRAP=""
+          [ "$RUNNER_OS" = "Linux" ] && WRAP="xvfb-run -a"
+          $WRAP ./scripts/qa/run-pluginval.sh --build-dir build-plugin --strictness 10 \
+            | tee pluginval.log
           {
             echo "### pluginval / auval — ${{ matrix.name }}"
             echo
             echo '```'
-            grep -E '^(PASS|FAIL|PENDING)' pluginval.log || echo "no verdicts printed"
+            grep -E '^(PASS|FAIL|PENDING|found )' pluginval.log || echo "no verdicts printed"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload the validator log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pluginval-${{ matrix.name }}
-          path: pluginval.log
-          if-no-files-found: ignore
-
-  # -------------------------------------------------------------------------------------
-  # The host rig: everything a validator has no vocabulary for.
-  # -------------------------------------------------------------------------------------
-  host-rig:
-    name: host rig (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: macos-latest, name: macOS-arm64 }
-          - { os: ubuntu-22.04, name: linux-x86_64 }
-          # The Pi target. docs/11 §2 wants a worst-case CPU figure from ARM Linux and nobody has
-          # a Pi on the bench; this is not a Pi, but it is ARM Linux, and a figure from it is a
-          # measurement rather than an extrapolation from an M-series Mac.
-          - { os: ubuntu-24.04-arm, name: linux-arm64 }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Linux deps
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype6-dev \
-            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
-            libxrandr-dev libxrender-dev libglu1-mesa-dev xvfb
-          sudo apt-get install -y libwebkit2gtk-4.1-dev \
-            || sudo apt-get install -y libwebkit2gtk-4.0-dev
-
-      # Bounded parallelism, for the reason given in the pluginval job above.
-      - name: Configure and build the rig
-        shell: bash
-        run: |
-          set -eo pipefail
-          jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
-          echo "building with --parallel $jobs"
-          cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF \
-                -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-plugin --target proteus_hostrig --parallel "$jobs"
-
-      - name: The rig must actually have been built
-        shell: bash
-        run: |
-          set -eo pipefail
-          found="$(find build-plugin -name proteus_hostrig -type f | head -1)"
-          test -n "$found"
-          echo "rig: $found"
 
       # The soak here is deliberately short: enough to catch a leak that grows per preset change,
       # not a substitute for the hours-long run in qa-nightly.yml. The rig reports the 4-hour gate
@@ -189,18 +156,19 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload the host report
+      - name: Upload the logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: host-rig-${{ matrix.name }}
+          name: host-harness-${{ matrix.name }}
           path: |
+            pluginval.log
             host-rig.log
             host-report.json
           if-no-files-found: ignore
 
   # -------------------------------------------------------------------------------------
-  # The static half of "no assert as error handling in release".
+  # The static half of "no assert as error handling in release". Cheap, so it stays separate.
   # -------------------------------------------------------------------------------------
   audit:
     name: assert / exception audit
@@ -211,9 +179,7 @@ jobs:
         run: cmake -B build -DPROTEUS_BUILD_PLUGIN=OFF -DCMAKE_BUILD_TYPE=Release
       - name: Audit
         shell: bash
-        run: |
-          set -eo pipefail
-          ./scripts/qa/assert-audit.sh --build-dir build | tee audit.log
+        run: ./scripts/qa/assert-audit.sh --build-dir build | tee audit.log
         continue-on-error: true
       - name: Report
         if: always()
@@ -228,10 +194,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           # KNOWN DEFECT, reported not fixed: two jasserts in src/plugin/ParameterLayout.cpp
           # dereference a findSpec() result with no release-path guard. src/plugin belongs to
-          # another agent, so this step records the audit without failing the workflow for
-          # somebody else's code — and `grep -c UNGUARDED` is the pin. When the guards are added
-          # the count goes to zero, and THAT is the signal to delete this allowance and let the
-          # audit step fail the job outright.
+          # another agent, so this records the audit without failing the workflow for somebody
+          # else's code — and the count is the pin. When the guards are added it goes to zero, and
+          # THAT is the signal to delete this allowance and let the audit step fail outright.
           unguarded="$(grep -c 'UNGUARDED' audit.log 2>/dev/null || true)"
           echo "unguarded jasserts: ${unguarded:-0}" >> "$GITHUB_STEP_SUMMARY"
           if [ "${unguarded:-0}" -gt 2 ]; then
@@ -241,23 +206,26 @@ jobs:
 
   # -------------------------------------------------------------------------------------
   # The gate. Same reasoning as ci.yml's: a job that never ran is not a pass.
+  #
+  # This earns its keep. Every job of this workflow was once reported as `failure` with ZERO
+  # steps, on three platforms at once and on unrelated branches at the same time — the runners
+  # never started. Without a gate that treats a zero-step job as a failure, a run like that is
+  # indistinguishable from one where nothing needed doing.
   # -------------------------------------------------------------------------------------
   gate:
     name: gate (every host-harness job must have actually run)
     if: always()
-    needs: [pluginval, host-rig, audit]
+    needs: [harness, audit]
     runs-on: ubuntu-22.04
     steps:
       - name: Check every job's result
         env:
-          PLUGINVAL_RESULT: ${{ needs.pluginval.result }}
-          HOSTRIG_RESULT: ${{ needs.host-rig.result }}
+          HARNESS_RESULT: ${{ needs.harness.result }}
           AUDIT_RESULT: ${{ needs.audit.result }}
         run: |
           set -u
           status=0
-          for pair in "pluginval:$PLUGINVAL_RESULT" "host-rig:$HOSTRIG_RESULT" \
-                      "audit:$AUDIT_RESULT"; do
+          for pair in "harness:$HARNESS_RESULT" "audit:$AUDIT_RESULT"; do
             job="${pair%%:*}"; result="${pair#*:}"
             case "$result" in
               success) echo "ok       $job: success" ;;
@@ -272,8 +240,7 @@ jobs:
             echo
             echo "| job | result |"
             echo "| --- | --- |"
-            echo "| pluginval | \`$PLUGINVAL_RESULT\` |"
-            echo "| host-rig | \`$HOSTRIG_RESULT\` |"
+            echo "| harness | \`$HARNESS_RESULT\` |"
             echo "| audit | \`$AUDIT_RESULT\` |"
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
