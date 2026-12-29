@@ -1,5 +1,24 @@
 name: CI
-on: [push, pull_request]
+# `on: [push, pull_request]` fired this workflow TWICE for every branch with an open pull
+# request: once for the push and once for the PR, on the identical SHA. That is not merely
+# wasteful. This account gets ONE macOS runner at a time, and a macOS job that cannot have it
+# within roughly 15-25 minutes is CANCELLED with zero steps rather than left queued. Measured
+# over 14 macOS jobs on 2026-12-29: 5 succeeded, taking 15-19 minutes each, and 9 were
+# cancelled with zero steps after waiting 15-29. Whenever several were wanted at once, one got
+# the runner and the rest died. That is the same signature as the eleven cancelled `macos-14`
+# runs; `gate` correctly fails a run for it; and since branch protection requires `gate`, a
+# pull request whose code is fine cannot merge.
+#
+# Halving the demand is necessary but NOT sufficient. #17's macOS job was cancelled again on a
+# re-run with no duplicate of its own in flight, because four macOS jobs from other branches
+# held the slot. So every macOS job below also takes one repo-wide concurrency group, which
+# makes macOS jobs queue for each other instead of racing and being killed. `matrix.os` and not
+# `runner.os`: a job-level `concurrency` is evaluated before a runner exists, so `runner.os` is
+# empty there and every job would land in the same group, serialising Linux too.
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 # A second push to the same branch should not leave two runs fighting over the same answer.
 # cancel-in-progress is deliberately false: a cancelled run reads as "cancelled", not "failed",
@@ -25,6 +44,9 @@ jobs:
           # zero steps, exactly as macos-14 was — and `gate` will fail the run for it.
           - { os: ubuntu-24.04-arm, name: linux-arm64 }
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ startsWith(matrix.os, 'macos') && 'ci-macos-runner' || format('ci-{0}-{1}', matrix.name, github.ref) }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -184,3 +206,75 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # The plugin itself. Until this existed every job configured with
+  # -DPROTEUS_BUILD_PLUGIN=OFF, so a break anywhere in src/plugin — the editor,
+  # the processor — was invisible on every platform. The core was well covered
+  # and the half you actually interact with was not tested at all.
+  #
+  # Kept as its own job because it fetches JUCE and is therefore slow; the core
+  # matrix stays fast and this runs alongside it.
+  plugin:
+    name: plugin (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: macOS-arm64 }
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+    runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ startsWith(matrix.os, 'macos') && 'ci-macos-runner' || format('ci-{0}-{1}', matrix.name, github.ref) }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype6-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
+            libxrandr-dev libxrender-dev libglu1-mesa-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev \
+            || sudo apt-get install -y libwebkit2gtk-4.0-dev
+
+      - name: Configure with the plugin ON
+        run: cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
+
+      # Bounded parallelism on purpose. An unbounded -j builds four plugin formats'
+      # worth of JUCE translation units at once and the Linux runner's OOM killer takes
+      # cc1plus, which surfaces as "Killed signal terminated program cc1plus" and looks
+      # like a compile error rather than a memory limit. macOS runners cope; Linux does not.
+      - name: Build every format
+        run: cmake --build build-plugin --parallel ${{ runner.os == 'Linux' && 2 || 3 }}
+
+      # A format that silently stopped being produced is the same failure mode as a
+      # job that never ran: absence must fail, not pass quietly.
+      - name: Every expected format must exist
+        shell: bash
+        run: |
+          set -eo pipefail
+          root=build-plugin/src/plugin/ProteusEmuPlugin_artefacts/Release
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            expected=("VST3/Proteus Emu.vst3" "AU/Proteus Emu.component" "LV2/Proteus Emu.lv2" "Standalone/Proteus Emu.app")
+          else
+            expected=("VST3/Proteus Emu.vst3" "LV2/Proteus Emu.lv2" "Standalone/Proteus Emu")
+          fi
+          missing=0
+          for f in "${expected[@]}"; do
+            if [ -e "$root/$f" ]; then echo "  ok      $f"
+            else echo "  MISSING $f"; missing=1; fi
+          done
+          [ "$missing" = "0" ] || { echo "::error::a plugin format was not produced"; exit 1; }
+
+      - name: auval
+        if: runner.os == 'macOS'
+        run: |
+          set -eo pipefail
+          sudo cp -R "build-plugin/src/plugin/ProteusEmuPlugin_artefacts/Release/AU/Proteus Emu.component" \
+            /Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          auval -v aumu Pemu Prtu
+
