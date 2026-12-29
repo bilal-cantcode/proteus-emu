@@ -118,7 +118,7 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     viewState.setProperty("stepPage", 0, nullptr);
     viewState.setProperty("arpField", 0, nullptr);
 
-    sounding.fill(kNotSounding);
+    for (auto& part : sounding) part.fill(kNotSounding);
 
     // Parameter pointers are resolved once, here. `getRawParameterValue` hashes a string, which
     // has no business on the audio thread; the pointers it returns are stable for the life of the
@@ -213,7 +213,7 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     // docs/11 section 3: a sample-rate or buffer-size change mid-session must not leave a voice
     // behind at the old rate.
     engine.allNotesOff();
-    sounding.fill(kNotSounding);
+    for (auto& part : sounding) part.fill(kNotSounding);
     lastEnvRates.fill(-1);   // forces the envelope to be rebuilt on the first block
     lastFilterType = -1;     // ...and the filter type to be pushed again at the new rate
 
@@ -235,7 +235,7 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 void ProteusEmuProcessor::releaseResources()
 {
     engine.allNotesOff();
-    sounding.fill(kNotSounding);
+    for (auto& part : sounding) part.fill(kNotSounding);
     reclaimRetiredBanks(true);
     telemetry.reset();
 }
@@ -324,34 +324,41 @@ void ProteusEmuProcessor::handleMidi(const std::uint8_t* data, int numBytes) noe
 
     const std::uint8_t status = static_cast<std::uint8_t>(data[0] & 0xF0u);
 
-    // Omni: every channel plays. `global_engine_midi_mode` and the per-part MIDI channels exist in
-    // the contract but there is one part to route to, so filtering here would only be able to
-    // silence the instrument, never to route anything. It is wired when the parts are.
+    // MIDI channel 1..16 IS part 0..15. ADR 0004 decision: sixteen parts, sixteen channels, and
+    // the hardware's second input (which would make it 32) declined deliberately. A channel maps
+    // straight to a part, so nothing here can silence the instrument by filtering -- every
+    // channel still reaches something.
+    const int part = data[0] & 0x0Fu;
+
     switch (status) {
         case 0x90: {  // note on
             if (numBytes < 3) return;
             const int played   = data[1] & 0x7F;
             const int velocity = data[2] & 0x7F;
-            if (velocity == 0) { releaseKey(played); return; }   // running-status note-off
+            if (velocity == 0) { releaseKey(part, played); return; }   // running-status note-off
 
             const auto key = static_cast<std::size_t>(played);
+            // Master Transpose is the PLAYER's global shift and is latched here; the part's own
+            // transpose is applied inside the engine, and the two compose. The engine re-applies
+            // the part's shift on note-off, so passing the same `sounded` back is symmetrical.
             const int sounded = juce::jlimit(0, 127, played + transposeSemitones);
 
             // A second note-on for a key that is already down (a host repeating, or a transpose
             // that moved between the two) must not orphan the first: release it, or its key-up
             // arrives for a note number we are no longer tracking and the note sticks.
-            if (sounding[key] != kNotSounding && sounding[key] != static_cast<std::uint8_t>(sounded))
-                engine.noteOff(sounding[key]);
+            if (sounding[part][key] != kNotSounding
+                && sounding[part][key] != static_cast<std::uint8_t>(sounded))
+                engine.noteOff(part, sounding[part][key]);
 
-            sounding[key] = static_cast<std::uint8_t>(sounded);
-            engine.noteOn(static_cast<std::uint8_t>(sounded),
+            sounding[part][key] = static_cast<std::uint8_t>(sounded);
+            engine.noteOn(part, static_cast<std::uint8_t>(sounded),
                           static_cast<std::uint8_t>(velocity));
             return;
         }
 
         case 0x80:    // note off
             if (numBytes < 3) return;
-            releaseKey(data[1] & 0x7F);
+            releaseKey(part, data[1] & 0x7F);
             return;
 
         case 0xB0: {  // control change
@@ -362,8 +369,12 @@ void ProteusEmuProcessor::handleMidi(const std::uint8_t* data, int numBytes) noe
                 case 123:  // All Notes Off
                     // docs/11: "MIDI panic: all-notes-off clears every voice ... immediately. A
                     // stuck note is a bug of the same severity as a crash."
-                    engine.allNotesOff();
-                    sounding.fill(kNotSounding);
+                    //
+                    // Per CHANNEL, as the MIDI spec has it -- a panic on channel 3 is for part 2
+                    // and must not silence a part the player is holding on another channel. The
+                    // host-wide panic path (reset(), releaseResources()) still clears everything.
+                    engine.allNotesOff(part);
+                    sounding[part].fill(kNotSounding);
                     return;
                 default:
                     return;
@@ -375,14 +386,15 @@ void ProteusEmuProcessor::handleMidi(const std::uint8_t* data, int numBytes) noe
     }
 }
 
-void ProteusEmuProcessor::releaseKey(int playedNote) noexcept
+void ProteusEmuProcessor::releaseKey(int part, int playedNote) noexcept
 {
+    if (part < 0 || part >= proteus::VoiceEngine::kNumParts) return;
     if (playedNote < 0 || playedNote > 127) return;
     const auto key = static_cast<std::size_t>(playedNote);
-    if (sounding[key] == kNotSounding) return;
-    const auto sounded = sounding[key];
-    sounding[key] = kNotSounding;
-    engine.noteOff(sounded);
+    if (sounding[part][key] == kNotSounding) return;
+    const auto sounded = sounding[part][key];
+    sounding[part][key] = kNotSounding;
+    engine.noteOff(part, sounded);
 }
 
 void ProteusEmuProcessor::renderSpan(float* left, float* right, int count) noexcept

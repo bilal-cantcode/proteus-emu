@@ -141,7 +141,10 @@ private:
     // the note sticks, and a stuck note is graded as severely as a crash. 0xFF means "not
     // sounding". Written and read only on the audio thread.
     static constexpr std::uint8_t kNotSounding = 0xFF;
-    std::array<std::uint8_t, 128> sounding{};
+    /// Per PART, because two parts can hold the same key at once and a shared table would make
+    /// one part's key-up release the other's voice. Sixteen channels of 128 bytes is 2 KiB,
+    /// which is cheaper than the bug.
+    std::array<std::array<std::uint8_t, 128>, proteus::VoiceEngine::kNumParts> sounding{};
 
     /// The envelope rates last pushed into the engine, so the shape is rebuilt only when a value
     /// moves. Audio thread only.
@@ -213,8 +216,9 @@ private:
     /// message longer than four bytes onto the heap, and a single SysEx arriving in the buffer
     /// would then allocate on the audio thread. docs/11 says zero allocation, "not nearly zero".
     void handleMidi(const std::uint8_t* data, int numBytes) noexcept;
-    /// Key-up for a played note number, releasing whatever it is actually sounding. Audio thread.
-    void releaseKey(int playedNote) noexcept;
+    /// Key-up for a played note number on one part, releasing whatever it is actually sounding.
+    /// Audio thread.
+    void releaseKey(int part, int playedNote) noexcept;
     /// Renders `count` samples. `right` is null on a mono host. Audio thread.
     void renderSpan(float* left, float* right, int count) noexcept;
     /// Pushes the note-on-latched parameters into the engine. Audio thread ONLY — the engine's
