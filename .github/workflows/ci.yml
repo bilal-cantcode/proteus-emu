@@ -161,17 +161,23 @@ jobs:
   gate:
     name: gate (every job must have actually run)
     if: always()
-    needs: [build, fuzz]
+    # EVERY job that can be skipped or cancelled, not just the fast ones. The `plugin` job was
+    # added without being listed here, which quietly re-created the exact blind spot this job
+    # exists to close: its macOS build was cancelled with zero steps on PR #18 and `gate` passed
+    # anyway. The plugin job is the one that proves the Raspberry Pi target builds at all, so it
+    # is the last job that should be allowed to vanish unnoticed.
+    needs: [build, fuzz, plugin]
     runs-on: ubuntu-22.04
     steps:
       - name: Check every job's result
         env:
           BUILD_RESULT: ${{ needs.build.result }}
           FUZZ_RESULT: ${{ needs.fuzz.result }}
+          PLUGIN_RESULT: ${{ needs.plugin.result }}
         run: |
           set -u
           status=0
-          for pair in "build:$BUILD_RESULT" "fuzz:$FUZZ_RESULT"; do
+          for pair in "build:$BUILD_RESULT" "fuzz:$FUZZ_RESULT" "plugin:$PLUGIN_RESULT"; do
             job="${pair%%:*}"
             result="${pair#*:}"
             case "$result" in
@@ -197,6 +203,7 @@ jobs:
             echo "| --- | --- |"
             echo "| build | \`$BUILD_RESULT\` |"
             echo "| fuzz | \`$FUZZ_RESULT\` |"
+            echo "| plugin | \`$PLUGIN_RESULT\` |"
             echo
             if [ "$status" -ne 0 ]; then
               echo "**This run did not pass.** A \`skipped\` or \`cancelled\` job has not"
