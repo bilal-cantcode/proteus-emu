@@ -30,6 +30,14 @@ void checkDeviceLoss(Report&, const Options&);
 /// §3 / §5 "State save and restore must never fail ... test loading old versions."
 void checkStateRoundTrip(Report&, const Options&);
 
+/// ADR 0004's three output pairs, against a host that does not give you what the layout says.
+///
+/// There was no coverage for this and it cost a crash: with Main, Sub 1 and Sub 2 all enabled,
+/// `processBlock` trusted the LAYOUT for its channel offsets, so a host handing it a two-channel
+/// buffer walked off the end. pluginval does precisely that after its own bus tests, and the VST3
+/// segfaulted there.
+void checkBusLayouts(Report&, const Options&);
+
 /// §3 "MIDI panic: all-notes-off clears every voice ... immediately."
 void checkPanic(Report&, const Options&);
 

@@ -68,3 +68,4 @@ target_link_libraries(proteus_hostrig PRIVATE
 
 target_compile_options(proteus_hostrig PRIVATE
     $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra>)
+

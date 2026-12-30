@@ -1299,4 +1299,75 @@ void checkUiNonBlocking(Report& report, const Options& opt)
     }
 }
 
+// =============================================================================================
+// ADR 0004's output buses, against a host that lies about the channel count
+// =============================================================================================
+void checkBusLayouts(Report& report, const Options& opt)
+{
+    juce::ignoreUnused(opt);
+
+    struct Case {
+        const char* name;
+        int         busesEnabled;
+        int         bufferChannels;
+    };
+
+    // The buffer is deliberately smaller than the layout in three of these. That is not a
+    // hypothetical: it is what pluginval leaves behind after "Enabling all buses" and
+    // "Disabling non-main busses", and it is the case that crashed.
+    const Case cases[] = {
+        { "main only, 2ch buffer",        1, 2 },
+        { "all three, 6ch buffer",        3, 6 },
+        { "all three, 4ch buffer",        3, 4 },
+        { "all three, 2ch buffer",        3, 2 },
+        { "main+sub1 enabled, 2ch buffer", 2, 2 },
+    };
+
+    int survived = 0, nonFinite = 0;
+    std::string detail;
+    for (const auto& c : cases) {
+        Rig rig{ juce::File{} };
+        auto& proc = rig.processor();
+        for (int b = 0; b < proc.getBusCount(false); ++b)
+            if (auto* bus = proc.getBus(false, b))
+                bus->enable(b < c.busesEnabled);
+
+        proc.prepareToPlay(48000.0, 256);
+        juce::AudioBuffer<float> buffer(c.bufferChannels, 256);
+        buffer.clear();
+        juce::MidiBuffer midi;
+        midi.addEvent(juce::MidiMessage::noteOn(1, 60, 0.8f), 0);
+
+        // If this reads past the buffer the process dies here, which is the point: a crash is the
+        // verdict, not an exception to catch.
+        for (int block = 0; block < 4; ++block) {
+            proc.processBlock(buffer, midi);
+            midi.clear();
+        }
+
+        bool finite = true;
+        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+            for (int n = 0; n < buffer.getNumSamples(); ++n)
+                if (!std::isfinite(buffer.getSample(ch, n))) finite = false;
+        if (!finite) ++nonFinite;
+
+        proc.releaseResources();
+        ++survived;
+        detail += (detail.empty() ? "" : "; ");
+        detail += c.name;
+    }
+
+    if (nonFinite > 0) {
+        report.fail("bus-layouts",
+                    fmt("%d of %d layouts produced a non-finite sample", nonFinite, survived));
+    } else {
+        report.pass("bus-layouts",
+                    fmt("%d layouts survived with finite output, including three where the buffer "
+                        "carries FEWER channels than the enabled layout claims (%s). That last "
+                        "case is what pluginval leaves behind after its bus tests, and it used to "
+                        "segfault.",
+                        survived, detail.c_str()));
+    }
+}
+
 }  // namespace proteus::rig
