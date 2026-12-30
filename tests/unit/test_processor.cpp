@@ -137,7 +137,16 @@ TEST_CASE("the contract's volume-envelope defaults make an audible, sustaining n
     CHECK(run.peak > 0.5f);                 // the envelope opens at all
     CHECK(run.levelAtRelease > 0.25f);      // and is still open a second later: it sustains
     CHECK(run.secondsToSilence > 0.0);      // key-up ends it
-    CHECK(run.secondsToSilence < 0.25);     // within the tail length the processor reports
+
+    // The real contract: the note must fall silent inside the tail the processor PROMISES the
+    // host, which is `getTailLengthSeconds()` -- max(0.25, release + 0.05). This used to be
+    // written as a literal 0.25, which was right only because the old geometric curve collapsed
+    // every release into milliseconds and the tail always sat on its 0.25 floor. The ladder gives
+    // the stock release 1.35 s, so the promise is now ~1.40 s and the literal was checking a
+    // number the processor had stopped reporting. Derive it from the same release the processor
+    // reads, and the assertion follows the contract instead of a stale constant.
+    const double reportedTail = static_cast<double>(envTimeFromRate01(release)) + 0.05;
+    CHECK(run.secondsToSilence < (reportedTail > 0.25 ? reportedTail : 0.25));
 
     // Sustain is a level, not a rate: the default 127 must be full scale, or every held note
     // decays away under the player's fingers.
@@ -150,11 +159,16 @@ TEST_CASE("the contract's volume-envelope defaults make an audible, sustaining n
     // is a real ramp, and that the top of the range is the manual's 160 s rather than 1 ms.
     CHECK(shape.seconds[4] > 0.01f);
     CHECK(envTimeFromRate01(1.0f) == Catch::Approx(160.0f));
-    // And the curve really is geometric between the manual's 1 ms and 160 s, not a straight line:
-    // doubling the rate squares the time over the 1 ms base. An integer read broke exactly this,
-    // by only ever landing on the two ends.
-    CHECK(envTimeFromRate01(2.0f * release)
-          == Catch::Approx(envTimeFromRate01(release) * envTimeFromRate01(release) / 0.001f));
+    // The assertion that used to sit here checked that the curve was GEOMETRIC between 1 ms and
+    // 160 s -- f(2r) == f(r)^2 / 0.001. That identity held only because the curve was a geometric
+    // guess, so the assertion could do nothing but confirm the guess. The ladder is now E-MU's own
+    // printed table (Proteus/1 manual p.116) and the identity is false by design. What it was
+    // reaching for -- that the rate really maps across the range and does not land only on the
+    // two ends -- is asserted properly in test_mod_matrix.cpp, "the rate ladder reproduces E-MU's
+    // printed envelope times", against the twelve published points and monotonicity across all
+    // 127 steps. Checking the band the factory library actually uses is enough here:
+    CHECK(envTimeFromRate01(release) > 0.5f);
+    CHECK(envTimeFromRate01(release) < 5.0f);
 }
 
 TEST_CASE("every volume-envelope value in the contract's range ends the note on key-up",
