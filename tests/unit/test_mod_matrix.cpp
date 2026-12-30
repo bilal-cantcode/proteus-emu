@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 #include <set>
 #include <string>
 
@@ -729,15 +730,53 @@ TEST_CASE("the rate ladder reproduces E-MU's printed envelope times", "[layerpro
     // confirm the guess. Pin the published data instead, and a future change to the shape
     // between the points stays free while the points themselves cannot drift.
     struct Point { float knob; float seconds; };
-    static constexpr Point kPrinted[] = {
-        { 5.0f, 0.125f }, { 10.0f, 0.25f }, { 15.0f, 0.4f },  { 20.0f, 0.6f },
-        { 30.0f, 1.2f },  { 40.0f, 2.2f },  { 50.0f, 4.0f },  { 60.0f, 9.0f },
-        { 75.0f, 15.0f }, { 80.0f, 20.0f }, { 99.0f, 60.0f },
+    struct Column { const char* name; EnvRateLadder ladder; std::vector<Point> printed; };
+
+    // ALL FOUR printed columns. They are different curves with different ceilings, which is why
+    // `envTimeFromRate01` takes a ladder at all: at knob 99 Hold reaches 6.5 s where Decay
+    // reaches 40 s and Release 60 s. One ladder for every stage stretched every hold by roughly
+    // nine times at the top of the panel.
+    const std::vector<Column> columns = {
+        { "Alternate Attack / Release", EnvRateLadder::AttackRelease,
+          { {5,0.125f},{10,0.25f},{15,0.4f},{20,0.6f},{30,1.2f},{40,2.2f},{50,4.0f},{60,9.0f},
+            {75,15.0f},{80,20.0f},{99,60.0f} } },
+        { "Hold", EnvRateLadder::Hold,
+          { {5,0.125f},{10,0.25f},{20,0.4f},{30,0.8f},{40,1.3f},{50,1.75f},{60,2.3f},{70,3.2f},
+            {75,3.5f},{80,4.2f},{99,6.5f} } },
+        { "Decay", EnvRateLadder::Decay,
+          { {5,0.125f},{10,0.25f},{20,0.4f},{30,0.75f},{40,1.5f},{50,3.0f},{60,5.0f},{70,9.0f},
+            {75,12.0f},{80,18.0f},{99,40.0f} } },
+        { "Auxiliary Attack", EnvRateLadder::AuxAttack,
+          { {5,0.125f},{10,0.25f},{15,0.5f},{20,0.8f},{30,1.5f},{40,2.75f},{50,5.25f},{60,9.0f},
+            {75,23.0f},{88,99.0f},{99,136.0f} } },
     };
-    for (const Point& p : kPrinted) {
-        INFO("knob " << p.knob << " should be " << p.seconds << " s");
-        REQUIRE(envTimeFromRate01(p.knob / 127.0f) == Approx(p.seconds).epsilon(0.005));
+
+    for (const Column& c : columns) {
+        for (const Point& pt : c.printed) {
+            INFO(c.name << ": knob " << pt.knob << " should be " << pt.seconds << " s");
+            REQUIRE(envTimeFromRate01(pt.knob / 127.0f, c.ladder)
+                    == Approx(pt.seconds).epsilon(0.005));
+        }
+        float previous = 0.0f;
+        for (int panel = 1; panel <= 127; ++panel) {
+            const float t = envTimeFromRate01(static_cast<float>(panel) / 127.0f, c.ladder);
+            INFO(c.name << ": panel " << panel << " gave " << t << ", previous " << previous);
+            REQUIRE(t > previous);
+            previous = t;
+        }
     }
+
+    // THE POINT OF HAVING FOUR: at the top of the panel they must NOT agree. This is what stops
+    // one ladder for every stage coming back.
+    REQUIRE(envTimeFromRate01(0.78f, EnvRateLadder::Hold)
+            < envTimeFromRate01(0.78f, EnvRateLadder::Decay));
+    REQUIRE(envTimeFromRate01(0.78f, EnvRateLadder::Decay)
+            < envTimeFromRate01(0.78f, EnvRateLadder::AttackRelease));
+    REQUIRE(envTimeFromRate01(0.78f, EnvRateLadder::AttackRelease)
+            < envTimeFromRate01(0.78f, EnvRateLadder::AuxAttack));
+    // ...and at the bottom they must agree, because every column prints 0.125 s at knob 5.
+    REQUIRE(envTimeFromRate01(5.0f / 127.0f, EnvRateLadder::Hold)
+            == Approx(envTimeFromRate01(5.0f / 127.0f, EnvRateLadder::Decay)));
 
     // The two endpoints the Proteus 2000 manual states, which bracket the printed table.
     REQUIRE(envTimeFromRate01(1.0f) == Approx(160.0f));
