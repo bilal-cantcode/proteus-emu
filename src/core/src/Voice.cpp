@@ -275,8 +275,33 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     else if (type.known) filterType_ = type.modelIndex;
     // else: leave filterType_ as the engine set it.
 
-    filterQ01_    = program->filterQ01;
-    filterFreq01_ = program->filterFreq01;
+    // AND LEAVE FREQ AND Q STANDING TOO, for the same reason the type is left standing.
+    //
+    // This used to apply the preset's Freq and Q unconditionally, even to a layer whose filter
+    // type we had just refused to guess. That is the same guess ADR 0003 forbids, arrived at one
+    // field later, and it is why half the library sounded wrong:
+    //
+    //   * 1,133 of Xtreme Lead-1's 1,146 layers (98.9%) carry a filter code with no established
+    //     model -- only 13 are the settled bypass code and none resolve to one of the fifty.
+    //   * 741 of those 1,133 (65.4%) store `filterFreq01 == 0.000`.
+    //
+    // On the hardware a layer whose filter is bypassed is not filtering, so its stored Freq is
+    // dead data and 0 is a perfectly ordinary thing to leave there. We were taking that dead 0,
+    // handing it to a live Z-plane model as a cutoff, and near-muting two thirds of the library.
+    // Measured over eleven presets it is a perfect split: every preset that sounded quiet stores
+    // Freq 0 on every layer, every preset that sounded loud stores a non-zero one. Through the
+    // amplifier alone the "quiet" ones are LOUDER -- `bas:ReedBass` at -1.8 dB came out 55x above
+    // `hit:Guit Hits` at +10 dB purely on filter gain, which is the inversion that made the
+    // amplifier look broken when it was behaving exactly as `volumeDb` says.
+    //
+    // Freq is also the MORPH axis, not a cutoff (docs/05), so 0 is an ordinary position on it and
+    // nothing about the stored value says "closed". Resolving the codes and the Freq axis is one
+    // piece of work and the same measurement; until it lands, a layer we cannot identify keeps
+    // the player's own filter settings, whole.
+    if (type.bypass || type.known) {
+        filterQ01_    = program->filterQ01;
+        filterFreq01_ = program->filterFreq01;
+    }
 
     // The amplitude envelope is the preset's volume envelope; the layer's own volume and the
     // engine's headroom multiply into the gain.

@@ -1195,11 +1195,23 @@ void ProteusEmuProcessor::publishPresetToParameters(int presetIndex)
         if (lp == nullptr) continue;
 
         // Filter Freq is 0..255 and Q is 0..127 on the panel; the record stores both normalised.
-        // Filter TYPE is deliberately not written: the record's filter code has no established
-        // mapping to one of the fifty models (docs/07), so writing one would be a guess shown to
-        // the player as the patch's own setting.
-        set(ui::layerParamId(kDeepEditPart, layerId, "filter", "freq"), lp->filterFreq01 * 255.0f);
-        set(ui::layerParamId(kDeepEditPart, layerId, "filter", "q"),    lp->filterQ01 * 127.0f);
+        //
+        // WRITTEN ONLY WHEN THE FILTER CODE RESOLVES, which for this library means almost never.
+        // Filter TYPE is not written at all: the record's code has no established mapping to one
+        // of the fifty models (docs/07), so writing one would be a guess shown to the player as
+        // the patch's own setting. Freq and Q have to follow the same rule, and the first version
+        // of this did not -- it wrote them unconditionally, which re-created through the
+        // parameter path the exact bug `Voice::startModulated` had just stopped doing through the
+        // voice path: 65% of layers store Freq 0.000 as dead data behind a bypassed filter, and
+        // handing that 0 to a live Z-plane model as a cutoff near-mutes them. The knobs showing
+        // a value we cannot attribute is the same error as the engine playing one.
+        const proteus::FilterTypeInfo info = proteus::filterTypeForCode(lp->filterTypeCode);
+        if (info.bypass || info.known) {
+            set(ui::layerParamId(kDeepEditPart, layerId, "filter", "freq"),
+                lp->filterFreq01 * 255.0f);
+            set(ui::layerParamId(kDeepEditPart, layerId, "filter", "q"),
+                lp->filterQ01 * 127.0f);
+        }
 
         // Six record stages (A1, A2, D1, D2, R1, R2) onto the panel's five controls. Sustain is
         // a LEVEL and comes from the stage the envelope waits at, not from a rate.
