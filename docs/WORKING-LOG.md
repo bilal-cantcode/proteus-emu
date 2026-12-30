@@ -651,7 +651,7 @@ Pushed, **no pull request opened yet**. Everything in §H below lives here.
 | 2 | Dead envelope parameters | **Done**, #24 |
 | 2b | The envelope rate ladder | **Done**, #25 / #26 / #29 |
 | 3 | Make it auditionable | **Mostly done**, on the open branch: ROM picker, category tree, keyboard, knobs following the patch |
-| 4 | A/B against real hardware | **Blocked.** No Proteus 2000 or XL-7, and no Windows machine for Proteus VX. `proteus-vx_202103.zip` is in `~/Downloads` with nothing on this machine able to run it. `tests/reference/` is still empty |
+| 4 | A/B against real hardware | **Partly unblocked, and this row was wrong.** Proteus VX runs here under Wine Staging 11.23 and renders headlessly -- see `docs/05` and section M below. No Proteus 2000 or XL-7 hardware. `tests/reference/` is still empty, because VX cannot yet be made to LOAD a bank: that goes through an Access catalogue over ODBC which this Wine prefix has no driver for (section M). |
 | 5 | Arpeggiator into the plugin | **Done**, on the open branch |
 | 6 | The remaining 34 filter types | **Dropped**, #28 — 6% of the library |
 | 7 | Front panel | **Not started.** A macro / quick-edit page is being designed |
@@ -810,3 +810,107 @@ crash, because on stage neither can be undone. Whether these are genuinely stuck
 releases longer than the window is not yet established — the sweep measures 3.2 s and the rate
 ladder reaches 160 s, so a very long release would look identical. Distinguishing the two is part
 of fixing it.
+
+## M. The night of 2026-12-30: levels, the arp, and what Proteus VX will not do
+
+Four things reported from playing the instrument, two agent investigations that each
+closed a question the log had open for weeks, and one negative result that is worth more
+than it looks.
+
+### M.1 Levels — the open question from §L.2 is answered
+
+The log asked why guarding the filter rule changed nothing. Two reasons, both measured:
+
+1. **The sweep was never running the filter the probe ran.** The sweep goes through
+   `PluginProcessor`, which forces `engine.setFilterType()` from the parameter default onto
+   every layer. The engine-direct probe never called it, so `filterType_` stayed 0 and the
+   filter block never executed at all. Same code, both ways, 25 presets: mean peak 0.697
+   unfiltered against 0.207 filtered.
+2. **The guard was a no-op**, because two lines below it `startModulated` did
+   `baseFreq01_[lane] = program->filterFreq01` unconditionally and the render's first
+   `updateModulation()` pushed it into the live filter. The stored 0 arrived one control
+   block later by a second road. The head and a build with the guard removed entirely are
+   identical to four decimal places on every preset.
+
+Measured with `proteus_hostrig sweep`, same tool both sides, 7,331 presets:
+
+```
+                   before      after
+clipping        2,426 (33.1%)  18 (0.2%)      -> 27 (0.4%) after the gate fix
+silent               55          23
+mean peak         1.071       0.779
+loudest          13.557       1.343
+```
+
+The category-median spread closes from 455x to 1.42x. 32 of the 55 silent presets play.
+The 23 that remain are data, not engine. The 84 "held" notes are **not stuck** — every one
+was rendered 30 s past key-up and is decaying or already at zero; they have programmed
+releases between 3.2 s and 160 s and the sweep's window is 3.2 s.
+
+**The remaining clipping is all `arp:` presets** and it got slightly worse with the gate
+fix, 18 to 27, because a correct gate makes notes longer and overlapping arpeggio notes
+sum. The trim is calibrated for one note at a time. That is the next levels decision and
+it is not papered over.
+
+### M.2 The arp plays the patch's own phrase
+
+The `.exb` carries no arpeggiator block at all — measured across all 17 banks. It is in the
+`.syx` dumps, read from there and matched by preset name. 493 presets have the arp on,
+naming 198 distinct patterns.
+
+**Gate: the first answer was wrong and the correction came from the user.** The code threw
+the preset's gate away in Pattern mode, reasoning that Gate is a percentage of Note Value
+and Note Value has no effect there. The user asked why it could not scale the step's own
+length instead. It can, and the manual says so under Tie (XL-7 p239): "The Gate function in
+the arpeggiator MUST be set to 100% when using the tie function, otherwise the tied note is
+retriggered instead of extended." Tie exists only inside a pattern. A parameter the mode
+ignored could not retrigger a tie.
+
+What actually broke the first attempt was the *value*: a stored 1 is an unwritten field,
+not a 1% gate. Seven ROMs store 100 in every preset; eight store 1 in 95-99% of theirs —
+the two ends of the range, two exporters filling a field nobody set. `arp:JUNOsis` ships in
+three ROMs identical in all sixteen arp words except this one: XLEAD 60, the others 1.
+
+### M.3 Proteus VX: the GUI is scriptable, and that is not the blocker
+
+`docs/05` said measuring the filter codes "needs somebody at the machine with the screen".
+That turns out to be false twice over.
+
+**First, no screen is needed.** Wine's window is not an application macOS can see, so the
+background screenshot tools cannot reach it and the only alternative was taking over the
+user's display. Instead `tools/sweep/host/vsthost.c` grew an `--editor` and `--script`
+mode: it captures its own window with `PrintWindow`, posts its own clicks, enumerates the
+window tree, dumps the menu with its command ids, reads combo boxes, and types into
+controls — all driven a line at a time over a pipe, entirely in the background. VX's whole
+editor was captured and its File menu enumerated this way.
+
+**Second, the screen would not have helped.** With `WINEDEBUG=+odbc` the open traces to:
+
+```
+SQLDriverConnectW  DRIVER={Microsoft Access Driver (*.mdb)};
+                   DBQ=C:\Program Files (x86)\Common Files\
+                       Creative Professional\Emulator X\Library.mdb
+  -> Returning -1
+warn:odbc:SQLDriverConnectW can't find driver filename
+warn:file:NtQueryAttributesFile ...\Library.mdb not found
+```
+
+Loading a bank goes through VX's Access catalogue over ODBC. Wine has no Access driver and
+the catalogue was never installed, so **File > Open fails silently, with no error dialog**
+— for a Proteus 2000 `.exb` and for VX's own bundled Proteus X Composer bank alike. That
+second half is the important control: it is not the P2000 format being rejected.
+
+So the filter-code mapping is still not measured, and the reason is now known rather than
+assumed. Two ways on, neither attempted:
+
+1. **Run the InstallShield installer under Wine**, so the registration and `Library.mdb`
+   exist. `docs/05`'s "the installer was never needed" is true of loading the plugin and
+   false of loading a bank; corrected there.
+2. **Give the prefix an Access ODBC driver** — unixODBC plus mdbtools, registered in the
+   prefix as `Microsoft Access Driver (*.mdb)`. mdbtools is read-only, which may be enough
+   to open a bank and may not.
+
+What the FILTER OVERRIDE panel in VX's own UI implies is worth noting for whoever picks
+this up: it sets a filter for every preset at once, which is the scriptable path to
+measuring all 50 models once a bank will load — and it does not need the per-preset code
+reading at all.

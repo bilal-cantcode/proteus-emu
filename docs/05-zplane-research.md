@@ -97,7 +97,14 @@ What works, verified:
 - It accepts MIDI, processes blocks and renders to WAV through our own headless
   host with no audio device, no window and no GUI anywhere.
 
-**The InstallShield installer was never needed.** `Bin.cab` inside the download is
+**The InstallShield installer was never needed** -- TO LOAD THE PLUGIN. Correcting this
+after the fact: it IS needed to load a BANK, and that turns out to be the whole measurement.
+Opening a bank calls `SQLDriverConnectW` with
+`DRIVER={Microsoft Access Driver (*.mdb)}; DBQ=C:\Program Files (x86)\Common Files\Creative
+Professional\Emulator X\Library.mdb`, which returns -1 with `can't find driver filename` --
+Wine has no Access ODBC driver, and the catalogue the installer would have written is not
+there. File > Open then fails SILENTLY, with no error dialog, for a Proteus 2000 `.exb` and for
+VX's own bundled bank alike. See section M of the working log. `Bin.cab` inside the download is
 an ordinary Microsoft cabinet, so `cabextract` lifts `ProteusVX.dll`,
 `ProteusVX.exe` and the bundled *Proteus X Composer* bank straight out of it. That
 sidesteps the 2006 InstallShield package and Creative's registration components

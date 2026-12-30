@@ -124,6 +124,425 @@ static void dispatchStr(AEffect* fx, int32_t op, int32_t idx, char* buf, size_t 
 #define MAX_CC 64
 #define MAX_PV 64
 
+
+/* ---- scripted editor control ------------------------------------------
+   Wine's window is not an app macOS can see, so the usual background
+   screenshot-and-click tools cannot reach it, and the only alternative is to
+   take over the whole screen while somebody is working. So the host captures
+   its own window and posts its own clicks: PrintWindow for the picture,
+   PostMessage for the input. Both are ordinary Win32, aimed at a window this
+   process created. Nothing reads inside the plugin. */
+
+static int saveWindowBmp(HWND win, const char* path)
+{
+    RECT rc;
+    if (!GetClientRect(win, &rc)) return 0;
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return 0;
+
+    HDC winDc = GetDC(win);
+    HDC memDc = CreateCompatibleDC(winDc);
+    HBITMAP bmp = CreateCompatibleBitmap(winDc, w, h);
+    HGDIOBJ old = SelectObject(memDc, bmp);
+
+    /* PW_RENDERFULLCONTENT (2) makes a plugin that draws through its own child
+       windows come out whole rather than as a grey rectangle. */
+    if (!PrintWindow(win, memDc, 2))
+        BitBlt(memDc, 0, 0, w, h, winDc, 0, 0, SRCCOPY);
+
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = w;
+    bi.bmiHeader.biHeight      = -h;          /* top-down */
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 24;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    int stride = ((w * 3) + 3) & ~3;
+    unsigned char* pix = (unsigned char*)malloc((size_t)stride * (size_t)h);
+    int ok = pix && GetDIBits(memDc, bmp, 0, (UINT)h, pix, &bi, DIB_RGB_COLORS);
+
+    if (ok) {
+        FILE* f = fopen(path, "wb");
+        if (f) {
+            unsigned int dataSize = (unsigned int)stride * (unsigned int)h;
+            unsigned int fileSize = 14 + sizeof(BITMAPINFOHEADER) + dataSize;
+            unsigned char hdr[14] = { 'B','M' };
+            memcpy(hdr + 2, &fileSize, 4);
+            unsigned int off = 14 + sizeof(BITMAPINFOHEADER);
+            memcpy(hdr + 10, &off, 4);
+            /* biHeight positive in the file, rows written bottom-up. */
+            BITMAPINFOHEADER fh = bi.bmiHeader;
+            fh.biHeight = h;
+            fh.biSizeImage = dataSize;
+            fwrite(hdr, 1, 14, f);
+            fwrite(&fh, 1, sizeof fh, f);
+            for (int y = h - 1; y >= 0; --y) fwrite(pix + (size_t)y * stride, 1, (size_t)stride, f);
+            fclose(f);
+        } else ok = 0;
+    }
+
+    free(pix);
+    SelectObject(memDc, old);
+    DeleteObject(bmp);
+    DeleteDC(memDc);
+    ReleaseDC(win, winDc);
+    return ok;
+}
+
+/* The deepest child at a point, so a click reaches the control rather than the
+   frame around it. Coordinates are client-relative to our own window. */
+static HWND childAt(HWND win, int x, int y, int* lx, int* ly)
+{
+    POINT pt; pt.x = x; pt.y = y;
+    ClientToScreen(win, &pt);          /* walk down from a SCREEN point */
+    HWND cur = win;
+    for (int depth = 0; depth < 8; ++depth) {
+        POINT local = pt;
+        ScreenToClient(cur, &local);
+        HWND next = ChildWindowFromPointEx(cur, local, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+        if (!next || next == cur) break;
+        cur = next;
+    }
+    POINT local = pt;
+    ScreenToClient(cur, &local);
+    *lx = local.x; *ly = local.y;
+    return cur;
+}
+
+/* ---- editor mode -------------------------------------------------------
+   The VST2 editor opcodes, from the same published description of the
+   interface as the rest of vst2_abi.h. This opens the PLUGIN'S OWN window so a
+   person can do the one thing the host cannot script -- load a bank -- after
+   which --dump-chunk captures the result and every later render is headless
+   again. No plugin internals are read; this is the host side of the editor
+   contract, exactly as a DAW implements it. */
+#define effEditGetRect   13
+#define effEditOpen      14
+#define effEditClose     15
+#define effEditIdle      19
+
+typedef struct { short top, left, bottom, right; } VstERect;
+
+static AEffect* g_editFx = NULL;
+
+static void runScriptCommand(HWND win, char* cmd);
+#define WM_SCRIPT_CMD_FWD (WM_APP + 7)
+
+static LRESULT CALLBACK editWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    /* Handled HERE and not in the message pump: a modal dialog (File > Open) runs its own
+       GetMessage loop, which dispatches to this procedure but never returns to ours. Commands
+       sent while such a dialog is up were being swallowed, which is exactly when they are most
+       needed -- there is no other way to type a path into it. */
+    if (m == WM_SCRIPT_CMD_FWD) {
+        char* cmd = (char*)l;
+        runScriptCommand(h, cmd);
+        free(cmd);
+        return 0;
+    }
+    if (m == WM_CLOSE)   { PostQuitMessage(0); return 0; }
+    if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    return DefWindowProcA(h, m, w, l);
+}
+
+static HWND g_editWin = NULL;
+
+#define WM_SCRIPT_CMD WM_SCRIPT_CMD_FWD
+
+/* Reads one command per line and hands it to the window's own thread: Win32 UI
+   calls must happen on the thread that owns the window. */
+static DWORD WINAPI scriptThread(LPVOID param)
+{
+    HWND win = (HWND)param;
+    char line[1024];
+    while (fgets(line, sizeof line, stdin)) {
+        size_t n = strlen(line);
+        while (n && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = 0;
+        if (!n) continue;
+        char* copy = _strdup(line);
+        PostMessageA(win, WM_SCRIPT_CMD, 0, (LPARAM)copy);
+        if (!strcmp(line, "quit")) break;
+    }
+    return 0;
+}
+
+/* The window tree, so a control can be addressed by handle instead of by
+   guessing at a pixel. */
+static BOOL CALLBACK dumpChild(HWND h, LPARAM depth)
+{
+    char cls[128] = {0}, txt[256] = {0};
+    GetClassNameA(h, cls, sizeof cls - 1);
+    GetWindowTextA(h, txt, sizeof txt - 1);
+    RECT r; GetWindowRect(h, &r);
+    printf("  hwnd %p  %-28s [%4ld,%4ld %4ldx%4ld]  %s\n",
+           (void*)h, cls, (long)r.left, (long)r.top,
+           (long)(r.right - r.left), (long)(r.bottom - r.top), txt);
+    EnumChildWindows(h, dumpChild, depth + 1);
+    return TRUE;
+}
+
+static BOOL CALLBACK dumpTopWindow(HWND h, LPARAM unused)
+{
+    (void)unused;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    char cls[128] = {0}, txt[256] = {0};
+    GetClassNameA(h, cls, sizeof cls - 1);
+    GetWindowTextA(h, txt, sizeof txt - 1);
+    RECT r; GetWindowRect(h, &r);
+    printf("  hwnd %p  %s  vis=%d  [%4ld,%4ld %4ldx%4ld]  %s\n",
+           (void*)h, cls, IsWindowVisible(h) ? 1 : 0,
+           (long)r.left, (long)r.top, (long)(r.right - r.left), (long)(r.bottom - r.top), txt);
+    return TRUE;
+}
+
+static void dumpMenu(HMENU m, int depth)
+{
+    if (!m) return;
+    int n = GetMenuItemCount(m);
+    for (int i = 0; i < n; ++i) {
+        char label[256] = {0};
+        GetMenuStringA(m, (UINT)i, label, sizeof label - 1, MF_BYPOSITION);
+        HMENU sub = GetSubMenu(m, i);
+        UINT id = GetMenuItemID(m, i);
+        printf("  %*smenu[%d] id=%u %s%s\n", depth * 2, "", i,
+               (unsigned)id, label, sub ? "  ->" : "");
+        if (sub && depth < 3) dumpMenu(sub, depth + 1);
+    }
+}
+
+static void runScriptCommand(HWND win, char* cmd)
+{
+    {
+        void* hp = NULL; int id = 0;
+        char sub[64] = {0};
+        char pbuf[512];
+        if (!strcmp(cmd, "topwin")) {
+            printf("--- top-level windows of this process ---\n");
+            EnumWindows(dumpTopWindow, 0);
+            printf("--- end ---\n"); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "treew %p", &hp) == 1) {
+            printf("--- window tree of %p ---\n", hp);
+            EnumChildWindows((HWND)hp, dumpChild, 0);
+            printf("--- end ---\n"); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "shotw %p %511s", &hp, pbuf) == 2) {
+            int ok = saveWindowBmp((HWND)hp, pbuf);
+            printf("%s shotw %s\n", ok ? "OK" : "ERR", pbuf); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "settext %p %511[^\n]", &hp, pbuf) == 2) {
+            SendMessageA((HWND)hp, WM_SETTEXT, 0, (LPARAM)pbuf);
+            printf("OK settext %p\n", hp); fflush(stdout); return;
+        }
+        if (!strcmp(cmd, "tree")) {
+            printf("--- window tree ---\n");
+            EnumChildWindows(win, dumpChild, 0);
+            printf("--- end ---\n"); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "menu %p", &hp) == 1) {
+            HMENU m = GetMenu((HWND)hp);
+            printf("--- menu of %p (%s) ---\n", hp, m ? "present" : "none");
+            dumpMenu(m, 0);
+            printf("--- end ---\n"); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "textw %p %511[^\n]", &hp, pbuf) == 2) {
+            /* TYPED, not poked. A common dialog reads its filename from the ComboBoxEx that
+               owns this edit, and a WM_SETTEXT straight at the inner edit does not tell the
+               combo anything -- the dialog then closes having selected nothing, which is
+               exactly what it did. Characters make it notify. */
+            SetFocus((HWND)hp);
+            SendMessageA((HWND)hp, EM_SETSEL, 0, -1);
+            SendMessageA((HWND)hp, WM_CLEAR, 0, 0);
+            for (const char* c = pbuf; *c; ++c)
+                SendMessageA((HWND)hp, WM_CHAR, (WPARAM)(unsigned char)*c, 1);
+            printf("OK textw %p\n", hp); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "keyw %p %d", &hp, &id) == 2) {
+            SetFocus((HWND)hp);
+            SendMessageA((HWND)hp, WM_KEYDOWN, (WPARAM)id, 1);
+            SendMessageA((HWND)hp, WM_CHAR,    (WPARAM)id, 1);
+            SendMessageA((HWND)hp, WM_KEYUP,   (WPARAM)id, 1);
+            printf("OK keyw %p %d\n", hp, id); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "bmclick %p", &hp) == 1) {
+            /* What a real click on a button does. WM_COMMAND/IDOK straight at a common
+               dialog skips its own filename handling and it closes having selected
+               nothing -- which is exactly what happened the first time. */
+            SendMessageA((HWND)hp, BM_CLICK, 0, 0);
+            printf("OK bmclick %p\n", hp); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "send %p %d", &hp, &id) == 2) {
+            LRESULT r = SendMessageA((HWND)hp, WM_COMMAND, (WPARAM)id, 0);
+            printf("OK send %p %d -> %ld\n", hp, id, (long)r); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "cmd %p %d", &hp, &id) == 2) {
+            PostMessageA((HWND)hp, WM_COMMAND, (WPARAM)id, 0);
+            printf("OK cmd %p %d\n", hp, id); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "combo %p", &hp) == 1) {
+            LRESULT n = SendMessageA((HWND)hp, CB_GETCOUNT, 0, 0);
+            printf("--- combo %p : %ld items ---\n", hp, (long)n);
+            for (LRESULT i = 0; i < n && i < 400; ++i) {
+                char t[256] = {0};
+                SendMessageA((HWND)hp, CB_GETLBTEXT, (WPARAM)i, (LPARAM)t);
+                printf("  [%3ld] %s\n", (long)i, t);
+            }
+            printf("--- end ---\n"); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "setcombo %p %d", &hp, &id) == 2) {
+            SendMessageA((HWND)hp, CB_SETCURSEL, (WPARAM)id, 0);
+            HWND parent = GetParent((HWND)hp);
+            PostMessageA(parent, WM_COMMAND,
+                         MAKEWPARAM(GetDlgCtrlID((HWND)hp), CBN_SELCHANGE), (LPARAM)hp);
+            printf("OK setcombo %p %d\n", hp, id); fflush(stdout); return;
+        }
+        if (sscanf(cmd, "wtext %p", &hp) == 1) {
+            char t[1024] = {0};
+            SendMessageA((HWND)hp, WM_GETTEXT, sizeof t - 1, (LPARAM)t);
+            printf("TEXT %p: %s\n", hp, t); fflush(stdout); return;
+        }
+        (void)sub;
+    }
+
+    char path[512];
+    int x = 0, y = 0, vk = 0;
+
+    if (sscanf(cmd, "shot %511s", path) == 1) {
+        int ok = saveWindowBmp(win, path);
+        printf("%s shot %s\n", ok ? "OK" : "ERR", path);
+    } else if (sscanf(cmd, "click %d %d", &x, &y) == 2 ||
+               sscanf(cmd, "dblclick %d %d", &x, &y) == 2) {
+        const int dbl = (cmd[0] == 'd');
+        int lx = 0, ly = 0;
+        HWND target = childAt(win, x, y, &lx, &ly);
+        LPARAM lp = MAKELPARAM(lx, ly);
+        PostMessageA(target, WM_MOUSEMOVE, 0, lp);
+        PostMessageA(target, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+        PostMessageA(target, WM_LBUTTONUP, 0, lp);
+        if (dbl) {
+            PostMessageA(target, WM_LBUTTONDBLCLK, MK_LBUTTON, lp);
+            PostMessageA(target, WM_LBUTTONUP, 0, lp);
+        }
+        printf("OK %s %d %d -> hwnd %p local %d %d\n",
+               dbl ? "dblclick" : "click", x, y, (void*)target, lx, ly);
+    } else if (sscanf(cmd, "key %d", &vk) == 1) {
+        HWND focus = GetFocus();
+        if (!focus) focus = win;
+        PostMessageA(focus, WM_KEYDOWN, (WPARAM)vk, 0);
+        PostMessageA(focus, WM_KEYUP,   (WPARAM)vk, 0);
+        printf("OK key %d\n", vk);
+    } else if (!strncmp(cmd, "text ", 5)) {
+        HWND focus = GetFocus();
+        if (!focus) focus = win;
+        for (const char* c = cmd + 5; *c; ++c)
+            PostMessageA(focus, WM_CHAR, (WPARAM)(unsigned char)*c, 0);
+        printf("OK text\n");
+    } else if (sscanf(cmd, "chunk %511s", path) == 1) {
+        void* cp = NULL;
+        intptr_t n = g_editFx ? g_editFx->dispatcher(g_editFx, effGetChunk, 0, 0, &cp, 0.0f) : 0;
+        if (n > 0 && cp) {
+            FILE* cf = fopen(path, "wb");
+            if (cf) { fwrite(cp, 1, (size_t)n, cf); fclose(cf);
+                      printf("OK chunk %ld bytes -> %s\n", (long)n, path); }
+            else printf("ERR chunk cannot write %s\n", path);
+        } else printf("ERR chunk plugin returned nothing\n");
+    } else if (!strcmp(cmd, "quit")) {
+        PostQuitMessage(0);
+        printf("OK quit\n");
+    } else {
+        printf("ERR unknown command: %s\n", cmd);
+    }
+    fflush(stdout);
+}
+
+/* Returns 0 on success. Blocks until the window is closed. */
+static int runEditor(AEffect* fx, int script)
+{
+    if (!(fx->flags & effFlagsHasEditor)) {
+        fprintf(stderr, "ERROR: plugin reports no editor\n");
+        return 1;
+    }
+
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc   = editWndProc;
+    wc.hInstance     = GetModuleHandleA(NULL);
+    wc.hCursor       = LoadCursorA(NULL, (LPCSTR)IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = "ProteusEmuVstEditor";
+    if (!RegisterClassA(&wc)) {
+        fprintf(stderr, "ERROR: RegisterClass failed (%lu)\n", (unsigned long)GetLastError());
+        return 1;
+    }
+
+    /* Ask the plugin how big it wants to be, before opening: some plugins
+       report a rect only after effEditOpen, so fall back and resize later. */
+    int w = 1000, h = 700;
+    VstERect* r = NULL;
+    fx->dispatcher(fx, effEditGetRect, 0, 0, &r, 0.0f);
+    if (r && r->right > r->left && r->bottom > r->top) {
+        w = r->right - r->left;
+        h = r->bottom - r->top;
+        printf("editor rect : %dx%d (before open)\n", w, h);
+    }
+
+    HWND win = CreateWindowExA(0, wc.lpszClassName, "Proteus VX - load a bank, then close me",
+                               WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                               w + 16, h + 38, NULL, NULL, wc.hInstance, NULL);
+    if (!win) {
+        fprintf(stderr, "ERROR: CreateWindow failed (%lu)\n", (unsigned long)GetLastError());
+        return 1;
+    }
+
+    if (!fx->dispatcher(fx, effEditOpen, 0, 0, (void*)win, 0.0f))
+        printf("editor open : plugin returned 0 (may still have opened)\n");
+
+    r = NULL;
+    fx->dispatcher(fx, effEditGetRect, 0, 0, &r, 0.0f);
+    if (r && r->right > r->left && r->bottom > r->top) {
+        w = r->right - r->left;
+        h = r->bottom - r->top;
+        printf("editor rect : %dx%d (after open)\n", w, h);
+        SetWindowPos(win, NULL, 0, 0, w + 16, h + 38, SWP_NOMOVE | SWP_NOZORDER);
+    }
+
+    g_editFx = fx;
+    g_editWin = win;
+    if (script) {
+        DWORD tid = 0;
+        CreateThread(NULL, 0, scriptThread, (void*)win, 0, &tid);
+        printf("script      : ready. Commands: shot <f> | click x y | dblclick x y | "
+               "key <vk> | text <s> | chunk <f> | quit\n");
+    }
+    ShowWindow(win, SW_SHOW);
+    UpdateWindow(win);
+    SetForegroundWindow(win);
+    printf("editor      : open. Load a bank in the plugin, then close the window.\n");
+    fflush(stdout);
+
+    /* A plugin editor needs regular idle calls to repaint and to run its own
+       animation; without them many editors draw once and freeze. */
+    SetTimer(win, 1, 30, NULL);
+
+    MSG msg;
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_TIMER && msg.hwnd == win)
+            fx->dispatcher(fx, effEditIdle, 0, 0, NULL, 0.0f);
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+
+    KillTimer(win, 1);
+    fx->dispatcher(fx, effEditClose, 0, 0, NULL, 0.0f);
+    printf("editor      : closed\n");
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     const char* pluginPath = NULL;
@@ -131,6 +550,8 @@ int main(int argc, char** argv)
     const char* dumpChunk  = NULL;   /* write the plugin's state chunk here */
     const char* loadChunk  = NULL;   /* restore a state chunk before rendering */
     int   probe    = 0;
+    int   editor   = 0;
+    int   script   = 0;
     int   program  = -1;
     int   note     = 60, velocity = 100;
     int   noteMs   = 2000, tailMs = 500, preMs = 200;
@@ -143,6 +564,8 @@ int main(int argc, char** argv)
         if      (!strcmp(argv[i], "--plugin") && i + 1 < argc) pluginPath = argv[++i];
         else if (!strcmp(argv[i], "--out")    && i + 1 < argc) outPath    = argv[++i];
         else if (!strcmp(argv[i], "--probe"))                 probe      = 1;
+        else if (!strcmp(argv[i], "--editor"))                editor     = 1;
+        else if (!strcmp(argv[i], "--script"))                script     = 1;
         else if (!strcmp(argv[i], "--dump-chunk") && i + 1 < argc) dumpChunk = argv[++i];
         else if (!strcmp(argv[i], "--chunk")      && i + 1 < argc) loadChunk = argv[++i];
         else if (!strcmp(argv[i], "--program")&& i + 1 < argc) program    = atoi(argv[++i]);
@@ -172,7 +595,8 @@ int main(int argc, char** argv)
         fprintf(stderr, "usage: vsthost --plugin <plugin.dll> [--probe] [--out f.wav]\n"
                         "   [--program N] [--note N] [--vel N] [--chan N]\n"
                         "   [--cc [chan:]num=val ...] [--param idx=val ...]\n"
-                        "   [--sr Hz] [--block N] [--pre-ms N] [--note-ms N] [--tail-ms N]\n");
+                        "   [--sr Hz] [--block N] [--pre-ms N] [--note-ms N] [--tail-ms N]\n"
+                        "   [--editor]  open the plugin's own window and wait for it to close\n");
         return 2;
     }
 
@@ -221,6 +645,11 @@ int main(int argc, char** argv)
         intptr_t rc = fx->dispatcher(fx, effSetChunk, 0, (intptr_t)cn, cb, 0.0f);
         printf("setChunk    : %ld bytes -> rc=%ld\n", cn, (long)rc);
         fflush(stdout);
+    }
+
+    if (editor || script) {
+        int rc = runEditor(fx, script);
+        if (rc != 0) return rc;
     }
 
     if (dumpChunk) {

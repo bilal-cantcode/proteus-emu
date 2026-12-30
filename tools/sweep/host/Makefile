@@ -3,7 +3,9 @@
 # process cannot load a 32-bit DLL.
 CC      := i686-w64-mingw32-gcc
 CFLAGS  := -O2 -Wall -Wextra -std=gnu99
-LDFLAGS := -lole32 -lwinmm -static-libgcc
+# user32/gdi32: the scripted editor mode captures its own window and posts its own
+# input, so it needs the windowing and drawing libraries the headless path never did.
+LDFLAGS := -lole32 -lwinmm -luser32 -lgdi32 -static-libgcc
 
 all: vsthost.exe refplug.dll
 
