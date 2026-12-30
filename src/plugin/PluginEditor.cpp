@@ -384,9 +384,16 @@ void ProteusEmuEditor::resized()
     const int gap = juce::jmax(3, juce::roundToInt(7.0f * uiScale));
     const bool compact = getWidth() < t::kCompactWidth;
 
-    // Floor of 44, for the same reason the performance strip has one: master volume, the page
+    // Floor of 44, for the same reason the performance strip has one: the volume knobs, the page
     // tabs and the bank button all live here and all get used with the show running.
-    topBarArea = r.removeFromTop(juce::jmax(44, juce::roundToInt((compact ? 46.0f : 54.0f) * uiScale)));
+    //
+    // 70 and not 54 on a full-size window, because a ParamKnob drops its caption below
+    // kMinKnobSize + two text rows (see ParamKnob::resized) and 54 minus the bar's own 6px inset
+    // top and bottom is 42 -- under it. Two unlabelled knobs side by side is worse than one: with
+    // one you can guess, with two you cannot tell which is which. The compact height and the
+    // floor are untouched, so the 800x480 Pi layout is as it was and sheds the captions there,
+    // where the window simply has no room for them.
+    topBarArea = r.removeFromTop(juce::jmax(44, juce::roundToInt((compact ? 46.0f : 70.0f) * uiScale)));
     r.removeFromTop(gap);
 
     {
@@ -417,8 +424,8 @@ void ProteusEmuEditor::resized()
                                      .withSizeKeepingCentre(juce::roundToInt(96.0f * uiScale),
                                                             juce::roundToInt(24.0f * uiScale)));
         bar.removeFromLeft(gap);
-        arpToggle.setBounds(bar.removeFromLeft(juce::roundToInt(52.0f * uiScale))
-                                .withSizeKeepingCentre(juce::roundToInt(52.0f * uiScale),
+        arpToggle.setBounds(bar.removeFromLeft(juce::roundToInt(68.0f * uiScale))
+                                .withSizeKeepingCentre(juce::roundToInt(68.0f * uiScale),
                                                        juce::roundToInt(24.0f * uiScale)));
         bar.removeFromLeft(gap);
         partSelector.setBounds(bar.removeFromLeft(juce::roundToInt(84.0f * uiScale))

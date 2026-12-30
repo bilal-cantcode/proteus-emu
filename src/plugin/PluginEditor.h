@@ -58,7 +58,9 @@ private:
     juce::TextButton loadBankButton{ "LOAD BANK" };
     /// The arp runs on ANY preset, including the many that never had a riff in the ROM: it is a
     /// performance control here, like the front panel's, not a property of the preset.
-    juce::TextButton arpToggle{ "ARP" };
+    /// Named ARP ON, not ARP: the page tab two controls to its left is also called ARP, and a
+    /// player reaching for one in a hurry got the other.
+    juce::TextButton arpToggle{ "ARP ON" };
 
     // --- auditioning: a picker and a keyboard -------------------------------------------------
     //
