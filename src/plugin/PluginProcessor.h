@@ -33,6 +33,7 @@
 #include "ArpLibrary.h"
 #include "UiTelemetry.h"
 #include "proteus/ArpPattern.h"
+#include "proteus/ArpPlayer.h"
 #include "proteus/Bank.h"
 #include "proteus/PresetTree.h"
 #include "proteus/Envelope.h"
@@ -293,9 +294,51 @@ public:
     /// queue was full, which the caller may ignore.
     bool pushKeyEvent(std::uint8_t status, int note, int velocity) noexcept;
 
+    // --- the arpeggiator -----------------------------------------------------------------------
+    //
+    // `proteus::ArpPlayer` has been built, tested and decoded for a while, and until now it
+    // appeared NOWHERE in this wrapper: the library scanned patterns, the page listed them, the
+    // processor published the selected one by pointer swap -- and nothing ever played it. The
+    // host rig has carried `midi-panic-sequencer` as PENDING for exactly that reason.
+    //
+    // Deliberately a PLAYER-CHOSEN pattern, not a preset-assigned one. A preset that never had a
+    // riff in the ROM can be given any pattern in the library, because the arp here is a
+    // performance control like the front panel's, not a property of the preset.
+    [[nodiscard]] bool isArpEnabled() const noexcept {
+        return arpEnabled.load(std::memory_order_relaxed);
+    }
+    /// Message thread. Turning it off releases anything the arp is holding on the next block.
+    void setArpEnabled(bool shouldBeOn) noexcept;
+
 private:
     /// Drains the key queue into `buffer` at sample 0. Audio thread; lock-free, no allocation.
     void drainKeyEvents(juce::MidiBuffer& buffer) noexcept;
+
+    /// Turns the arp's output into engine notes. A member, not a local: `processBlock` may not
+    /// allocate, and a sink built per block would.
+    struct EngineArpSink : proteus::ArpSink {
+        void arpNoteOn(int, int note, int velocity, proteus::ArpDest dest) noexcept override;
+        void arpNoteOff(int, int note, proteus::ArpDest dest) noexcept override;
+        ProteusEmuProcessor* owner{ nullptr };
+        /// Where this block's generated notes go. Set once per block by `runArp`.
+        juce::MidiBuffer* out{ nullptr };
+    };
+
+    /// Pulls the player's own keys out of `midi`, feeds them to the arp, and puts the arp's
+    /// notes back in their place at the right sample offsets -- so everything downstream, the
+    /// chunked render included, stays sample-accurate and needs no knowledge of the arp.
+    void runArp(juce::MidiBuffer& midi, int numSamples) noexcept;
+
+    /// Scratch for `runArp`. A member so the swap never allocates; sized in prepareToPlay.
+    juce::MidiBuffer arpScratch;
+
+    proteus::ArpPlayer arpPlayer;
+    EngineArpSink      arpSink;
+    std::atomic<bool>  arpEnabled{ false };
+    /// The slot the player last took its pattern from, so a swap is noticed once rather than
+    /// re-applied every block.
+    int  arpSlotInUse{ -1 };
+    bool arpWasEnabled{ false };
 
     juce::AbstractFifo keyFifo{ kKeyQueueCapacity };
     std::array<KeyEvent, static_cast<std::size_t>(kKeyQueueCapacity)> keyQueue{};

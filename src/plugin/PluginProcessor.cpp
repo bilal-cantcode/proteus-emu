@@ -247,6 +247,14 @@ bool ProteusEmuProcessor::isBusesLayoutSupported(const BusesLayout& layout) cons
 void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     engine.prepare(sampleRate);
+
+    arpSink.owner = this;
+    arpPlayer.prepare(sampleRate);
+    arpPlayer.reset();
+    arpSlotInUse = -1;
+    // 512 events is well past what a pattern can emit in one block, and reserving here means the
+    // swap in runArp never allocates on the audio thread.
+    arpScratch.ensureSize(512 * 4);
     // docs/11 section 3: a sample-rate or buffer-size change mid-session must not leave a voice
     // behind at the old rate.
     engine.allNotesOff();
@@ -586,6 +594,10 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             renderSpan(left + offset, right != nullptr ? right + offset : nullptr, count);
         }
     };
+
+    // The arp rewrites `midi` in place when it is on: the player's keys go in, the pattern's
+    // notes come out. Everything below is unchanged and does not know the arp exists.
+    runArp(midi, numSamples);
 
     int cursor = 0;
     for (const juce::MidiMessageMetadata metadata : midi) {
@@ -1063,6 +1075,88 @@ bool ProteusEmuProcessor::pushKeyEvent(std::uint8_t status, int note, int veloci
                   static_cast<std::uint8_t>(note),
                   static_cast<std::uint8_t>(juce::jlimit(0, 127, velocity)) };
     return true;
+}
+
+void ProteusEmuProcessor::EngineArpSink::arpNoteOn(int offset, int note, int velocity,
+                                                   proteus::ArpDest dest) noexcept
+{
+    // `ArpDest` can also mean "out of the MIDI port". Nothing routes MIDI out of this plugin yet,
+    // so those are dropped rather than played internally -- playing them would be a different
+    // sound from what the player asked for, which is worse than silence from a route we do not
+    // support.
+    if (out == nullptr || !proteus::toInternal(dest)) return;
+    out->addEvent(juce::MidiMessage::noteOn(1, note, static_cast<juce::uint8>(velocity)), offset);
+}
+
+void ProteusEmuProcessor::EngineArpSink::arpNoteOff(int offset, int note,
+                                                    proteus::ArpDest dest) noexcept
+{
+    if (out == nullptr || !proteus::toInternal(dest)) return;
+    out->addEvent(juce::MidiMessage::noteOff(1, note), offset);
+}
+
+void ProteusEmuProcessor::setArpEnabled(bool shouldBeOn) noexcept
+{
+    arpEnabled.store(shouldBeOn, std::memory_order_relaxed);
+}
+
+void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcept
+{
+    const bool on = arpEnabled.load(std::memory_order_relaxed);
+
+    if (!on) {
+        // Turning it off must not leave the pattern's last notes hanging: the engine has note-ons
+        // the player never sent and will never send a matching key-up for.
+        if (arpWasEnabled) {
+            arpScratch.clear();
+            arpSink.out = &arpScratch;
+            arpPlayer.allNotesOff(0, arpSink);
+            arpPlayer.reset();
+            arpSink.out = nullptr;
+            midi.addEvents(arpScratch, 0, numSamples, 0);
+            arpWasEnabled = false;
+        }
+        return;
+    }
+    arpWasEnabled = true;
+
+    // Pick up a pattern the message thread published, once per swap rather than every block.
+    const int slot = liveSlot.load(std::memory_order_acquire);
+    if (slot != arpSlotInUse) {
+        // Only mark the slot as taken if it was: setPattern refuses a pattern it has no room to
+        // retire the old one for, and swallowing that would leave the arp playing the previous
+        // pattern for ever with nothing to say so.
+        if (arpPlayer.setPattern(publishedSlots[static_cast<std::size_t>(slot)]))
+            arpSlotInUse = slot;
+    }
+    arpPlayer.collectRetired();
+
+    // The player's keys drive the arp instead of the engine. Everything else -- CCs, panic,
+    // program change -- passes straight through untouched.
+    arpScratch.clear();
+    for (const juce::MidiMessageMetadata m : midi) {
+        const juce::MidiMessage msg = m.getMessage();
+        const int at = juce::jlimit(0, numSamples, m.samplePosition);
+        if (msg.isNoteOn())        arpPlayer.noteOn(msg.getNoteNumber(), msg.getVelocity(), at);
+        else if (msg.isNoteOff())  arpPlayer.noteOff(msg.getNoteNumber(), at);
+        else                       arpScratch.addEvent(msg, at);
+    }
+
+    proteus::ArpTransport transport;
+    if (auto* playHead = getPlayHead()) {
+        if (const auto pos = playHead->getPosition()) {
+            transport.valid   = true;
+            transport.playing = pos->getIsPlaying();
+            if (const auto ppq = pos->getPpqPosition()) transport.ppqPosition = *ppq;
+            if (const auto bpm = pos->getBpm())         transport.bpm         = *bpm;
+        }
+    }
+
+    arpSink.out = &arpScratch;
+    arpPlayer.processBlock(transport, numSamples, arpSink);
+    arpSink.out = nullptr;
+
+    midi.swapWith(arpScratch);
 }
 
 void ProteusEmuProcessor::drainKeyEvents(juce::MidiBuffer& buffer) noexcept

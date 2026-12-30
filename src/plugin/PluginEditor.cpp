@@ -27,6 +27,13 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
     loadBankButton.onClick = [this] { chooseBank(); };
     addAndMakeVisible(loadBankButton);
 
+    arpToggle.setClickingTogglesState(true);
+    arpToggle.setToggleState(proteus.isArpEnabled(), juce::dontSendNotification);
+    arpToggle.setTooltip("Play the selected pattern from the Arp page. Works on any preset, "
+                         "including ones the ROM never gave a riff.");
+    arpToggle.onClick = [this] { proteus.setArpEnabled(arpToggle.getToggleState()); };
+    addAndMakeVisible(arpToggle);
+
     // --- the picker and the keyboard -----------------------------------------------------
     addAndMakeVisible(presetPanel);
     presetPanel.onPresetChosen = [this](int presetIndex) {
@@ -345,6 +352,10 @@ void ProteusEmuEditor::resized()
         loadBankButton.setBounds(bar.removeFromLeft(juce::roundToInt(96.0f * uiScale))
                                      .withSizeKeepingCentre(juce::roundToInt(96.0f * uiScale),
                                                             juce::roundToInt(24.0f * uiScale)));
+        bar.removeFromLeft(gap);
+        arpToggle.setBounds(bar.removeFromLeft(juce::roundToInt(52.0f * uiScale))
+                                .withSizeKeepingCentre(juce::roundToInt(52.0f * uiScale),
+                                                       juce::roundToInt(24.0f * uiScale)));
         bar.removeFromLeft(gap);
         partSelector.setBounds(bar.removeFromLeft(juce::roundToInt(84.0f * uiScale))
                                    .withSizeKeepingCentre(juce::roundToInt(84.0f * uiScale),

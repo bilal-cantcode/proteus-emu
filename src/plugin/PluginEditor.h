@@ -53,6 +53,9 @@ private:
     // --- top bar -------------------------------------------------------------------------
     SegmentedControl pageTabs{ { "SYNTH", "ARP" } };
     juce::TextButton loadBankButton{ "LOAD BANK" };
+    /// The arp runs on ANY preset, including the many that never had a riff in the ROM: it is a
+    /// performance control here, like the front panel's, not a property of the preset.
+    juce::TextButton arpToggle{ "ARP" };
 
     // --- auditioning: a picker and a keyboard -------------------------------------------------
     //
