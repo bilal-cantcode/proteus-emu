@@ -136,6 +136,7 @@ void VoiceGroup<Lanes>::retire(int lane) noexcept {
     // takes it out of the filter block, so a group with no live filtered voice does
     // no filter work at all.
     laneModel_[lane] = 0;
+    laneQ01_[lane]   = filterQ01_;
     filtL_.resetLane(lane);
     filtR_.resetLane(lane);
 
@@ -179,6 +180,7 @@ void VoiceGroup<Lanes>::start(int lane, const SampleRef* sample, std::uint8_t ro
     // malformed lane latches too: it is a live voice, and if the type changes while
     // it is held, it must still be playing the type it started with.
     laneModel_[lane] = filterType_;
+    laneQ01_[lane]   = filterQ01_;
     if (filterType_ > 0) {
         filtL_.noteOn(lane, filterType_, filterQ01_, filterFreq01_);
         filtR_.noteOn(lane, filterType_, filterQ01_, filterFreq01_);
@@ -315,9 +317,19 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     filterQ01_    = savedQ;
     filterFreq01_ = savedFreq;
 
-    // `start()` set the lane's baselines from the engine-wide Freq; correct them to the preset's.
-    baseFreq01_[lane] = program->filterFreq01;
-    laneFreq01_[lane] = program->filterFreq01;
+    // `start()` set the lane's baselines from the engine-wide Freq; correct them to the preset's
+    // ONLY under the same test the latch above makes.
+    //
+    // THIS LINE IS WHY GUARDING THE LATCH CHANGED NOTHING. `start()` latched the player's Freq
+    // and then these two lines handed the stored Freq straight back, from where the very first
+    // `updateModulation()` of the render pushes it into the live filter with
+    // `filtL_.setFreq01(l, baseFreq01_[l] + mod)`. The stored 0 arrived one control block later
+    // by a second road, so the measured levels did not move by a single sample. Measured over
+    // 7,331 presets: with the latch guarded alone, mean peak 1.068; with this guarded too, 1.449.
+    if (type.bypass || type.known) {
+        baseFreq01_[lane] = program->filterFreq01;
+        laneFreq01_[lane] = program->filterFreq01;
+    }
     basePan_[lane]    = static_cast<float>(program->pan) + panTrim_[lane];
 
     // Pitch: transpose shifts the keyboard assignment without resampling, so it is already in the
@@ -376,8 +388,12 @@ void VoiceGroup<Lanes>::applyNoteOnModulation(int lane, const LayerProgram& prog
     // note-on value is consumed.
     const float resMod = mod_.latchedValue(lane, ModDest::FilterRes);
     if (resMod != 0.0f && laneModel_[lane] > 0) {
-        const float q = clampf(program.filterQ01 + resMod * modscale::kFilterResSpanAtFullScale,
+        // Summed into the Q THIS LANE LATCHED, not into the preset's stored Q: for a layer whose
+        // filter code did not resolve the stored Q is dead data, exactly as the stored Freq is,
+        // and the lane is running the player's model with the player's Q.
+        const float q = clampf(laneQ01_[lane] + resMod * modscale::kFilterResSpanAtFullScale,
                                0.0f, 1.0f);
+        laneQ01_[lane] = q;
         filtL_.noteOn(lane, laneModel_[lane], q, baseFreq01_[lane]);
         filtR_.noteOn(lane, laneModel_[lane], q, baseFreq01_[lane]);
     }
@@ -589,8 +605,11 @@ void VoiceGroup<Lanes>::guardFinite(int len) noexcept {
         // noteOn() zeroes the lane's section states and rebuilds its coefficients from
         // the model it latched — the same call start() makes, so nothing here is on a
         // path the audio thread does not already take.
-        filtL_.noteOn(l, laneModel_[l], filterQ01_, filterFreq01_);
-        filtR_.noteOn(l, laneModel_[l], filterQ01_, filterFreq01_);
+        // The lane's OWN latched Q and its current morph position, not the group's live pair:
+        // rebuilding a voice from whatever the player has since moved the filter page to is a
+        // second, quieter way for a preset to be handed settings it never asked for.
+        filtL_.noteOn(l, laneModel_[l], laneQ01_[l], laneFreq01_[l]);
+        filtR_.noteOn(l, laneModel_[l], laneQ01_[l], laneFreq01_[l]);
     }
 }
 

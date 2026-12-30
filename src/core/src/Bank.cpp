@@ -1,6 +1,7 @@
 #include "proteus/Bank.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "proteus/PresetParams.h"
@@ -115,6 +116,157 @@ std::string Bank::poolDirFor(const std::string& exbPath) {
 // ---------------------------------------------------------------------------
 // load
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Per-preset level trim
+//
+// WHAT A PLAYER HEARS WITHOUT THIS: a third of the library runs past full scale and clips, the
+// loudest preset reaches 13.6x, and the quiet half -- the acoustic, sampled categories -- sits
+// 100x below the synth ones, so moving through the library is a volume fight rather than a
+// choice of sound. Measured, not supposed: `tools/hostrig sweep`, 7,331 presets, 17 ROMs, seven
+// keys each.
+//
+// WHAT THE TRIM IS: the gain that puts the preset's loudest key at `kPresetPeakTarget`. The
+// loudest key is found by walking all 128 of them, summing (sample peak x layer gain x pan) over
+// the zones that key actually starts, in the order `VoiceEngine::noteOn` starts them and stopping
+// at the same `kMaxZonesPerNote`. A stack of peaks, so it OVERSTATES a preset whose layers peak
+// at different instants; `kPresetPeakTarget` carries the measured margin for that.
+//
+// WHAT IT DELIBERATELY DOES NOT DO: it does not touch any layer's own volume, envelope or
+// velocity response, and it is one scalar for the whole preset. Everything `volumeDb` says about
+// the balance inside a preset is preserved exactly. What it does flatten is the difference in
+// loudness BETWEEN presets, which is the thing being complained about.
+//
+// COST: one pass over every sample of the bank, on the loader thread. Measured at 0.4 s for all
+// 17 ROMs of the corpus together, because each sample is peaked once and cached across the
+// presets that share it.
+// ---------------------------------------------------------------------------
+void Bank::computePresetTrims() noexcept {
+    // Sample peaks, memoised: one ROM's 1,372 samples are shared across hundreds of presets.
+    std::vector<std::pair<const SampleRef*, float>> peaks;
+    peaks.reserve(sampleIds_.size() + 1);
+    const auto peakOf = [&peaks](const SampleRef* s) -> float {
+        if (s == nullptr || !s->valid()) return 0.0f;
+        for (const auto& e : peaks)
+            if (e.first == s) return e.second;
+        int pk = 0;
+        for (std::uint32_t i = 0; i < s->frames; ++i) {
+            const int v = s->data[0][i] < 0 ? -static_cast<int>(s->data[0][i])
+                                            : static_cast<int>(s->data[0][i]);
+            if (v > pk) pk = v;
+            if (s->channels >= 2 && s->data[1] != nullptr) {
+                const int w = s->data[1][i] < 0 ? -static_cast<int>(s->data[1][i])
+                                                : static_cast<int>(s->data[1][i]);
+                if (w > pk) pk = w;
+            }
+        }
+        const float r = static_cast<float>(pk) * (1.0f / 32768.0f);
+        peaks.emplace_back(s, r);
+        return r;
+    };
+
+    // Equal-power pan, scaled so centre is unity -- the same law and the same scaling
+    // `VoiceGroup::panGains` applies, so a hard-panned layer is counted at the 1.414 it really
+    // reaches on its own side rather than at the 1.0 a centred one does.
+    const auto panBoost = [](int pan) {
+        float p = static_cast<float>(pan);
+        if (p < -64.0f) p = -64.0f;
+        if (p > 63.0f) p = 63.0f;
+        const float a = (p / 64.0f + 1.0f) * 0.78539816339f;
+        const float l = std::cos(a), r = std::sin(a);
+        return (l > r ? l : r) * 1.41421356f;
+    };
+
+    for (Preset& preset : presets_) {
+        if (preset.firstLayer + preset.layerCount > layers_.size()) continue;
+
+        float loudestKey = 0.0f;
+        int   loudestKeyIndex = 60;
+        bool  velocitySwitched = false;
+
+        // Does velocity run BACKWARDS into this preset's amplifier? All three velocity polarities
+        // rise with the key (`+` is v, `+-` is 2v-1, `<` is v-1: see `ModMatrix::
+        // setPolarityGroup`), so the sign of the amount is the sign of the slope -- a `<` cord
+        // with a positive amount is the ordinary louder-when-hit-harder wiring, which is why 61%
+        // of the library has one. Only the summed slope going negative means the preset's peak is
+        // somewhere below velocity 127. Checked once per preset, not once per key.
+        for (std::uint32_t li = 0; li < preset.layerCount; ++li) {
+            const LayerProgram* program = layerProgram(preset.firstLayer + li);
+            if (program == nullptr || !program->valid) continue;
+            float slope = 0.0f;
+            for (std::size_t ci = 0; ci < program->cords.count; ++ci) {
+                const ModCord& cord = program->cords.cord[ci];
+                if (!cord.isActive()) continue;
+                const bool fromVelocity = cord.source == ModSource::VelocityPlus
+                                          || cord.source == ModSource::VelocityBipolar
+                                          || cord.source == ModSource::VelocityLess;
+                if (!fromVelocity) continue;
+
+                // Velocity into the FILTER is the third cause, and the least obvious: Freq is the
+                // morph axis and a Z-plane model's passband gain is not flat along it, so moving
+                // the morph with velocity moves the LEVEL too, and not monotonically.
+                // `Proteus X Composer`'s `Mute Gtr vsw` peaks at velocity 96 and is 1.4x quieter
+                // at 127. 726 presets (9.9%) have one.
+                if (cord.dest == ModDest::FilterFreq || cord.dest == ModDest::FilterRes) {
+                    velocitySwitched = true;
+                    break;
+                }
+                if (cord.dest != ModDest::AmpVolume) continue;
+                slope += cord.source == ModSource::VelocityBipolar
+                             ? 2.0f * cord.amount01   // spans -1..+1 over the same travel
+                             : cord.amount01;
+            }
+            if (velocitySwitched || slope < 0.0f) { velocitySwitched = true; break; }
+        }
+        for (int key = 0; key < 128; ++key) {
+            float sum = 0.0f;
+            int started = 0;
+            for (std::uint32_t li = 0; li < preset.layerCount && started < kMaxZonesPerNote; ++li) {
+                const Layer& layer = layers_[preset.firstLayer + li];
+                if (layer.firstZone + layer.zoneCount > zones_.size()) continue;
+
+                const LayerProgram* program = layerProgram(preset.firstLayer + li);
+                float gain = 1.0f, pan = 1.0f;
+                if (program != nullptr && program->valid) {
+                    gain = program->volumeDb <= -96.0f
+                               ? 0.0f
+                               : std::pow(10.0f, program->volumeDb * 0.05f);
+                    pan = panBoost(program->pan);
+                }
+                for (std::uint32_t zi = 0; zi < layer.zoneCount && started < kMaxZonesPerNote; ++zi) {
+                    const Zone& zone = zones_[layer.firstZone + zi];
+                    if (!zone.velocity.contains(1) || !zone.velocity.contains(127))
+                        velocitySwitched = true;
+                    if (!zone.keys.contains(static_cast<std::uint8_t>(key))) continue;
+                    // Velocity is not gated here: a trim has to hold at every velocity, so the
+                    // estimate takes the whole velocity-layered stack.
+                    sum += peakOf(zone.sample) * gain * pan;
+                    ++started;
+                }
+            }
+            // Ties are common -- most zones span the whole keyboard, so every key sums the same
+            // -- and they are broken towards middle C. The sum says nothing about pitch, and a
+            // zone played five octaves below its root is not the loudest thing the preset does.
+            const bool nearer = sum == loudestKey
+                                && std::abs(key - 60) < std::abs(loudestKeyIndex - 60);
+            if (sum > loudestKey || nearer) { loudestKey = sum; loudestKeyIndex = key; }
+        }
+
+        // Nothing measurable -- every zone silent or missing -- leaves the preset alone. Scaling
+        // a silence by anything is still silence, and 1.0 is the honest answer for a preset whose
+        // samples did not turn up.
+        preset.trimKey = static_cast<std::uint8_t>(loudestKeyIndex);
+        preset.velocitySwitched = velocitySwitched;
+        if (!(loudestKey > 0.0f)) { preset.trimGain = 1.0f; continue; }
+
+        // `VoiceEngine::kVoiceHeadroom` multiplies every voice on top of this, so the estimate has
+        // to carry it or the trim comes out 2x short and the whole library lands at a sixth of the
+        // target. Velocity is taken at full: a trim has to hold for the hardest a key can be hit.
+        float trim = kPresetPeakTarget / (loudestKey * kEngineVoiceHeadroom);
+        if (trim > kPresetTrimCeiling) trim = kPresetTrimCeiling;
+        preset.trimGain = trim;
+    }
+}
 
 void Bank::clear() noexcept {
     presets_.clear();
@@ -274,6 +426,8 @@ bool Bank::load(const std::string& exbPath, std::string& error) {
         diagnostics_.push_back(name_ + ": zones reference sample id(s) the bank never "
                                        "declared: " + ids + " (silent, as on the hardware)");
     }
+
+    computePresetTrims();
 
     loaded_ = true;
     return true;

@@ -51,6 +51,7 @@
 #include <utility>
 
 #include "proteus/LayerProgram.h"   // envTimeFromRate01
+#include "proteus/PresetLevels.h"
 
 #include "ParameterLayout.h"
 #include "PluginEditor.h"
@@ -956,6 +957,28 @@ void ProteusEmuProcessor::loaderThreadMain()
             continue;
         }
 
+        // LEVEL MATCHING, the measured pass. `Bank::load` has already given every preset a trim
+        // from its own structure; this replaces those with trims measured by playing each preset,
+        // which is what brings the library's mean peak from a sixth of full scale up to 0.80 with
+        // nothing over 1.0 (see proteus/PresetLevels.h). Here and not inside `Bank::load` because
+        // it is synthesis, not parsing, and because the caller should be able to see what it
+        // costs: about 1.4 s on the largest ROM in the corpus, on this loader thread, against
+        // 100 ms to parse the bank. Nothing is playing from this bank yet.
+        // Calibrated FOR the stock filter and volume-envelope pages, which is where a preset is
+        // heard the moment it is selected. The envelope matters because 99 layers of the corpus
+        // fall back on it, and the plugin's own default is built from the volume-envelope page and
+        // is not the engine's built-in shape -- the literals below are the same parameter defaults
+        // `latchParameters` reads as its fallbacks a few hundred lines up.
+        using proteus::EnvRateLadder;
+        proteus::CalibrationState calibration{};
+        calibration.defaultEnvelope = proteus::EnvShape::ahdsr(
+            proteus::envTimeFromRate01(0.0f, EnvRateLadder::AttackRelease),
+            proteus::envTimeFromRate01(0.0f, EnvRateLadder::Hold),
+            proteus::envTimeFromRate01(0.503937f, EnvRateLadder::Decay),
+            127.0f / 127.0f,
+            proteus::envTimeFromRate01(0.251969f, EnvRateLadder::AttackRelease));
+        proteus::calibrateBankLevels(*bank, calibration);
+
         const auto presetCount = static_cast<int>(bank->presets().size());
         if (presetCount == 0) {
             say(exb.getFileName() + ": no presets");
@@ -1375,6 +1398,29 @@ void ProteusEmuProcessor::publishPresetToParameters(int presetIndex)
         };
         for (const Slot& slot : kSlots) {
             const int i = static_cast<int>(slot.env);
+
+            // A VOLUME ENVELOPE THE ENGINE REFUSED IS NOT PUBLISHED. 99 layers of the corpus store
+            // an E5Am record with no time in any segment that waits at level 0 -- silence from the
+            // voice's first sample to its last -- and `compileLayerProgram` hands those layers
+            // back to the engine's default envelope instead (`LayerProgram.cpp`). Writing the
+            // rejected record into the parameters anyway put its sustain of 0 into
+            // `part1_l1_volenv_sustain`, which `latchParameters` reads straight back out and feeds
+            // to `setDefaultEnvelope` -- so the fallback envelope became silent too and the 30
+            // presets concerned stayed silent, the fix undone one round trip later. The page must
+            // show what is being PLAYED -- and what is being played is the STOCK envelope, so the
+            // page is put back to stock rather than left on the previous preset's values. Leaving
+            // them is not a smaller change: these parameters are sticky, so a percussive preset
+            // selected a moment earlier leaves a sustain of 0 behind and the next preset's
+            // fallback is silent for a reason that is nowhere in its own data.
+            if (slot.env == proteus::ProgramEnv::Volume && !lp->hasVolumeEnvelope) {
+                for (const char* control : { "attack", "hold", "decay", "release", "sustain" })
+                    if (auto* rp = dynamic_cast<juce::RangedAudioParameter*>(
+                            apvts.getParameter(ui::layerParamId(kDeepEditPart, layerId,
+                                                                slot.section, control))))
+                        rp->setValueNotifyingHost(rp->getDefaultValue());
+                continue;
+            }
+
             set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "attack"),  lp->envRate01[i][0]);
             set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "hold"),    lp->envRate01[i][1]);
             set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "decay"),   lp->envRate01[i][2]);

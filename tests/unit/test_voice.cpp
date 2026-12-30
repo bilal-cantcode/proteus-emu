@@ -874,7 +874,13 @@ TEST_CASE("a preset loads, resolves and plays", "[voice][engine][banks]") {
     REQUIRE(layer0 != nullptr);
     CHECK(layer0->volumeDb == Catch::Approx(-10.0));
     CHECK(layer0->modulatesAmpVolume);
-    CHECK(peakOf(left) == Catch::Approx(0.3501).epsilon(0.02));
+    //   * and the preset's own LEVEL TRIM, `Bank::Preset::trimGain`, which `Bank::load` computed
+    //     from this preset's loudest key and which `noteOn` spends with the part fader. For
+    //     `syn:ORiON` it is a small cut; across the library it is what takes the mean peak off
+    //     1.069 with a third of presets clipping. Asserted below with the peak, so a change to
+    //     the trim has to come through this test.
+    CHECK(bank->presets()[0].trimGain > 0.0f);
+    CHECK(peakOf(left) == Catch::Approx(0.3206).epsilon(0.02));
 
     engine.noteOff(69);
     engine.render(left.data(), right.data(), 4800);

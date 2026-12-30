@@ -331,6 +331,7 @@ private:
     float filterQ01_    = 0.0f;   ///< ditto
     float filterFreq01_ = 1.0f;   ///< live; 1.0 == wide open, the parameter's default
     int   laneModel_[Lanes]{};    ///< what each lane actually latched
+    float laneQ01_[Lanes]{};      ///< and the Q it latched with, which the group's may no longer be
     unsigned long long filterFaults_ = 0;
 
     // --- chunk scratch. Fixed size, lives in the object, never allocated. ---

@@ -87,7 +87,8 @@ public:
 
     /// A single note can match several zones (the hardware layers up to four deep).
     /// Capped so one key cannot swallow the pool and starve the rest of the keyboard.
-    static constexpr int kMaxZonesPerNote = 8;
+    /// Defined by `Bank`, which has to predict the same stack to compute a preset's trim.
+    static constexpr int kMaxZonesPerNote = Bank::kMaxZonesPerNote;
 
     /// Short enough not to be heard as a release, long enough that the level change
     /// per sample is far below a click at any buffer size.
@@ -251,6 +252,9 @@ private:
         std::uint32_t firstLayer{0};
         std::uint32_t layerCount{0};
         std::uint16_t presetIndex{0};
+        /// `Bank::Preset::trimGain`, copied in with the rest of the selection so the audio
+        /// thread reads one cache line and never walks back into the Bank for a level.
+        float         trimGain{1.0f};
     };
 
     /// A note waiting for the voice it stole to finish fading.

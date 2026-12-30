@@ -124,6 +124,29 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
             for (int s = 0; s < kEnvSegments; ++s)
                 if (shape.level[s] != 0.0f) out.hasVolumeEnvelope = true;
 
+            // AND THE SAME THING ONE STEP LATER. An envelope reading 1, 1, 1, 0 with every rate
+            // at zero does leave zero -- so the test above passes it -- but it reaches 0 before
+            // the first sample and waits there for as long as the key is held, so the voice is
+            // silent from its first sample to its last. `level[3]` is where the envelope waits
+            // while the key is down (`Envelope.h`), and rate 0 is a SKIPPED segment, so an
+            // envelope with no time in ANY of its six segments and nothing to wait at is not a
+            // programmed envelope: it is an E5Am record whose rate bytes were never written. The
+            // test is deliberately "no time anywhere" and not "no time while the key is down", so
+            // an envelope that programs a release -- which is a written record, whatever else it
+            // says -- is left exactly as the preset has it.
+            //
+            // 54 presets of the corpus's 7,331 play nothing on any key, and this is why -- among
+            // them `prc:Finger snap`, `sfx:GardenChimes`, `syn:Ting Shells` and `Doppler FX 1`-`4`,
+            // which are plainly meant to make a sound. Handed back to the default envelope, which
+            // is already what a layer whose parameters did not read is played with. The test can
+            // only be true of a layer that is contributing silence, so nothing that is audible
+            // today can change.
+            bool anyTimeAnywhere = false;
+            for (int s = 0; s < kEnvSegments; ++s)
+                if (shape.seconds[s] > 0.0f) anyTimeAnywhere = true;
+            if (out.hasVolumeEnvelope && !anyTimeAnywhere && !(shape.level[3] > 0.0f))
+                out.hasVolumeEnvelope = false;
+
             // Volume envelope levels are never negative in the corpus and the manual says they
             // cannot be; clamped anyway, because a negative amplitude envelope inverts the voice.
             for (int s = 0; s < kEnvSegments; ++s)

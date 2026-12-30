@@ -1011,9 +1011,8 @@ TEST_CASE("an envelope patched to filter frequency moves the filter", "[modmatri
     fenv.stage[0].levelPct = 100.0f;
     fenv.stage[0].rate01   = 0.0376f;
     for (int s = 1; s < 6; ++s) fenv.stage[s].levelPct = 100.0f;
-    // A filter that starts nearly closed, so there is somewhere for the sweep to go.
     layer.filter.typeCode    = 1;      // not bypass, and not a resolvable model either
-    layer.filter.frequency01 = 0.05f;
+    layer.filter.frequency01 = 0.05f;  // and therefore NOT the Freq this lane plays: see below
 
     LayerProgram prog{};
     compileLayerProgram(layer, prog);
@@ -1022,8 +1021,13 @@ TEST_CASE("an envelope patched to filter frequency moves the filter", "[modmatri
 
     VoiceGroup<1> group;
     group.prepare(48000.0);
-    // The player's own filter selection stands for an unresolved code, so give the group one.
+    // The player's own filter page stands for an unresolved code -- BOTH the model and the Freq.
+    // The stored 0.05 above belongs to a filter we declined to identify, so it is not applied; the
+    // nearly-closed start the sweep needs comes from the player's own Freq instead. This is the
+    // whole of the level fix: 1,133 of Xtreme Lead-1's 1,146 layers carry an unresolved code and
+    // 741 of those store Freq 0, and handing that 0 to a live model near-muted them.
     group.setFilterType(2);
+    group.setFilterFreq01(0.05f);
     group.startModulated(0, &tone.ref, 60, 60, 127, 1.0f, &prog,
                          EnvShape::ahdsr(0.0f, 0.0f, 0.0f, 1.0f, 0.1f));
 

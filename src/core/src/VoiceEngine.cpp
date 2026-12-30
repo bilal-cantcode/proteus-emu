@@ -65,6 +65,7 @@ bool VoiceEngine::publishPreset(int part, const Bank* bank, std::uint16_t preset
     slot.firstLayer  = p.firstLayer;
     slot.layerCount  = p.layerCount;
     slot.presetIndex = presetIndex;
+    slot.trimGain    = p.trimGain > 0.0f ? p.trimGain : 1.0f;
 
     live_[part].store(&slot, std::memory_order_release);
     return true;
@@ -255,7 +256,11 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
 
     // The part's volume is a note-on gain: it multiplies the velocity gain for a preset that has
     // no amp-volume cord, and the headroom for one that does, so a part fader works either way.
-    const float partGain = ps.volume < 0.0f ? 0.0f : ps.volume;
+    // The preset's own trim rides with the part fader: `Bank::computePresetTrims` worked out at
+    // load what this preset has to be scaled by to sit at the same level as its neighbours, and
+    // this is the one place that figure is spent. It multiplies the WHOLE preset, so every
+    // relationship between its layers is untouched.
+    const float partGain = (ps.volume < 0.0f ? 0.0f : ps.volume) * sel->trimGain;
     const float gain = (static_cast<float>(velocity) * (1.0f / 127.0f)) * kVoiceHeadroom * partGain;
 
     int started = 0;
@@ -277,6 +282,15 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
             // which `startModulated` handles by playing the zone the old way.
             const LayerProgram* program = bank.layerProgram(sel->firstLayer + li);
             if (program != nullptr && !program->valid) program = nullptr;
+
+            // A LAYER TURNED OFF DOES NOT SPEND A ZONE SLOT. -96 dB is the floor `dbToGain`
+            // answers with exactly 0, and the amp cords can lift it by at most +10 dB, so such a
+            // layer cannot make a sound however it is played -- but it was still taking one of the
+            // eight slots a key is allowed and one of the 128 voices. `PX-7`'s `kit:Hip Hop 6` has
+            // 140 zones on key 36 and 91 of them audible, yet played nothing at all: its first
+            // eight layers are the turned-off ones, so the cap spent every slot before reaching a
+            // layer that sounds. Skipped WITHOUT counting, which is the whole point.
+            if (program != nullptr && program->volumeDb <= -96.0f) continue;
 
             // Velocity reaches the amplifier through the preset's own cord when the preset has
             // one; see `LayerProgram::modulatesAmpVolume`. Applying it here as well would square
