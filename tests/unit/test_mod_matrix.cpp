@@ -716,6 +716,51 @@ TEST_CASE("envelope rate 0 is an instant segment, not a 1 ms one", "[layerprogra
     REQUIRE(envTimeFromRate01(64.0f / 127.0f) == Approx(envTimeFromRate(64)).epsilon(0.01));
 }
 
+TEST_CASE("the rate ladder reproduces E-MU's printed envelope times", "[layerprogram][envelope]")
+{
+    // Proteus/1 operation manual p.116, "LFO, DELAY and ENVELOPE TIMES" -- the Release column,
+    // which the page's own note makes identical to Alternate Attack. These twelve pairs are the
+    // ONLY published rate-to-seconds data for this family; the Proteus 2000 manual and the
+    // Proteus Family SysEx specification both give the rate as a bare 0..127 with no unit.
+    //
+    // This test exists because the assertion it replaced pinned the WRONG thing. The previous
+    // ladder was a geometric interpolation between the two documented endpoints, and the test
+    // for it asserted that very identity -- f(2r) == f(r)^2 / 0.001 -- so it could only ever
+    // confirm the guess. Pin the published data instead, and a future change to the shape
+    // between the points stays free while the points themselves cannot drift.
+    struct Point { float knob; float seconds; };
+    static constexpr Point kPrinted[] = {
+        { 5.0f, 0.125f }, { 10.0f, 0.25f }, { 15.0f, 0.4f },  { 20.0f, 0.6f },
+        { 30.0f, 1.2f },  { 40.0f, 2.2f },  { 50.0f, 4.0f },  { 60.0f, 9.0f },
+        { 75.0f, 15.0f }, { 80.0f, 20.0f }, { 99.0f, 60.0f },
+    };
+    for (const Point& p : kPrinted) {
+        INFO("knob " << p.knob << " should be " << p.seconds << " s");
+        REQUIRE(envTimeFromRate01(p.knob / 127.0f) == Approx(p.seconds).epsilon(0.005));
+    }
+
+    // The two endpoints the Proteus 2000 manual states, which bracket the printed table.
+    REQUIRE(envTimeFromRate01(1.0f) == Approx(160.0f));
+    REQUIRE(envTimeFromRate01(0.5f / 127.0f) < 0.01f);   // "approximately 1 ms" just above zero
+
+    // Monotonic across the whole range: every step must be slower than the one before, or a
+    // player sweeping the panel would hear the envelope speed up somewhere in the middle.
+    float previous = 0.0f;
+    for (int panel = 1; panel <= 127; ++panel) {
+        const float t = envTimeFromRate01(static_cast<float>(panel) / 127.0f);
+        INFO("panel " << panel << " gave " << t << " s, previous was " << previous);
+        REQUIRE(t > previous);
+        previous = t;
+    }
+
+    // And the headline consequence: the band the factory library actually uses is musical.
+    // Releases across the corpus concentrate at panel 8-47; under the geometric guess that was
+    // 2-44 ms, which is a click on note-off rather than a release.
+    REQUIRE(envTimeFromRate01(8.0f / 127.0f) > 0.15f);
+    REQUIRE(envTimeFromRate01(47.0f / 127.0f) > 3.0f);
+    REQUIRE(envTimeFromRate01(47.0f / 127.0f) < 4.0f);
+}
+
 TEST_CASE("the manual's skip rule is applied where the data has adjacent equal levels",
           "[layerprogram]")
 {
@@ -916,10 +961,16 @@ TEST_CASE("an envelope patched to filter frequency moves the filter", "[modmatri
     TestTone tone;
 
     LayerParams layer = sustainingLayer();
-    // A filter envelope that rises over 100 ms and stays up.
+    // A filter envelope that rises over 100 ms and stays up. The rate is whatever the rate ladder
+    // maps to 100 ms, and the ladder moved: it used to be a geometric guess, under which 0.35 was
+    // 66 ms, and it is now E-MU's printed table (Proteus/1 manual p.116), under which 0.35 is
+    // 2.8 seconds. This test renders half a second, so the old value left the envelope half-risen
+    // and the assertion below failed -- correctly. What the test is about is that the cord moves
+    // the filter at all, not how fast, so the rate tracks the ladder rather than the ladder being
+    // bent to suit the test. 0.0376 * 127 = panel 4.8, which the ladder puts at 0.1 s.
     auto& fenv = layer.envelope[static_cast<std::size_t>(EnvelopeSlot::Filter)];
     fenv.stage[0].levelPct = 100.0f;
-    fenv.stage[0].rate01   = 0.35f;
+    fenv.stage[0].rate01   = 0.0376f;
     for (int s = 1; s < 6; ++s) fenv.stage[s].levelPct = 100.0f;
     // A filter that starts nearly closed, so there is somewhere for the sweep to go.
     layer.filter.typeCode    = 1;      // not bypass, and not a resolvable model either

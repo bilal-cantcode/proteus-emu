@@ -1,19 +1,27 @@
 #include "proteus/Envelope.h"
 
+#include "proteus/LayerProgram.h"   // envTimeFromRate01 -- the single definition of the ladder
+
 #include <cmath>
 
 namespace proteus {
 
 // ---------------------------------------------------------------------------
-// Rate scale. The manual gives the endpoints only: "0 to 127 (approximately 1 ms
-// to 160 seconds)". Geometric between them, which is the only interpolation that
-// makes a per-step change feel even. ASSUMED, see the header.
+// Rate scale. ONE LADDER, defined by `envTimeFromRate01` in LayerProgram.cpp and
+// taken from E-MU's own printed knob-to-seconds table (Proteus/1 operation manual
+// p.116). This function is the panel's quantised 0..127 view of it; the two must
+// never disagree, and `test_mod_matrix.cpp` asserts they do not -- it is what
+// caught the two drifting apart when the ladder replaced the earlier guess.
+//
+// The one deliberate difference is at zero: on this integer API, rate 0 is the
+// panel's slowest-possible-but-still-moving step and returns 1 ms, whereas
+// `envTimeFromRate01(0)` returns 0 because a stored rate of exactly 0 means a
+// SKIPPED segment. See the note in the header and in `envTimeFromRate01`.
 // ---------------------------------------------------------------------------
 float envTimeFromRate(int rate0to127) noexcept {
     if (rate0to127 <= 0) return 0.001f;
     if (rate0to127 >= 127) return 160.0f;
-    const float t = static_cast<float>(rate0to127) * (1.0f / 127.0f);
-    return 0.001f * std::pow(160.0f / 0.001f, t);
+    return envTimeFromRate01(static_cast<float>(rate0to127) * (1.0f / 127.0f));
 }
 
 EnvShape EnvShape::ahdsr(float attack, float hold, float decay,
