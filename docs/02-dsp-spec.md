@@ -11,7 +11,15 @@ Where the "sounds wrong" bugs live. Decide these before Phase 2, not during.
 - **Sample rate:** ROM data is 44.1k. At other host rates, resample on load (cached) rather than
   per voice. Document the quality/memory trade.
 - **Envelopes:** AHDSR, hardware uses non-linear segment curves — match the curve shape, not just
-  the times. Rate tables come from the manual.
+  the times. **There is no rate table in the manual.** An earlier version of this line said there
+  was, and that claim is why the engine ships an invented curve. Three official sources were
+  checked end to end and none of them maps a rate to a time: the Proteus 2000 operation manual
+  (210 pp) and the XL-7 operation manual (364 pp) each state only the endpoints, "0 to 127
+  (approximately 1 ms to 160 seconds)", once for the volume envelope and once for the filter
+  envelope; the *Proteus Family MIDI SysEx Specification v2.2* lists every rate parameter
+  (`LAYER_VENV_ATK1_RATE` id 1794 onward) as `min = 0; max = 127` with **no unit at all**, while
+  giving units freely elsewhere in the same tables (`%`, `ms`, `dB`). The curve has to be
+  measured. See `docs/12-preset-parameters.md` §4, which says so and says not to invent it.
 - **Filter:** see `05-zplane-research.md`. Must be stable across the whole morph range at every
   cutoff and Q; add a sweep test that asserts no NaN/blow-up.
 - **Voice stealing:** bounded voice pool, oldest-quietest-released first, with a short fade to
