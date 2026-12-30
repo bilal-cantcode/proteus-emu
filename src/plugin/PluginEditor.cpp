@@ -45,7 +45,22 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
     };
 
     addAndMakeVisible(keyboard);
+    // PLAYABLE FROM THE LAPTOP KEYBOARD. JUCE maps a QWERTY row to notes -- A W S E D F T G Y H
+    // U J K for an octave, with the base octave moved by the two buttons below -- but ONLY while
+    // the component has keyboard focus, and it does not ask for focus on its own. Without these
+    // two lines the computer keyboard silently does nothing, which reads as a bug rather than as
+    // a missing setting.
+    keyboard.setWantsKeyboardFocus(true);
+    keyboard.setKeyPressBaseOctave(4);        // A is middle C's octave; Z and X shift it
     keyboard.setKeyWidth(18.0f);
+
+    // Focus moves to the keys only on a deliberate click INSIDE this editor. The first version
+    // of this grabbed focus from a timer whenever nothing in the editor held it -- which in a
+    // host means whenever the player is working in the DAW, so the plugin would have stolen
+    // Logic's key commands out from under them. `true` here asks for clicks on nested children
+    // too, so clicking a knob or the tree also hands the computer keyboard back; clicking the
+    // preset search box is the one exception, because that is someone trying to type.
+    addMouseListener(this, true);
     // The Proteus is a 128-note instrument; the editor is not 128 keys wide. Five octaves from
     // C1 covers everything a factory bank maps without scrolling for most of them.
     keyboard.setAvailableRange(24, 96);
@@ -365,6 +380,17 @@ void ProteusEmuEditor::resized()
 
     synthPage.setBounds(r);
     arpPage.setBounds(r);
+}
+
+void ProteusEmuEditor::mouseDown(const juce::MouseEvent& e)
+{
+    if (!keyboard.isShowing()) return;
+    // Typing a preset name must not be interrupted by the keys grabbing focus back.
+    if (auto* ed = dynamic_cast<juce::TextEditor*>(e.eventComponent)) {
+        juce::ignoreUnused(ed);
+        return;
+    }
+    if (!keyboard.hasKeyboardFocus(true)) keyboard.grabKeyboardFocus();
 }
 
 void ProteusEmuEditor::KeyForwarder::handleNoteOn(juce::MidiKeyboardState*, int, int note,

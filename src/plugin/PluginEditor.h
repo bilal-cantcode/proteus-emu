@@ -30,6 +30,9 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+    /// Hands the computer keyboard back to the on-screen keys on a click anywhere in the editor
+    /// except a text box. See the note where the mouse listener is registered.
+    void mouseDown(const juce::MouseEvent&) override;
 
 private:
     void timerCallback() override;
