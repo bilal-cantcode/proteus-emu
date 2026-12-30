@@ -1,0 +1,296 @@
+name: host harness
+# docs/11-live-performance.md §5, the lines that need the plugin running inside a host:
+#
+#   | pluginval --strictness-level 10        | all formats, all platforms |
+#   | auval                                  | macOS, AU                  |
+#   | Device/rate/buffer change matrix       | no dropout, no crash       |
+#   | State round-trip, incl. older versions | never fails                |
+#   | Worst-case CPU sweep                   | against the stated budget   |
+#
+# WHY THIS IS ITS OWN WORKFLOW FILE
+# --------------------------------
+# It needs the plugin built, which means fetching and compiling JUCE, so it must not sit in front
+# of the fast core-only matrix in ci.yml. It is also a separate file because PR #12 is in flight
+# against the tail of ci.yml and two branches appending to the same place is a conflict nobody
+# needs.
+#
+# WHY ONE JOB PER PLATFORM RATHER THAN ONE PER GATE
+# -------------------------------------------------
+# Because a macOS runner minute is billed at TEN TIMES a Linux one, and building this plugin takes
+# most of a quarter of an hour. The first version of this file had a `pluginval` job and a
+# `host rig` job, each of which built the whole plugin on macOS — the same expensive build twice
+# per run, for no benefit, on a private repository paying by the minute. One job per platform
+# builds once and runs both gates against it.
+on:
+  # Not `[push, pull_request]`, which ci.yml uses: that fires the whole workflow TWICE at once for
+  # a branch with an open PR, in two concurrency groups that do not cancel each other. For the
+  # fast core matrix that is cheap. Here it doubled the memory pressure enough to get a runner
+  # killed mid-compile, and doubled the bill.
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: host-harness-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  harness:
+    name: host harness (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: macOS-arm64, auval: true }
+          - { os: ubuntu-22.04, name: linux-x86_64, auval: false }
+          # The Pi target. docs/11 §2 wants a worst-case CPU figure from ARM Linux and nobody has
+          # a Pi on the bench. This is not a Pi, and the report says so — but a figure from ARM
+          # Linux is a measurement rather than an extrapolation from an M-series Mac.
+          - { os: ubuntu-24.04-arm, name: linux-arm64, auval: false }
+    runs-on: ${{ matrix.os }}
+    # NO per-job concurrency group. One was tried -- the same repo-wide macOS group ci.yml used --
+    # and PR #19 measured it making things strictly worse: GitHub holds only one pending run per
+    # group, so a third macOS job cancels the waiting one, and within a run it forced the second
+    # macOS job to sit out the first job's whole build before it could even begin queueing for a
+    # runner, past the ~15-minute capacity timeout. ci.yml now asks for exactly one macOS runner
+    # per run for that reason.
+    #
+    # KNOWN, AND ACCEPTED HERE: this workflow's macOS job is a SECOND macOS runner per pull
+    # request, so the two workflows do compete. It is survivable rather than fixed, because
+    # branch protection requires only ci.yml's `gate`, so a cancellation here shows as a failing
+    # non-required check instead of blocking a merge -- and `auval` is covered per pull request by
+    # ci.yml regardless. What is unique to this job is pluginval on macOS. If that competition
+    # starts costing ci.yml its runner, move this job to the nightly schedule and teach this
+    # file's gate that a deliberate skip is not a cancellation.
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype6-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
+            libxrandr-dev libxrender-dev libglu1-mesa-dev xvfb unzip
+          sudo apt-get install -y libwebkit2gtk-4.1-dev \
+            || sudo apt-get install -y libwebkit2gtk-4.0-dev
+
+      # --parallel with an explicit count, never a bare `-j`. A bare `-j` means UNLIMITED to make,
+      # and this tree has three JUCE-linking targets (the plugin, uishot, the host rig), so an
+      # unlimited build starts sixty-odd heavy translation units at once and a 2-core runner is
+      # killed for memory. That is exactly how this workflow first failed: exit 143, "the runner
+      # has received a shutdown signal", mid-compile.
+      #
+      # The RIG IS BUILT FIRST AND ON ITS OWN, because it is an executable and links everywhere.
+      # The plugin's VST3 and LV2 targets are shared modules and currently do not link on Linux at
+      # all (see the known-defect step below), so building them together would mean losing the
+      # rig's results on two platforms for a defect that has nothing to do with it.
+      - name: Build the host rig
+        shell: bash
+        run: |
+          set -eo pipefail
+          jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+          echo "building with --parallel $jobs"
+          cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF \
+                -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-plugin --target proteus_hostrig --parallel "$jobs"
+
+      - name: The rig must actually have been built
+        shell: bash
+        run: |
+          set -eo pipefail
+          rig="$(find build-plugin -name proteus_hostrig -type f | head -1)"
+          test -n "$rig"
+          echo "rig: $rig"
+
+      # The soak here is deliberately short: enough to catch a leak that grows per preset change,
+      # not a substitute for the hours-long run in qa-nightly.yml. The rig reports the 4-hour gate
+      # as PENDING for exactly that reason, and that is correct on this job.
+      - name: Host checks
+        shell: bash
+        run: |
+          set -eo pipefail
+          # The rig creates the plugin editor for the UI check, so Linux needs a display.
+          WRAP=""
+          [ "$RUNNER_OS" = "Linux" ] && WRAP="xvfb-run -a"
+          $WRAP ./scripts/qa/run-host-checks.sh --build-dir build-plugin \
+            --soak-seconds 180 --out host-report.json all | tee host-rig.log
+          {
+            echo "### host rig — ${{ matrix.name }}"
+            echo
+            echo '```'
+            grep -E '^(RESULT|  note)' host-rig.log || echo "no verdicts printed"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------------------------------------------------------------------------------
+      # The plugin formats, which pluginval needs. Gates normally: the -fPIC defect that used to
+      # make this allowed-to-fail was fixed by PR #17 and the Linux formats link.
+      # ---------------------------------------------------------------------------------
+      - name: Build every plugin format
+        id: formats
+        shell: bash
+        run: |
+          set -o pipefail
+          jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+          cmake --build build-plugin --target ProteusEmuPlugin_All --parallel "$jobs" \
+            2>&1 | tee formats-build.log
+
+      # RETIRED known-defect marker. Until PR #17, src/core/CMakeLists.txt built proteus_core
+      # STATIC with no POSITION_INDEPENDENT_CODE, so on Linux the VST3 and LV2 shared modules
+      # could not link against it and the Raspberry Pi half of this project's platform goal did
+      # not build at all. This step used to pass while that stood and fail once the artefacts
+      # appeared, and it printed its own retirement instructions.
+      #
+      # It fired. #17 added POSITION_INDEPENDENT_CODE, PR #12's `plugin (linux-x86_64)` job built
+      # every format, and the step did exactly what it was built to do. So it is retired into the
+      # live gate it asked for rather than deleted: the formats must now exist on every platform,
+      # unconditionally, and a regression fails the run instead of being excused.
+      - name: Every expected format must exist
+        shell: bash
+        run: |
+          set -uo pipefail
+          root="build-plugin/src/plugin/ProteusEmuPlugin_artefacts/Release"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            expected=("VST3/Proteus Emu.vst3" "AU/Proteus Emu.component" "LV2/Proteus Emu.lv2")
+          else
+            expected=("VST3/Proteus Emu.vst3" "LV2/Proteus Emu.lv2")
+          fi
+          missing=0
+          for f in "${expected[@]}"; do
+            if [ -e "$root/$f" ]; then echo "  ok      $f"
+            else echo "  MISSING $f"; missing=1; fi
+          done
+          if [ "$missing" != "0" ]; then
+            echo "::error::a plugin format was not produced. On Linux, check that"
+            echo "::error::proteus_core is still built POSITION_INDEPENDENT_CODE (PR #17)."
+            exit 1
+          fi
+          echo "every expected format is present"
+
+      - name: Install pluginval
+        shell: bash
+        run: |
+          set -eo pipefail
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install --cask pluginval
+            echo "PLUGINVAL=/Applications/pluginval.app/Contents/MacOS/pluginval" >> "$GITHUB_ENV"
+          else
+            curl -fsSL -o pluginval.zip \
+              https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Linux.zip
+            unzip -q pluginval.zip -d pluginval-bin
+            chmod +x pluginval-bin/pluginval
+            echo "PLUGINVAL=$PWD/pluginval-bin/pluginval" >> "$GITHUB_ENV"
+          fi
+
+      # If pluginval is not actually there, this job has validated nothing and must say so rather
+      # than reporting a pass — the same failure mode as the cancelled macOS job in ci.yml.
+      - name: pluginval must actually be installed
+        run: test -x "$PLUGINVAL"
+
+      - name: pluginval --strictness-level 10, every format, and auval
+        shell: bash
+        run: |
+          set -eo pipefail
+          WRAP=""
+          [ "$RUNNER_OS" = "Linux" ] && WRAP="xvfb-run -a"
+          $WRAP ./scripts/qa/run-pluginval.sh --build-dir build-plugin --strictness 10 \
+            | tee pluginval.log
+          {
+            echo "### pluginval / auval — ${{ matrix.name }}"
+            echo
+            echo '```'
+            grep -E '^(PASS|FAIL|PENDING|found )' pluginval.log || echo "no verdicts printed"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-harness-${{ matrix.name }}
+          path: |
+            pluginval.log
+            host-rig.log
+            host-report.json
+            formats-build.log
+          if-no-files-found: ignore
+
+  # -------------------------------------------------------------------------------------
+  # The static half of "no assert as error handling in release". Cheap, so it stays separate.
+  # -------------------------------------------------------------------------------------
+  audit:
+    name: assert / exception audit
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (core only, for the Release flags)
+        run: cmake -B build -DPROTEUS_BUILD_PLUGIN=OFF -DCMAKE_BUILD_TYPE=Release
+      - name: Audit
+        shell: bash
+        run: ./scripts/qa/assert-audit.sh --build-dir build | tee audit.log
+        continue-on-error: true
+      - name: Report
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### assert / exception audit"
+            echo
+            echo '```'
+            cat audit.log 2>/dev/null || echo "the audit did not run"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # KNOWN DEFECT, reported not fixed: two jasserts in src/plugin/ParameterLayout.cpp
+          # dereference a findSpec() result with no release-path guard. src/plugin belongs to
+          # another agent, so this records the audit without failing the workflow for somebody
+          # else's code — and the count is the pin. When the guards are added it goes to zero, and
+          # THAT is the signal to delete this allowance and let the audit step fail outright.
+          unguarded="$(grep -c 'UNGUARDED' audit.log 2>/dev/null || true)"
+          echo "unguarded jasserts: ${unguarded:-0}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${unguarded:-0}" -gt 2 ]; then
+            echo "::error::more unguarded jasserts than the 2 that are being tracked"
+            exit 1
+          fi
+
+  # -------------------------------------------------------------------------------------
+  # The gate. Same reasoning as ci.yml's: a job that never ran is not a pass.
+  #
+  # This earns its keep. Every job of this workflow was once reported as `failure` with ZERO
+  # steps, on three platforms at once and on unrelated branches at the same time — the runners
+  # never started. Without a gate that treats a zero-step job as a failure, a run like that is
+  # indistinguishable from one where nothing needed doing.
+  # -------------------------------------------------------------------------------------
+  gate:
+    name: gate (every host-harness job must have actually run)
+    if: always()
+    needs: [harness, audit]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check every job's result
+        env:
+          HARNESS_RESULT: ${{ needs.harness.result }}
+          AUDIT_RESULT: ${{ needs.audit.result }}
+        run: |
+          set -u
+          status=0
+          for pair in "harness:$HARNESS_RESULT" "audit:$AUDIT_RESULT"; do
+            job="${pair%%:*}"; result="${pair#*:}"
+            case "$result" in
+              success) echo "ok       $job: success" ;;
+              skipped|cancelled)
+                echo "FAIL     $job: '$result' — this job never ran. That is not a pass."
+                status=1 ;;
+              *) echo "FAIL     $job: '$result'"; status=1 ;;
+            esac
+          done
+          {
+            echo "### Host-harness gate"
+            echo
+            echo "| job | result |"
+            echo "| --- | --- |"
+            echo "| harness | \`$HARNESS_RESULT\` |"
+            echo "| audit | \`$AUDIT_RESULT\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

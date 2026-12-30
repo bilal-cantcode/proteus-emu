@@ -36,6 +36,9 @@ if(PROTEUS_BUILD_PLUGIN)
     add_subdirectory(src/plugin)
     # Renders the editor to PNG at exact sizes for the definition-of-done screenshots.
     add_subdirectory(tools/uishot)
+    # The headless host rig: answers the lines of docs/11-live-performance.md that need the
+    # plugin running under a host rather than a unit test.
+    add_subdirectory(tools/hostrig)
 endif()
 
 if(PROTEUS_BUILD_TESTS)

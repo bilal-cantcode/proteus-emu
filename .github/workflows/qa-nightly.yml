@@ -84,18 +84,71 @@ jobs:
       - uses: actions/checkout@v4
       - name: Linux deps
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libasound2-dev libjack-jackd2-dev \
+            libfreetype6-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev libglu1-mesa-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev \
+            || sudo apt-get install -y libwebkit2gtk-4.0-dev
       - run: cmake -B build -DPROTEUS_BUILD_PLUGIN=OFF -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build -j
 
+      # The host half of the soak — note storms, preset changes under a held chord, transport
+      # start/stop — needs the plugin, and therefore JUCE. docs/11 §4 asks for exactly those
+      # things and before the host rig existed none of them were soaked at all.
+      - name: Build the host rig
+        shell: bash
+        run: |
+          set -eo pipefail
+          # An explicit count, never a bare `-j`: that means unlimited to make, and three
+          # JUCE-linking targets at once runs a small runner out of memory.
+          jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+          cmake -B build-plugin -DPROTEUS_BUILD_PLUGIN=ON -DPROTEUS_BUILD_TESTS=OFF \
+                -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-plugin --target proteus_hostrig --parallel "$jobs"
+
+      # Both halves must actually be built. A missing binary that soaks nothing for four hours
+      # and reports success is the failure mode this repository has already had once.
+      - name: Both halves must actually exist
+        shell: bash
+        run: |
+          set -eo pipefail
+          test -x build/tests/proteus_soak_probe
+          test -n "$(find build-plugin -name proteus_hostrig -type f | head -1)"
+
       # banks/ is never committed, so this soaks synthetic banks. That still exercises the whole
       # load path — container, TOC, pool, zone resolution, teardown — which is where a leak would
-      # be. Soaking the real corpus is a local run: scripts/qa/run-soak.sh --banks <dir>.
+      # be, and the host half drives it through the plugin's own loader thread. Soaking the real
+      # corpus is a local run: scripts/qa/run-soak.sh --banks <dir>.
       - name: Soak
+        shell: bash
         run: |
+          set -eo pipefail
           ./scripts/qa/run-soak.sh \
             --hours "${{ github.event.inputs.soak_hours || '4' }}" \
-            --build-dir build
+            --build-dir build --plugin-build-dir build-plugin | tee soak.log
+
+      - name: Report
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### soak — ${{ matrix.name }}"
+            echo
+            echo '```'
+            grep -E '^(PASS|FAIL|PENDING|RESULT|  soak)' soak.log | tail -60 \
+              || echo "the soak printed nothing"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the soak log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-${{ matrix.name }}
+          path: soak.log
+          if-no-files-found: ignore
 
   gate:
     name: gate (every nightly job must have actually run)

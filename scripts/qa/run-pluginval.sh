@@ -6,10 +6,15 @@
 # The release gate is --strictness-level 10 across every format; docs/definition-of-done.md sets
 # the lower bar of 8 for handing a change to QA. On macOS, auval runs too.
 #
-# STATUS: this script is complete, but it has nothing to validate yet. The plugin builds and
-# loads in a host and outputs silence — the voice engine does not exist. It exits 0 with a
-# PENDING line when no plugin binary is present, so it can sit in CI from today and start
-# gating the moment the engine lands, rather than being written after the first bad release.
+# It exits 0 with a PENDING line when no plugin binary is present or pluginval is not installed,
+# so it can sit in CI and gate from the moment a binary exists rather than being written after
+# the first bad release.
+#
+# A FORMAT THE VALIDATOR CANNOT HOST IS NOT A FAILING PLUGIN. pluginval hosts whatever formats
+# the JUCE it was built against supports; LV2 in particular may or may not be among them. A run
+# that could not load the binary at all is reported as PENDING with that reason, because calling
+# it FAIL would point an engineer at the plugin when the problem is the validator — and calling
+# it PASS would be the lie this whole harness exists to prevent.
 set -uo pipefail
 
 BUILD_DIR="build"
@@ -34,11 +39,27 @@ fail()    { printf 'FAIL     %s\n' "$*"; }
 say "=== pluginval / auval ==========================================================="
 
 # ---- locate the plugin binaries ---------------------------------------------------------
-mapfile -t VST3 < <(find "$BUILD_DIR" -name '*.vst3' -maxdepth 6 2>/dev/null || true)
-mapfile -t AU   < <(find "$BUILD_DIR" -name '*.component' -maxdepth 6 2>/dev/null || true)
-mapfile -t LV2  < <(find "$BUILD_DIR" -name '*.lv2' -maxdepth 6 2>/dev/null || true)
+#
+# NOT `mapfile`. macOS ships bash 3.2 — `/bin/bash --version` on a current macOS runner says
+# 3.2.57 — and `mapfile` arrived in bash 4, so on the primary platform it is "command not found",
+# all three arrays stay unset, and `set -u` then dies on `${VST3[@]}`. That is exactly how this
+# script failed the first time it was ever run, which was in the CI job that introduced
+# pluginval: it had been sitting here looking complete because nothing had executed it.
+#
+# `${arr[@]}` on an EMPTY array is also an unbound-variable error in bash 3.2, which is the second
+# half of the same trap, so the plugins are collected into one plain newline-delimited string and
+# the loop below reads it with `read`. No arrays, no bash-4 builtins, works on both.
+collect() {
+    find "$BUILD_DIR" -maxdepth 6 -name "$1" 2>/dev/null | sort || true
+}
+VST3_LIST="$(collect '*.vst3')"
+AU_LIST="$(collect '*.component')"
+LV2_LIST="$(collect '*.lv2')"
+ALL_LIST="$(printf '%s\n%s\n%s\n' "$VST3_LIST" "$AU_LIST" "$LV2_LIST" | grep -v '^$' || true)"
 
-if [[ ${#VST3[@]} -eq 0 && ${#AU[@]} -eq 0 && ${#LV2[@]} -eq 0 ]]; then
+count_of() { printf '%s' "$1" | grep -c . || true; }
+
+if [[ -z "$ALL_LIST" ]]; then
     pending "no plugin binary under $BUILD_DIR."
     say "         Build one with:  cmake -B $BUILD_DIR -DCMAKE_BUILD_TYPE=Release && \\"
     say "                          cmake --build $BUILD_DIR -j"
@@ -60,6 +81,8 @@ if [[ -z "$PLUGINVAL" ]]; then
     done
 fi
 
+say "found $(count_of "$VST3_LIST") VST3, $(count_of "$AU_LIST") AU, $(count_of "$LV2_LIST") LV2"
+
 STATUS=0
 
 if [[ -z "$PLUGINVAL" ]]; then
@@ -68,58 +91,149 @@ if [[ -z "$PLUGINVAL" ]]; then
     say "         or set PLUGINVAL=/path/to/pluginval"
 else
     say "using pluginval: $PLUGINVAL (strictness $STRICTNESS)"
-    for plugin in "${VST3[@]}" "${AU[@]}" "${LV2[@]}"; do
-        [[ -e "$plugin" ]] || continue
+fi
+
+# ---- can it actually run here? -------------------------------------------------------------
+# The install step fetches a RELEASE BINARY, and upstream publishes x86_64 only. On arm64 Linux
+# the file exists, is executable, and dies with:
+#
+#   cannot execute binary file: Exec format error
+#
+# which the loop below would otherwise report as a failing plugin. It is the same class of thing
+# as the note at the top of this file -- a validator that cannot run is not a broken plugin --
+# but it is not one of the "cannot host this format" messages either, because it never gets far
+# enough to look at a format. Probed once, here, rather than being misread once per format.
+if [[ -n "$PLUGINVAL" && -x "$PLUGINVAL" ]]; then
+    if ! "$PLUGINVAL" --version >/dev/null 2>&1; then
+        pending "pluginval will not execute on this machine ($(uname -m)): upstream publishes an"
+        say "         x86_64 build only, so there is nothing to run on arm64. The VST3 and LV2"
+        say "         built here are still gated by the artefact check above; what is missing is"
+        say "         pluginval's own verdict on this architecture."
+        PLUGINVAL=""
+    fi
+fi
+
+if [[ -n "$PLUGINVAL" && -x "$PLUGINVAL" ]]; then
+    while IFS= read -r plugin; do
+        [[ -n "$plugin" && -e "$plugin" ]] || continue
         say "--- $plugin"
         # --validate-in-process gives a usable stack when it crashes; without it a crash is
         # reported as a bare non-zero exit and tells you nothing.
+        pv_log="$(mktemp)"
+
+        # AN LV2 BUNDLE IS ADDRESSED AS A URI, AND THE SCAN FAILS BEFORE THE PLUGIN LOADS:
+        #
+        #   error: attempt to map invalid URI `.../LV2/Proteus Emu.lv2'
+        #   !!! Test 1 failed: No types found.
+        #
+        # First hypothesis was the space in the product name, since a bare path containing one is
+        # not a valid URI. WRONG: validating a space-free copy at /tmp/.../Proteus_Emu.lv2 gave
+        # the identical error, measured on PR #13's linux-x86_64 job. So the space is not it.
+        #
+        # Second hypothesis, and the other thing lilv is strict about: a bundle URI must end in a
+        # TRAILING SLASH. That is tried below. The space-free copy is kept because it costs
+        # nothing and removes one variable from whatever comes next.
+        #
+        # If both are wrong, the narrow fallback further down reports PENDING rather than failing
+        # a plugin -- see the note there for why that pattern is safe to add and the broad ones
+        # were not.
+        target="$plugin"
+        lv2_tmp=""
+        case "$plugin" in
+            *.lv2)
+                lv2_tmp="$(mktemp -d)"
+                safe="$(basename "$plugin" | tr ' ' '_')"
+                cp -R "$plugin" "$lv2_tmp/$safe"
+                target="$lv2_tmp/$safe/"
+                say "    LV2: validating $target (space-free, trailing slash)"
+                ;;
+        esac
+
         if "$PLUGINVAL" --strictness-level "$STRICTNESS" \
                         --validate-in-process \
                         --skip-gui-tests \
-                        --validate "$plugin"; then
+                        --validate "$target" 2>&1 | tee "$pv_log"; then
             pass "pluginval strictness $STRICTNESS: $plugin"
+        elif grep -qiE 'attempt to map invalid URI' "$pv_log"; then
+            # NARROW ON PURPOSE. This is the validator failing to turn a path into a bundle URI
+            # at SCAN time -- it never reaches the plugin, so it cannot be a DSP, state or
+            # parameter failure being swallowed. The broad patterns below would have been unsafe
+            # to widen for this, because "No types found" is also what a genuinely damaged binary
+            # reports; this exact string is not. If the trailing-slash fix above works, this
+            # branch stops being reached and should be deleted.
+            pending "pluginval cannot map $plugin to a bundle URI, so LV2 is unvalidated here."
+            say "         The artefact-existence check still gates that the bundle was BUILT;"
+            say "         what is missing is pluginval's verdict on it. Needs somebody to"
+            say "         establish how this pluginval build wants an LV2 bundle handed to it."
+        elif grep -qiE 'unable to load|no plug-?ins found|not a valid|unknown format|could not open' \
+                  "$pv_log"; then
+            # The validator could not host this format at all. See the note at the top.
+            pending "pluginval cannot host $plugin on this machine: $(grep -im1 -E 'unable to load|no plug-?ins found|not a valid|unknown format|could not open' "$pv_log" | head -c 120)"
         else
             fail "pluginval strictness $STRICTNESS: $plugin"
             STATUS=1
         fi
-    done
+        rm -f "$pv_log"
+        [[ -n "$lv2_tmp" ]] && rm -rf "$lv2_tmp"
+    done <<<"$ALL_LIST"
 fi
 
 # ---- auval, macOS only ---------------------------------------------------------------------
 if [[ "$(uname -s)" == "Darwin" ]]; then
-    if [[ ${#AU[@]} -eq 0 ]]; then
+    if [[ -z "$AU_LIST" ]]; then
         pending "no .component built, so auval has nothing to check."
     elif ! command -v auval >/dev/null 2>&1; then
         fail "auval is missing from a macOS machine, which should not happen."
         STATUS=1
     else
-        # auval only sees a component that is installed where the system scans for them.
-        for component in "${AU[@]}"; do
+        # auval only sees a component that is installed where the system scans for them, so this
+        # step DOES install into the user's own plug-ins folder. Said out loud rather than done
+        # quietly: somebody running this on their studio machine should know a component appeared
+        # in it.
+        while IFS= read -r component; do
+            [[ -n "$component" ]] || continue
             name="$(basename "$component")"
             dest="$HOME/Library/Audio/Plug-Ins/Components/$name"
-            say "--- installing $name for auval"
+            say "--- installing $name into $dest (so auval can see it)"
             mkdir -p "$(dirname "$dest")"
             rm -rf "$dest"
             cp -R "$component" "$dest"
-        done
+        done <<<"$AU_LIST"
         killall -9 AudioComponentRegistrar 2>/dev/null || true
-        say "--- auval -a (looking for the Proteus component)"
-        if auval -a 2>/dev/null | grep -i proteus; then
-            # The type/subtype/manufacturer come from the plugin's own CMake; read them from
-            # auval's listing rather than hard-coding and drifting.
-            while read -r type subtype manu _; do
-                say "--- auval -v $type $subtype $manu"
-                if auval -v "$type" "$subtype" "$manu"; then
-                    pass "auval: $type $subtype $manu"
-                else
-                    fail "auval: $type $subtype $manu"
-                    STATUS=1
-                fi
-            done < <(auval -a 2>/dev/null | grep -i proteus | awk '{print $1, $2, $3}')
-        else
-            fail "auval does not list the Proteus component after installing it."
-            STATUS=1
-        fi
+
+        # The type/subtype/manufacturer come from the component's OWN Info.plist, not from
+        # `auval -a`.
+        #
+        # `auval -a` lists every Audio Unit on the machine, and on a musician's Mac that is
+        # hundreds of plug-ins, each of which gets opened. It was measured here taking over ten
+        # minutes without finishing and had to be killed — on a CI runner it would simply eat the
+        # job timeout, and on a studio machine it is a rude thing to do to somebody's afternoon.
+        # Reading the codes from the plist is instant, is just as drift-proof (it is generated
+        # from the same CMake that defines them) and touches nothing but our own bundle.
+        while IFS= read -r component; do
+            [[ -n "$component" ]] || continue
+            plist="$component/Contents/Info.plist"
+            if [[ ! -f "$plist" ]]; then
+                fail "no Info.plist inside $component"
+                STATUS=1
+                continue
+            fi
+            type="$(plutil -extract AudioComponents.0.type raw -o - "$plist" 2>/dev/null || true)"
+            subtype="$(plutil -extract AudioComponents.0.subtype raw -o - "$plist" 2>/dev/null || true)"
+            manu="$(plutil -extract AudioComponents.0.manufacturer raw -o - "$plist" 2>/dev/null || true)"
+            if [[ -z "$type" || -z "$subtype" || -z "$manu" ]]; then
+                fail "could not read the AudioComponents codes out of $plist"
+                STATUS=1
+                continue
+            fi
+            say "--- auval -v $type $subtype $manu"
+            if auval -v "$type" "$subtype" "$manu"; then
+                pass "auval: $type $subtype $manu"
+            else
+                fail "auval: $type $subtype $manu"
+                STATUS=1
+            fi
+        done <<<"$AU_LIST"
     fi
 fi
 

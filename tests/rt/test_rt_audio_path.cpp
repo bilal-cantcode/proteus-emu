@@ -642,13 +642,23 @@ TEST_CASE("clearPreset and reset are real-time clean", "[rt][gate][engine]") {
 // Still PENDING. Skipped with a reason, never silently green.
 // =============================================================================================
 
-TEST_CASE("PENDING: denormals are flushed per block", "[rt][pending]") {
-    SKIP("§2: \"Denormals flushed per block. One denormal storm mid-set is indistinguishable "
-         "from a crash.\" Needs a measurement rather than an assertion: render a long decaying "
-         "tail, time each block, and require the last blocks to cost no more than the first. "
-         "The detector cannot see this one — a denormal storm allocates nothing and locks "
-         "nothing, it is purely slow.");
-}
+// RETIRED. §2's denormal line is measured now, in two places, and neither of them is here:
+//
+//   tests/unit/test_denormals.cpp  produces a subnormal, checks ScopedFlushDenormals turns it
+//                                  into zero, checks the host's floating-point mode is restored
+//                                  afterwards, and self-checks that this platform can produce a
+//                                  subnormal at all before reporting anything. That is the
+//                                  mechanism — FPCR FZ on arm64, MXCSR FTZ/DAZ on x86 — and it
+//                                  runs on all three CI platforms.
+//
+//   tools/hostrig denormals        follows a chord with a resonant filter all the way down
+//                                  through the plugin, at four release settings, and times the
+//                                  quietest block that still has voices running against a loud
+//                                  one. That is the timing half, which is what a denormal storm
+//                                  actually is.
+//
+// Deleting the marker rather than leaving it skipped: a SKIP that says "needs a measurement"
+// when the measurement exists is the kind of stale note nobody reads twice.
 
 TEST_CASE("PENDING: worst-case CPU with 16 parts", "[rt][pending]") {
     SKIP("VoiceEngine is mono-timbral for this pass (one preset, no channel routing); 16 parts "
