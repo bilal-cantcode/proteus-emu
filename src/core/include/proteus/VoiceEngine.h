@@ -45,6 +45,22 @@
 
 namespace proteus {
 
+// ---------------------------------------------------------------------------------------------
+// THIS OBJECT DOES NOT GO ON THE STACK.
+// ---------------------------------------------------------------------------------------------
+// `sizeof(VoiceEngine)` is about 456 KB: 32 voice groups of ~13.8 KB each, nearly all of it the
+// per-lane scratch that `renderChunk` works in. The plugin holds one as a member of its
+// processor, which the host heap-allocates, so production has always been fine.
+//
+// A LOCAL is not. It was 228 KB while `kMaxVoices` was 64 and it doubled with the voice count,
+// and the way that surfaced is worth recording: on Linux arm64, nine of the multitimbral tests
+// died with SIGABRT or SIGSEGV while *skipping*. GCC reserves the whole frame on entry, so the
+// 456 KB was already committed when Catch2's `SKIP` threw, and the throw had no stack left to
+// unwind in -- "terminate called after throwing an instance of 'Catch::TestSkipException'". The
+// same tests passed on macOS arm64 and on x86_64, which is exactly the shape of a latent crash
+// that would have waited to happen on a Pi.
+//
+// So: `auto e = std::make_unique<VoiceEngine>();`, never `VoiceEngine e;`.
 class VoiceEngine {
 public:
     static constexpr int kLanes = 4;

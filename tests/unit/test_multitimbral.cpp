@@ -8,6 +8,7 @@
 #include "proteus/Bank.h"
 #include "proteus/VoiceEngine.h"
 
+#include <memory>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
@@ -97,7 +98,8 @@ TEST_CASE("the engine is 16 parts and 128 voices", "[multitimbral]") {
 TEST_CASE("an out-of-range part is ignored, not clamped onto part 0", "[multitimbral]") {
     // A note arriving on a channel the instrument does not have must be silent. Clamping it to
     // part 0 would make it land somewhere surprising and audible.
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     REQUIRE_FALSE(engine.publishPreset(-1, testBank(), 0));
     REQUIRE_FALSE(engine.publishPreset(VoiceEngine::kNumParts, testBank(), 0));
@@ -110,7 +112,8 @@ TEST_CASE("an out-of-range part is ignored, not clamped onto part 0", "[multitim
 }
 
 TEST_CASE("solo beats mute, and any solo silences every unsoloed part", "[multitimbral]") {
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
 
     REQUIRE_FALSE(engine.anySoloed());
@@ -144,7 +147,8 @@ TEST_CASE("each part selects its own preset independently", "[multitimbral][bank
     const Bank* bank = testBank();
     if (bank->presets().size() < 4) { SKIP("bank too small"); }
 
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
 
     REQUIRE(engine.publishPreset(0, bank, 0));
@@ -167,7 +171,8 @@ TEST_CASE("each part selects its own preset independently", "[multitimbral][bank
 
 TEST_CASE("a note counts against the part that played it", "[multitimbral][banks]") {
     if (testBank() == nullptr) { SKIP("no banks"); }
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     REQUIRE(engine.publishPreset(0, testBank(), 0));
     REQUIRE(engine.publishPreset(9, testBank(), 0));
@@ -187,7 +192,8 @@ TEST_CASE("a note counts against the part that played it", "[multitimbral][banks
 
 TEST_CASE("mute gates a part without touching the others", "[multitimbral][banks]") {
     if (testBank() == nullptr) { SKIP("no banks"); }
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     REQUIRE(engine.publishPreset(0, testBank(), 0));
     REQUIRE(engine.publishPreset(1, testBank(), 0));
@@ -204,7 +210,8 @@ TEST_CASE("mute gates a part without touching the others", "[multitimbral][banks
 
 TEST_CASE("key and velocity range gate on the note AS PLAYED", "[multitimbral][banks]") {
     if (testBank() == nullptr) { SKIP("no banks"); }
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     REQUIRE(engine.publishPreset(0, testBank(), 0));
 
@@ -228,7 +235,8 @@ TEST_CASE("transpose shifts the note AND its key-up still releases it",
     // The stuck-note trap. noteOn transposes, so noteOff has to transpose the same way or the
     // voice is never released and the part fills up. docs/11 grades a stuck note with a crash.
     if (testBank() == nullptr) { SKIP("no banks"); }
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     REQUIRE(engine.publishPreset(0, testBank(), 0));
 
@@ -249,7 +257,8 @@ TEST_CASE("transpose shifts the note AND its key-up still releases it",
 
 TEST_CASE("a part transposed off the keyboard takes no voice", "[multitimbral][banks]") {
     if (testBank() == nullptr) { SKIP("no banks"); }
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     REQUIRE(engine.publishPreset(0, testBank(), 0));
 
@@ -267,7 +276,8 @@ TEST_CASE("a part on Sub 1 renders to bus 1 and not to Main", "[multitimbral][ba
     if (testBank() == nullptr) { SKIP("no banks"); }
     const int kLen = 512;
 
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     REQUIRE(engine.publishPreset(4, testBank(), 0));
 
@@ -299,7 +309,8 @@ TEST_CASE("render() sums every bus, so a stereo-only host still hears every part
           "[multitimbral][banks]") {
     // ADR 0004: the plugin "never forces a 17-bus setup on someone who only wants to play".
     if (testBank() == nullptr) { SKIP("no banks"); }
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     REQUIRE(engine.publishPreset(2, testBank(), 0));
 
@@ -314,7 +325,8 @@ TEST_CASE("render() sums every bus, so a stereo-only host still hears every part
 TEST_CASE("a part at its floor is not robbed by a busy one", "[multitimbral][banks]") {
     // ADR 0004's bar, in its own words: "a busy drum part cannot silence a held lead".
     if (testBank() == nullptr) { SKIP("no banks"); }
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     REQUIRE(engine.publishPreset(0, testBank(), 0));
     REQUIRE(engine.publishPreset(1, testBank(), 0));
@@ -336,7 +348,8 @@ TEST_CASE("a part at its floor is not robbed by a busy one", "[multitimbral][ban
 
 TEST_CASE("a part robs itself before it robs a neighbour", "[multitimbral][banks]") {
     if (testBank() == nullptr) { SKIP("no banks"); }
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     for (int p = 0; p < 4; ++p) REQUIRE(engine.publishPreset(p, testBank(), 0));
 
@@ -361,7 +374,8 @@ TEST_CASE("part volume scales the part and nothing else", "[multitimbral][banks]
     if (testBank() == nullptr) { SKIP("no banks"); }
 
     auto peakWithVolume = [](float vol) {
-        VoiceEngine engine;
+        auto engineOwned = std::make_unique<VoiceEngine>();
+        VoiceEngine& engine = *engineOwned;
         engine.prepare(48000.0);
         REQUIRE(engine.publishPreset(0, testBank(), 0));
         VoiceEngine::PartState ps{};

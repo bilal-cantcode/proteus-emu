@@ -63,6 +63,7 @@
 #include "proteus/Envelope.h"
 #include "proteus/VoiceEngine.h"
 
+#include <memory>
 #include <cstdio>
 #include <cstring>   // strcmp: libc++ supplies it transitively, libstdc++ does not
 #include <filesystem>
@@ -153,7 +154,8 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     EnvShape shape;
     shape.seconds[0] = 0.001f;
