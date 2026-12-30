@@ -114,13 +114,64 @@ void StepGrid::mouseDown(const juce::MouseEvent& e)
 
     if (e.mods.isPopupMenu()) { showStepMenu(index); return; }
 
+    // A CLICK TURNS A STEP ON AND OFF. A DRAG SETS ITS VALUE.
+    //
+    // This used to call applyDrag() straight from mouseDown, so a single click overwrote the
+    // step's value with whatever height the pointer happened to be at -- there was no way to
+    // switch a step off, and trying to select one to read it changed it. Now the press only arms
+    // the drag; if the pointer never moves, mouseUp reads it as a click and toggles the step.
     dragging = true;
-    applyDrag(index, e.getPosition());
+    pressedStep = index;
+    pressedAt = e.getPosition();
+}
+
+void StepGrid::toggleStep(int stepIndex)
+{
+    if (!setStep || !getPattern) return;
+    if (stepIndex < 0 || stepIndex >= static_cast<int>(kArpMaxSteps)) return;
+
+    // A COPY, not a reference: setStep() below mutates the pattern this would point into, and
+    // the fill loop reads it after the first call.
+    const ArpPattern pattern = getPattern();
+    auto step = pattern.steps[static_cast<std::size_t>(stepIndex)];
+
+    // "Off" is Rest: the step still takes its time, it just sounds nothing -- which is what the
+    // dot going dark in a step sequencer means. Skip and End are not "off", they change the
+    // pattern's shape, so the right-click menu keeps those and a plain click never reaches them.
+    const bool sounding = step.key != kArpKeyRest && step.key != kArpKeyEnd
+                       && step.key != kArpKeySkip;
+
+    if (sounding) {
+        // Remember the offset so switching back restores the note, not a unison.
+        restoreKey[static_cast<std::size_t>(stepIndex)] = step.key;
+        step.key = kArpKeyRest;
+        setStep(stepIndex, step);
+        return;
+    }
+
+    // Switching a step on past the end of the pattern has to make the steps in between real, or
+    // the pattern still ends before it and the click looks ignored. They come back as Rests.
+    if (step.key == kArpKeyEnd) {
+        for (int i = 0; i < stepIndex; ++i) {
+            if (pattern.steps[static_cast<std::size_t>(i)].key != kArpKeyEnd) continue;
+            auto filler = pattern.steps[static_cast<std::size_t>(i)];
+            filler.key = kArpKeyRest;
+            setStep(i, filler);
+        }
+    }
+
+    const std::int8_t saved = restoreKey[static_cast<std::size_t>(stepIndex)];
+    step.key = arpKeyIsNote(saved) ? saved : static_cast<std::int8_t>(0);
+    setStep(stepIndex, step);
 }
 
 void StepGrid::mouseDrag(const juce::MouseEvent& e)
 {
     if (!dragging) return;
+    // Below the slop threshold this is still a click, not a drag; a mouse moves a pixel or two
+    // under any finger and a step must not change value because of it.
+    if (!dragged && e.getPosition().getDistanceFrom(pressedAt) < kDragSlop) return;
+    dragged = true;
     // Dragging sideways paints across steps, which is how a pattern actually gets shaped: you
     // sweep a velocity ramp, you do not set sixteen values one at a time.
     const int index = stepAt(e.getPosition());
@@ -129,7 +180,13 @@ void StepGrid::mouseDrag(const juce::MouseEvent& e)
     applyDrag(index, e.getPosition());
 }
 
-void StepGrid::mouseUp(const juce::MouseEvent&) { dragging = false; }
+void StepGrid::mouseUp(const juce::MouseEvent&)
+{
+    if (dragging && !dragged && pressedStep >= 0) toggleStep(pressedStep);
+    dragging = false;
+    dragged = false;
+    pressedStep = -1;
+}
 
 void StepGrid::mouseMove(const juce::MouseEvent& e)
 {

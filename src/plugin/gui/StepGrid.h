@@ -19,6 +19,8 @@
 //     because the player can walk back into them.
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <functional>
 
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -84,7 +86,12 @@ private:
 
     /// Turns a y position inside the bars area into a value for the current field.
     void applyDrag(int stepIndex, juce::Point<int> position);
+    /// A click, as opposed to a drag: Rest <-> note. See the note in `mouseDown`.
+    void toggleStep(int stepIndex);
     void showStepMenu(int stepIndex);
+
+    /// How far the pointer may move and still count as a click, in pixels.
+    static constexpr int kDragSlop = 3;
 
     void drawKeyStep(juce::Graphics&, const ArpStep&, juce::Rectangle<float>, bool past,
                      bool selected, bool playing, bool tiedFromPrevious) const;
@@ -99,6 +106,13 @@ private:
     int hoveredStep{ -1 };
     bool compact{ false };
     bool dragging{ false };
+    /// Whether this press has passed `kDragSlop` and become a value drag.
+    bool dragged{ false };
+    int  pressedStep{ -1 };
+    juce::Point<int> pressedAt;
+    /// The note offset each step held before it was switched off, so switching it back on
+    /// restores the note rather than dropping it to unison.
+    std::array<std::int8_t, kArpMaxSteps> restoreKey{};
     float uiScale{ 1.0f };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(StepGrid)

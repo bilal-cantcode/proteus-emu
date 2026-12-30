@@ -202,17 +202,34 @@ void PresetTreePanel::setUiScale(float scale)
 
 void PresetTreePanel::rebuild()
 {
+    // WHAT THE PLAYER OPENED SURVIVES A REBUILD.
+    //
+    // Every rebuild throws the item tree away and builds a new one, so without this the ROMs and
+    // categories the player had expanded all slammed shut again -- and a rebuild happens on every
+    // bank load and every ROM scan. Clicking a ROM to load it rebuilt the tree and closed it, so
+    // the click looked like it had done nothing and the player clicked again. JUCE keys openness
+    // off `getUniqueName`, which every item here implements, so a save and restore around the
+    // swap is all it takes.
+    std::unique_ptr<juce::XmlElement> openness;
+    if (root != nullptr) openness = tree.getOpennessState(false);
+
     tree.setRootItem(nullptr);
     root = std::make_unique<BankItem>(model, roms, loadedRom, filter,
                                       &onPresetChosen, &onRomChosen);
     tree.setRootItem(root.get());
 
-    // The loaded ROM is the one worth opening; the others stay shut until asked for.
+    if (openness != nullptr) tree.restoreOpennessState(*openness, false);
+
     juce::TreeViewItem* live = nullptr;
     for (int i = 0; i < root->getNumSubItems(); ++i) {
         auto* item = root->getSubItem(i);
-        if (item->getNumSubItems() > 0) { live = item; item->setOpen(true); }
+        if (item->getNumSubItems() > 0) live = item;
     }
+    // The loaded ROM is the one worth opening -- but only when the loaded ROM has CHANGED.
+    // Forcing it open on every rebuild means a player who collapses it watches it reopen itself.
+    const bool romChanged = loadedRom != opennessRom;
+    if (live != nullptr && romChanged) live->setOpen(true);
+    opennessRom = loadedRom;
 
     const int cats = live != nullptr ? live->getNumSubItems() : 0;
     int shown = 0;
@@ -230,9 +247,14 @@ void PresetTreePanel::rebuild()
     }
 
     // With a search running, open everything: the player is looking for a name, not browsing a
-    // hierarchy, and a filtered tree that is still collapsed shows them nothing.
-    if (live != nullptr)
+    // hierarchy, and a filtered tree that is still collapsed shows them nothing. Only when the
+    // search itself changed, though -- this used to run on every rebuild and shut every category
+    // the player had opened by hand.
+    if (live != nullptr && (!opennessForced || filter != opennessFilter || romChanged)) {
         for (int i = 0; i < cats; ++i) live->getSubItem(i)->setOpen(filter.isNotEmpty());
+        opennessFilter = filter;
+        opennessForced = true;
+    }
 }
 
 void PresetTreePanel::resized()

@@ -52,6 +52,14 @@ private:
     std::vector<proteus::RomEntry> roms;
     juce::String                   loadedRom;
     juce::String        filter;
+    /// The filter as of the last time openness was forced, and whether that has happened yet.
+    /// Compared so a rebuild that did not change the search leaves the player's expansions alone.
+    juce::String        opennessFilter;
+    bool                opennessForced{ false };
+    /// The ROM that was loaded when openness was last forced, so switching ROM opens the new one
+    /// and nothing else does. Starts at a byte no file path can hold, so the first build counts
+    /// as a change even before any ROM is loaded.
+    juce::String        opennessRom{ "\x01" };
     float               uiScale{ 1.0f };
 
     juce::TreeView                      tree;

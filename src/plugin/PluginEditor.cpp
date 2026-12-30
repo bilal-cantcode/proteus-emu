@@ -59,12 +59,12 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
 
     addAndMakeVisible(keyboard);
     // PLAYABLE FROM THE LAPTOP KEYBOARD. JUCE maps a QWERTY row to notes -- A W S E D F T G Y H
-    // U J K for an octave, with the base octave moved by the two buttons below -- but ONLY while
+    // U J K for an octave, with Z and X moving the base octave -- but ONLY while
     // the component has keyboard focus, and it does not ask for focus on its own. Without these
     // two lines the computer keyboard silently does nothing, which reads as a bug rather than as
     // a missing setting.
     keyboard.setWantsKeyboardFocus(true);
-    keyboard.setKeyPressBaseOctave(4);        // A is middle C's octave; Z and X shift it
+    keyboard.setKeyPressBaseOctave(keyboardBaseOctave);   // A is middle C; Z and X shift it
     keyboard.setKeyWidth(18.0f);
 
     // Focus moves to the keys only on a deliberate click INSIDE this editor. The first version
@@ -105,8 +105,29 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
 
     addAndMakeVisible(meter);
 
+    // TWO KNOBS, NOT ONE, AND THE PATCH'S IS THE BIG ONE.
+    //
+    // The hardware has both: a part has its own Volume on the mixer page, and the box has an
+    // output level. One knob labelled "Master" over the top of a 380x spread in preset level is
+    // not a volume control, it is a workaround. `part1_mix_level` is the selected patch's own
+    // level and is what a player reaches for, so it sits first. The global output level stays
+    // beside it, narrower, for the times you want the whole instrument down.
+    //
+    // It does NOT yet follow the preset: `PresetParams` decodes no preset-level volume field --
+    // only the per-layer `volumeDb`, which the voice already applies. Until that field is found
+    // in the record this knob is the player's own trim over the patch, set by hand and held
+    // across preset changes, which is honest. Making it jump to a number we have not decoded
+    // would be worse than leaving it still.
+    patchVolume = std::make_unique<ParamKnob>(
+        proteus.getState(), partParamId(1, "mix", "level"), "Patch Vol", false);
+    patchVolume->getSlider().setTooltip(
+        "This patch's own level, over the top of the preset's own layer volumes. Separate from "
+        "the instrument's output level.");
+    addAndMakeVisible(*patchVolume);
+
     masterVolume = std::make_unique<ParamKnob>(
         proteus.getState(), scopeParamId(p::Scope::Global, "master", "volume"), "Master", false);
+    masterVolume->getSlider().setTooltip("The whole instrument's output level. Not the patch's.");
     addAndMakeVisible(*masterVolume);
 
     // --- pages -------------------------------------------------------------------------
@@ -236,6 +257,28 @@ int ProteusEmuEditor::playheadStepFromTransport() const
     return -1;
 }
 
+bool ProteusEmuEditor::keyPressed(const juce::KeyPress& key)
+{
+    // JUCE's MidiKeyboardComponent maps the note row (A W S E D F T G Y H U J K) and binds
+    // NOTHING to shift the octave -- the comment beside `setKeyPressBaseOctave` used to claim two
+    // buttons did it and there were no such buttons. An unmapped key returns false from the
+    // keyboard and arrives here, which is where Z and X get their meaning.
+    const auto c = juce::CharacterFunctions::toLowerCase(key.getTextCharacter());
+    if (c != 'z' && c != 'x') return false;
+
+    // Clamped to the keyboard's own available range, 24..96: base octave N puts the row's first
+    // key at N*12 and its last at N*12+12, so 2..7 is every octave the player can actually reach.
+    const int next = juce::jlimit(2, 7, keyboardBaseOctave + (c == 'x' ? 1 : -1));
+    if (next != keyboardBaseOctave) {
+        keyboardBaseOctave = next;
+        keyboard.setKeyPressBaseOctave(next);
+        // Scroll the drawn keys to follow. Without this the octave moves and nothing on screen
+        // says so, which reads as the key having done nothing -- the original complaint.
+        keyboard.setLowestVisibleKey(next * 12);
+    }
+    return true;
+}
+
 void ProteusEmuEditor::timerCallback()
 {
     auto& tele = proteus.getTelemetry();
@@ -254,23 +297,25 @@ void ProteusEmuEditor::timerCallback()
 
     if (currentPage == 0) synthPage.updateTelemetry();
 
-    // Rebuilding a 1,000-preset tree on every tick would be absurd; the bank name plus the
-    // preset count is enough to tell one load from another.
+    // ONE ATOMIC READ PER TICK, not a copy of the library.
+    //
+    // This used to call getPresetTree() every tick and compare a string stamp built from the
+    // result. getPresetTree() takes `pathLock` and deep-copies the whole tree -- 7,331 presets of
+    // std::string across 70 categories -- and the loader thread holds the same lock while it
+    // builds. At 40 Hz that is the message thread spending its time copying a tree nobody asked
+    // for, and blocking on the loader whenever a bank is loading. THAT is why expanding a ROM or
+    // a category needed several clicks to take: the clicks were landing on a stalled message
+    // thread. The processor now counts its own publications and we copy only when the count moves.
     {
-        const auto tree = proteus.getPresetTree();
-        const juce::String stamp = juce::String::fromUTF8(tree.bank.c_str()) + "/"
-                                 + juce::String(static_cast<int>(tree.presetCount()));
-        if (stamp != loadedTreeStamp) {
-            loadedTreeStamp = stamp;
-            presetPanel.setTree(tree);
+        const std::uint64_t treeV = proteus.getPresetTreeVersion();
+        if (treeV != loadedTreeVersion) {
+            loadedTreeVersion = treeV;
+            presetPanel.setTree(proteus.getPresetTree());
         }
-        // The ROM list changes only when a banks folder is scanned, which is once per load.
-        const auto romList = proteus.getRoms();
-        const juce::String romStamp = proteus.getLoadedRomPath()
-                                    + "#" + juce::String(static_cast<int>(romList.size()));
-        if (romStamp != loadedRomStamp) {
-            loadedRomStamp = romStamp;
-            presetPanel.setRoms(romList, proteus.getLoadedRomPath());
+        const std::uint64_t romsV = proteus.getRomsVersion();
+        if (romsV != loadedRomsVersion) {
+            loadedRomsVersion = romsV;
+            presetPanel.setRoms(proteus.getRoms(), proteus.getLoadedRomPath());
         }
     }
 
@@ -290,6 +335,7 @@ void ProteusEmuEditor::applyScale()
     pageTabs.setUiScale(uiScale);
     meter.setUiScale(uiScale);
     if (masterVolume) masterVolume->setUiScale(uiScale);
+    if (patchVolume) patchVolume->setUiScale(uiScale);
     synthPage.setUiScale(uiScale);
     arpPage.setUiScale(uiScale);
 
@@ -353,7 +399,11 @@ void ProteusEmuEditor::resized()
         bar.removeFromLeft(gap);
 
         if (masterVolume) {
-            masterVolume->setBounds(bar.removeFromRight(juce::roundToInt(72.0f * uiScale)));
+            masterVolume->setBounds(bar.removeFromRight(juce::roundToInt(64.0f * uiScale)));
+            bar.removeFromRight(juce::jmax(2, gap / 2));
+        }
+        if (patchVolume) {
+            patchVolume->setBounds(bar.removeFromRight(juce::roundToInt(72.0f * uiScale)));
             bar.removeFromRight(gap);
         }
         meter.setBounds(bar.removeFromRight(juce::roundToInt(80.0f * uiScale))

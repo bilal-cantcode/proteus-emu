@@ -33,6 +33,9 @@ public:
     /// Hands the computer keyboard back to the on-screen keys on a click anywhere in the editor
     /// except a text box. See the note where the mouse listener is registered.
     void mouseDown(const juce::MouseEvent&) override;
+    /// Z and X move the computer-keyboard octave. JUCE's MidiKeyboardComponent maps the note row
+    /// but binds nothing to shift it, so an unhandled key arrives here and we do it.
+    bool keyPressed(const juce::KeyPress&) override;
 
 private:
     void timerCallback() override;
@@ -80,14 +83,17 @@ private:
     KeyForwarder keyForwarder{ proteus };
     /// Which preset the tree last published, so the status line can name it.
     juce::String chosenPresetName;
-    /// Bank name plus preset count: enough to tell one load from another without rebuilding the
-    /// tree on every timer tick.
-    juce::String loadedTreeStamp;
-    /// Loaded ROM plus how many were found: enough to notice a scan or a switch.
-    juce::String loadedRomStamp;
+    /// The processor's publication counts, as of the last tick. Compared instead of copying the
+    /// tree 40 times a second; see `timerCallback`.
+    std::uint64_t loadedTreeVersion{ 0 };
+    std::uint64_t loadedRomsVersion{ 0 };
+    /// The computer keyboard's base octave, moved by Z and X. 4 puts A on middle C. Clamped to
+    /// 2..7 so the mapped row always lands inside the keyboard's available range.
+    int keyboardBaseOctave{ 4 };
     juce::ComboBox partSelector;
     juce::Label patternName, statusLine, voiceReadout;
     LevelMeter meter;
+    std::unique_ptr<ParamKnob> patchVolume;
     std::unique_ptr<ParamKnob> masterVolume;
     std::unique_ptr<juce::FileChooser> fileChooser;
 

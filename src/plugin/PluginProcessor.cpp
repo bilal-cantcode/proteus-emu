@@ -131,6 +131,7 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     // APVTS and the floats behind them are lock-free atomics.
     const auto raw = [this](const juce::String& id) { return apvts.getRawParameterValue(id); };
     engineParams.masterVolume    = raw(scopeParamId(params::Scope::Global, "master", "volume"));
+    engineParams.partLevel       = raw(partParamId(1, "mix", "level"));
     engineParams.masterTranspose = raw(scopeParamId(params::Scope::Global, "master", "transpose"));
     engineParams.voiceLimit      = raw(scopeParamId(params::Scope::Global, "engine", "voice_limit"));
     engineParams.volAttack       = raw(layerParamId(1, 1, "volenv", "attack"));
@@ -324,8 +325,15 @@ void ProteusEmuProcessor::releaseResources()
 
 float ProteusEmuProcessor::currentMasterGain() const noexcept
 {
-    if (engineParams.masterVolume == nullptr) return 1.0f;
-    const float db = engineParams.masterVolume->load(std::memory_order_relaxed);
+    // Two levels, multiplied: the patch's own and the instrument's output. Both are dB and both
+    // floor at the same silence point, so either one alone can close the gate.
+    float db = 0.0f;
+    if (engineParams.masterVolume != nullptr)
+        db += engineParams.masterVolume->load(std::memory_order_relaxed);
+    else
+        return 1.0f;
+    if (engineParams.partLevel != nullptr)
+        db += engineParams.partLevel->load(std::memory_order_relaxed);
     return juce::Decibels::decibelsToGain(db, masterVolumeFloorDb);
 }
 
@@ -816,6 +824,7 @@ void ProteusEmuProcessor::scanRoms(const juce::File& banksFolder)
 
     const juce::ScopedLock sl(pathLock);
     uiRoms = std::move(roms);
+    romsVersion.fetch_add(1, std::memory_order_release);
 }
 
 std::vector<proteus::RomEntry> ProteusEmuProcessor::getRoms() const
@@ -951,7 +960,11 @@ void ProteusEmuProcessor::loaderThreadMain()
             const juce::String livePath = juce::String::fromUTF8(liveBank->path().c_str());
             const juce::ScopedLock sl(pathLock);
             uiTree = std::move(tree);
+            treeVersion.fetch_add(1, std::memory_order_release);
             loadedRomPath = livePath;
+            // Which ROM is loaded is part of what the ROM list draws, so the list's version has
+            // to move with it or the picker keeps bolding the previous one.
+            romsVersion.fetch_add(1, std::memory_order_release);
         }
 
         // And the ROMs beside it, so the picker can offer the other sixteen. Cheap: a directory

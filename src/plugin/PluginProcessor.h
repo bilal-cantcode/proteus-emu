@@ -103,9 +103,21 @@ public:
     /// presets is a tree worth building once. Empty until a bank is loaded.
     [[nodiscard]] proteus::PresetTree getPresetTree() const;
 
+    /// Bumped once every time `uiTree` is replaced. The editor's timer runs at 40 Hz and used to
+    /// deep-copy the whole tree on every tick -- 7,331 presets of std::string, under `pathLock`,
+    /// which the loader thread also holds while it builds. That is why expanding a ROM or a
+    /// category took several clicks to register: the message thread was spending its time copying
+    /// a tree nobody had asked for and dropping the clicks in between. Read this first and copy
+    /// only when it moves.
+    [[nodiscard]] std::uint64_t getPresetTreeVersion() const noexcept
+    { return treeVersion.load(std::memory_order_acquire); }
+
     /// Every ROM under the banks folder that could be loaded, and which one is loaded now.
     /// Scanned on the loader thread when a banks folder becomes known, not per repaint.
     [[nodiscard]] std::vector<proteus::RomEntry> getRoms() const;
+    /// As `getPresetTreeVersion`, for the ROM list and which one is loaded.
+    [[nodiscard]] std::uint64_t getRomsVersion() const noexcept
+    { return romsVersion.load(std::memory_order_acquire); }
     [[nodiscard]] juce::String getLoadedRomPath() const;
     /// Loads one of them. Message thread; returns immediately, the loader does the work.
     void chooseRom(const juce::String& exbPath);
@@ -136,6 +148,10 @@ private:
     /// hash lookup on a string, which has no business on the audio thread.
     struct EngineParams {
         std::atomic<float>* masterVolume{ nullptr };
+        /// `part1_mix_level`. The patch's own level, multiplied into the output beside the
+        /// master. Existed as a parameter with nothing reading it until the top bar grew a
+        /// knob for it.
+        std::atomic<float>* partLevel{ nullptr };
         std::atomic<float>* masterTranspose{ nullptr };
         std::atomic<float>* voiceLimit{ nullptr };
         std::atomic<float>* volAttack{ nullptr };
@@ -246,6 +262,10 @@ private:
     /// Guarded by `pathLock`, like the messages beside it: written by the loader thread, read by
     /// the message thread, never touched on the audio thread.
     proteus::PresetTree uiTree;
+    /// Bumped after each `uiTree` / `uiRoms` store. Atomic, not guarded: the whole point is to be
+    /// readable without taking `pathLock`.
+    std::atomic<std::uint64_t> treeVersion{ 0 };
+    std::atomic<std::uint64_t> romsVersion{ 0 };
     /// Guarded by `pathLock` with the rest of the UI-facing state.
     std::vector<proteus::RomEntry> uiRoms;
     juce::String                   loadedRomPath;
