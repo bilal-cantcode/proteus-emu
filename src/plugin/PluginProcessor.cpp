@@ -508,17 +508,33 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     // contiguous from zero. A layout that enables Sub 2 while Sub 1 is off therefore falls back
     // to Main-only, which sums every part rather than dropping the ones routed to a Sub -- the
     // wrong bus is recoverable, silence is not.
+    // THE BUFFER IS THE AUTHORITY, NOT THE LAYOUT. A host may hand processBlock fewer channels
+    // than the enabled bus layout implies -- pluginval does exactly that after its bus tests --
+    // and the first version of this trusted `isEnabled()` plus `getBusBuffer`, which computes
+    // channel offsets from the LAYOUT. With three buses enabled and a two-channel buffer that
+    // walked off the end: reproduced as a hard SIGSEGV, and it is what made the VST3 crash under
+    // pluginval immediately after "Fuzz parameters".
+    //
+    // So the offsets are walked here against `numChannels` and the loop stops at the last bus
+    // that genuinely fits. A bus the buffer cannot hold is not rendered, and everything routed to
+    // it folds into Main by the single-bus path below -- the wrong bus is recoverable, reading
+    // another object's memory is not.
     float* busL[proteus::VoiceEngine::kNumBuses]{};
     float* busR[proteus::VoiceEngine::kNumBuses]{};
     int liveBuses = 0;
-    for (int b = 0; b < proteus::VoiceEngine::kNumBuses; ++b) {
-        const auto* bus = getBus(false, b);
-        if (bus == nullptr || !bus->isEnabled()) break;
-        auto view = getBusBuffer(buffer, false, b);
-        if (view.getNumChannels() < 2) break;        // a mono bus takes the single-bus path below
-        busL[b] = view.getWritePointer(0);
-        busR[b] = view.getWritePointer(1);
-        ++liveBuses;
+    {
+        int channel = 0;
+        for (int b = 0; b < proteus::VoiceEngine::kNumBuses; ++b) {
+            const auto* bus = getBus(false, b);
+            if (bus == nullptr || !bus->isEnabled()) break;
+            const int busChannels = bus->getNumberOfChannels();
+            if (busChannels < 2) break;                      // mono: single-bus path handles it
+            if (channel + 2 > numChannels) break;            // the buffer does not reach this far
+            busL[b] = buffer.getWritePointer(channel);
+            busR[b] = buffer.getWritePointer(channel + 1);
+            channel += busChannels;
+            ++liveBuses;
+        }
     }
 
     float* const left  = buffer.getWritePointer(0);
@@ -557,7 +573,7 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     // must be silent rather than stale. In the multi-bus path the Subs were just rendered, so
     // only channels past the last live bus are cleared.
     for (int ch = multiBus ? liveBuses * 2 : 2; ch < numChannels; ++ch)
-        buffer.clear(ch, 0, numSamples);
+        if (ch < buffer.getNumChannels()) buffer.clear(ch, 0, numSamples);
 
     // Master volume, ramped across the block.
     masterGain.setTargetValue(currentMasterGain());

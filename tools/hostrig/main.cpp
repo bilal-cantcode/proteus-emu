@@ -137,6 +137,7 @@ int main(int argc, char** argv)
     };
 
     if (want("state"))     proteus::rig::checkStateRoundTrip(report, opt);
+    if (want("buses"))     proteus::rig::checkBusLayouts(report, opt);
     if (want("rates"))     proteus::rig::checkRatesAndBuffers(report, opt);
     if (want("device"))    proteus::rig::checkDeviceLoss(report, opt);
     if (want("panic"))     proteus::rig::checkPanic(report, opt);
