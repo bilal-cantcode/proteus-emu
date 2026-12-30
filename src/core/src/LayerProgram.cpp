@@ -16,11 +16,21 @@ constexpr float clampf(float v, float lo, float hi) noexcept {
 }  // namespace
 
 float envTimeFromRate01(float rate01) noexcept {
-    // Same curve as `envTimeFromRate`, which the manual's two endpoints fix: "0 to 127
-    // (approximately 1 ms to 160 seconds)", geometric between them. The only difference is that
-    // this one is not quantised to the panel's 127 steps, because the record is not either —
-    // 36.8% of factory stage rates sit between even the 254 steps the record's own resolution
-    // suggests (ADR 0003 part 2).
+    // Same curve as `envTimeFromRate`. THE SHAPE OF THAT CURVE IS A PLACEHOLDER, NOT A FACT.
+    // The two endpoints are documented — "0 to 127 (approximately 1 ms to 160 seconds)" — and
+    // nothing else is: no rate table exists in either operation manual or in the Proteus Family
+    // SysEx specification, which lists these parameters as a bare `min = 0; max = 127` with no
+    // unit, in tables that give units freely elsewhere. The geometric interpolation below is this
+    // engine's own invention, and it is measurably wrong: across Xtreme Lead-1, Planet Earth and
+    // Vintage Pro it maps 81-96% of every non-zero volume-envelope RELEASE stage in the factory
+    // library to under 44 ms, which is a click, not a release. Vintage Pro — pianos, strings and
+    // organs — comes out with 100% of its releases under 93 ms. Replacing this with a measured
+    // curve is the highest-value fix outstanding; `docs/12-preset-parameters.md` §4 has the
+    // evidence and the two leads.
+    //
+    // The only difference from `envTimeFromRate` is that this one is not quantised to the panel's
+    // 127 steps, because the record is not either — 36.8% of factory stage rates sit between even
+    // the 254 steps the record's own resolution suggests (ADR 0003 part 2).
     //
     // Rate 0 is an INSTANTANEOUS segment, not a 1 ms one: `EnvShape::seconds == 0` means "skipped,
     // level reached immediately", and the overwhelming majority of factory attack stages store
