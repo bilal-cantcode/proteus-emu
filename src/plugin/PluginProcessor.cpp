@@ -173,8 +173,26 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     // Startup-only environment override. A shipped build must not have a path to anybody's E-MU
     // data compiled into it, and there is no bank parameter to persist one in, so this is how a
     // test harness, auval and the reference renders name a bank.
-    if (const char* env = std::getenv("PROTEUS_BANK"); env != nullptr && *env != '\0')
-        requestBankLoad(juce::File(juce::String::fromUTF8(env)), presetIndexFromEnvironment());
+    if (const char* env = std::getenv("PROTEUS_BANK"); env != nullptr && *env != '\0') {
+        const juce::File named{ juce::String::fromUTF8(env) };
+        requestBankLoad(named, presetIndexFromEnvironment());
+
+        // AND SCAN FOR ARP PATTERNS, which this did not do. `exb/` holds the voice engine's
+        // banks and `syx/` holds the arp dumps, and only `setBanksRoot` -- the LOAD BANK button's
+        // path -- ever looked at the second. So a session started from PROTEUS_BANK got a bank
+        // with no patterns at all, and the arp then had nothing to play: the toggle appeared
+        // dead, and every "arp:" preset, which is written to be arpeggiated, just held one note.
+        // That is reported as "the arp doesn't work" and "the arp presets play a sine", and it
+        // was one missing scan.
+        //
+        // Walk up from whatever was named -- a .exb, its ROM folder, or `exb/` itself -- until a
+        // folder holding `syx/` is found, and scan that. Nothing happens if there is none.
+        juce::File root = named.isDirectory() ? named : named.getParentDirectory();
+        for (int up = 0; up < 4 && root.exists(); ++up) {
+            if (root.getChildFile("syx").isDirectory()) { setBanksRoot(root); break; }
+            root = root.getParentDirectory();
+        }
+    }
 }
 
 ProteusEmuProcessor::~ProteusEmuProcessor()

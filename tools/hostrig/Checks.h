@@ -55,6 +55,8 @@ void checkPanic(Report&, const Options&);
 void checkDenormals(Report&, const Options&);
 /// The editor's on-screen keyboard: its lock-free queue is a second path into the engine.
 void checkOnScreenKeyboard(Report&, const Options&);
+/// Do different presets actually produce different audio? Needs a real bank to mean anything.
+void checkPresetSelection(Report&, const Options&);
 
 /// §2 / §5 "Worst case is the budget, not average."
 void checkWorstCaseCpu(Report&, const Options&);

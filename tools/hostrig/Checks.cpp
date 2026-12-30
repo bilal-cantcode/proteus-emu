@@ -774,6 +774,73 @@ void checkPanic(Report& report, const Options& opt)
 // =============================================================================================
 // §2  Denormals flushed per block
 // =============================================================================================
+void checkPresetSelection(Report& report, const Options& opt)
+{
+    // "Many of the presets just play the same thing." A picker that publishes a preset the
+    // engine then ignores is indistinguishable, from the player's seat, from a bank where every
+    // preset sounds alike -- and nothing here could tell those apart either, because every other
+    // check uses one preset of a two-preset synthetic bank. Point this at a real ROM and it
+    // answers the question: do different presets produce different audio at all?
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("preset-selection", "no audible synthetic bank: " + message.toStdString());
+        return;
+    }
+
+    auto& proc = rig.processor();
+
+    struct Sound { int index; float peak; int lastNonZero; };
+    std::vector<Sound> sounds;
+    int refused = 0, silent = 0;
+
+    for (int index = 0; index < 220; index += 20) {
+        if (!proc.setPartPreset(0, index)) { ++refused; continue; }
+        rig.renderBlocks(2);
+        rig.chordOn(60, 3);
+        const RenderStats st = rig.renderBlocks(24);
+        rig.cc(123, 0);
+        rig.renderBlocks(24);
+        if (!(st.peak > 0.0f)) ++silent;
+        sounds.push_back(Sound{ index, st.peak, st.lastNonZeroSample });
+    }
+
+    if (sounds.size() < 3) {
+        report.pending("preset-selection",
+                       "fewer than three presets could be selected (" + std::to_string(refused)
+                       + " refused) -- point PROTEUS_RIG_BANK at a real ROM to measure this");
+        return;
+    }
+
+    // Distinct peaks is a weak signal on its own, but IDENTICAL peaks across a dozen unrelated
+    // presets is a strong one: it means the audio did not change when the preset did.
+    std::vector<float> peaks;
+    for (const auto& s : sounds) peaks.push_back(s.peak);
+    std::sort(peaks.begin(), peaks.end());
+    const auto last = std::unique(peaks.begin(), peaks.end());
+    const auto distinct = static_cast<std::size_t>(std::distance(peaks.begin(), last));
+
+    std::string detail = std::to_string(sounds.size()) + " presets played: ";
+    for (const auto& s : sounds)
+        detail += "#" + std::to_string(s.index) + " " + std::to_string(s.peak) + "  ";
+
+    if (distinct <= 1) {
+        report.fail("preset-selection",
+                    "every preset produced the SAME peak -- selecting a preset is not changing "
+                    "what the engine plays. " + detail);
+        return;
+    }
+    if (silent > 0) {
+        report.fail("preset-selection",
+                    std::to_string(silent) + " of " + std::to_string(sounds.size())
+                    + " presets rendered pure silence. " + detail);
+        return;
+    }
+    report.pass("preset-selection",
+                std::to_string(distinct) + " distinct peaks across " + std::to_string(sounds.size())
+                + " presets, none silent -- selecting a preset does change the audio. " + detail);
+}
+
 void checkOnScreenKeyboard(Report& report, const Options& opt)
 {
     // THE PATH THIS CHECKS, and why it needs its own check. Every other MIDI check here puts
