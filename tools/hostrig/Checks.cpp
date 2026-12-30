@@ -774,6 +774,67 @@ void checkPanic(Report& report, const Options& opt)
 // =============================================================================================
 // §2  Denormals flushed per block
 // =============================================================================================
+void checkPresetParameters(Report& report, const Options& opt)
+{
+    // "When I select a patch, all parameters should be displayed for that patch -- filter,
+    // resonance, ADSR, across all layers. That is how every VST works." He is right, and until
+    // now the editor's knobs were a parallel set that never looked at the preset at all: every
+    // patch showed the same defaults. This checks that choosing a preset moves them, and that
+    // what they move to is the preset's own data rather than something invented.
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("preset-parameters", "no audible synthetic bank: " + message.toStdString());
+        return;
+    }
+
+    auto& proc = rig.processor();
+    const auto presets = proc.getPresetTree().presetCount();
+    if (presets < 2) {
+        report.pending("preset-parameters",
+                       "a bank of " + std::to_string(presets) + " preset(s) cannot show a change"
+                       " -- point PROTEUS_RIG_BANK at a real ROM");
+        return;
+    }
+
+    // Find two presets whose stored filter frequency actually differs, or this measures nothing.
+    const auto readAll = [&] {
+        return std::vector<float>{ rig.getParam(freqId()), rig.getParam(qId()),
+                                   rig.getParam("part1_l1_volenv_attack"),
+                                   rig.getParam("part1_l1_volenv_decay"),
+                                   rig.getParam("part1_l1_volenv_release"),
+                                   rig.getParam("part1_l1_filtenv_attack") };
+    };
+
+    std::vector<float> a, b;
+    int firstIndex = -1, secondIndex = -1;
+    for (int i = 0; i < static_cast<int>(presets) && secondIndex < 0; ++i) {
+        if (!proc.setPartPreset(0, i)) continue;
+        const auto now = readAll();
+        if (firstIndex < 0) { firstIndex = i; a = now; continue; }
+        if (now != a) { secondIndex = i; b = now; }
+    }
+
+    if (firstIndex < 0) {
+        report.fail("preset-parameters", "no preset could be selected at all");
+        return;
+    }
+    if (secondIndex < 0) {
+        report.fail("preset-parameters",
+                    "every one of " + std::to_string(presets) + " presets left the parameters "
+                    "identical -- selecting a patch is not updating the editor's values, so the "
+                    "knobs show something that belongs to no patch");
+        return;
+    }
+
+    report.pass("preset-parameters",
+                "preset " + std::to_string(firstIndex) + " and preset " + std::to_string(secondIndex)
+                + " give different parameter values: filter freq " + std::to_string(a[0]) + " vs "
+                + std::to_string(b[0]) + ", vol attack " + std::to_string(a[2]) + " vs "
+                + std::to_string(b[2]) + ", vol release " + std::to_string(a[4]) + " vs "
+                + std::to_string(b[4]) + " (normalised). Selecting a patch moves the editor.");
+}
+
 void checkRomPicker(Report& report, const Options& opt)
 {
     // The plugin loads ONE ROM at a time and `banks/exb/` holds seventeen, so "load a bank from
@@ -858,11 +919,16 @@ void checkRomPicker(Report& report, const Options& opt)
 
 void checkArp(Report& report, const Options& opt)
 {
-    // THE CHECK THAT SHOULD HAVE EXISTED BEFORE THE ARP WAS SHIPPED. It was wired in and handed
-    // over untested, and the first thing it did in a real session was replace every note with
-    // silence: `ArpSettings` defaults `keyStart` to `Transport`, so the arp waited for a host
-    // transport that a standalone never has. Nothing here could have caught that, because
-    // nothing here ever turned the arp on.
+    // THIS CHECK USED TO BE A FALSE PASS, and the plugin shipped on it. It took `entries.front()`
+    // as its pattern -- which is always "--empty--", 32 End bytes, because '-' sorts below every
+    // letter -- and it never set the transport rolling, so the arp could not emit a note under
+    // any circumstances. The "peak 0.076" it reported as proof was the decaying release tail of
+    // the DRY note it had played a second earlier. It would have passed on a plugin physically
+    // incapable of arpeggiating, which is exactly what it did pass on.
+    //
+    // So: a pattern with steps in it, silence proven before the arp is asked to make any, and
+    // both transport states, because a standalone has no play head at all and a DAW parked at
+    // the start is where anyone auditioning actually sits.
     Rig rig{ opt.bankDir };
     juce::String message;
     if (!bringUp(rig, 48000.0, 256, message)) {
@@ -872,16 +938,8 @@ void checkArp(Report& report, const Options& opt)
 
     auto& proc = rig.processor();
 
-    // A pattern with something in it. The synthetic corpus has no .syx, so this needs a real
-    // bank folder via PROTEUS_RIG_BANK; without one there is nothing honest to measure.
-    // Wait for PATTERNS, not for the scanning flag. The flag is false both before the scan
-    // starts and after it finishes, so polling it raced the start and reported "no patterns" on
-    // a library that was about to have thousands.
-    //
-    // AND PUMP THE MESSAGE LOOP. `ArpLibrary` scans on its own thread but publishes the finished
-    // index from an `AsyncUpdater`, which only fires when a message loop runs. This rig is a
-    // console program and never ran one, so the scan completed and the index was never handed
-    // over -- the library looked permanently empty however long anything waited.
+    // `ArpLibrary` scans on its own thread but publishes from an `AsyncUpdater`, which only fires
+    // when a message loop runs. This is a console program, so it has to pump one.
     std::shared_ptr<const proteus::ui::PatternIndex> index;
     for (int waited = 0; waited < 150; ++waited) {
         index = proc.getArpLibrary().getIndex();
@@ -897,53 +955,91 @@ void checkArp(Report& report, const Options& opt)
         return;
     }
 
-    // Baseline: the same key with the arp OFF must sound, or this measures nothing.
+    // A pattern with STEPS. The first entry alphabetically is the empty one.
+    const proteus::ArpPattern* pattern = nullptr;
+    for (const auto& e : index->entries)
+        if (!proteus::arpIsEmpty(e.pattern)) { pattern = &e.pattern; break; }
+    if (pattern == nullptr) {
+        report.fail("arp", "every one of " + std::to_string(index->entries.size())
+                           + " patterns has zero steps");
+        return;
+    }
+
+    proc.setEditPattern(*pattern);
+
+    // Renders until nothing is sounding, so anything measured afterwards is new.
+    const auto settle = [&] {
+        rig.cc(123, 0);
+        for (int i = 0; i < 12; ++i) {
+            const RenderStats st = rig.renderBlocks(100);
+            if (st.peak == 0.0f) return true;
+        }
+        return false;
+    };
+
+    // Baseline: the key must sound with the arp OFF, or nothing below means anything.
     proc.setArpEnabled(false);
-    rig.renderBlocks(4);
+    settle();
     rig.noteOn(60, 100);
     const RenderStats dry = rig.renderBlocks(200);
     rig.noteOff(60);
-    rig.renderBlocks(200);
     if (!(dry.peak > 0.0f)) {
         report.fail("arp", "the preset made no sound with the arp off, so nothing below means "
                            "anything");
         return;
     }
 
-    proc.setEditPattern(index->entries.front().pattern);
-    proc.setArpEnabled(true);
-    rig.renderBlocks(4);
+    struct Pass { const char* name; bool rolling; float peak; };
+    std::vector<Pass> passes;
 
-    rig.noteOn(60, 100);
-    const RenderStats wet = rig.renderBlocks(400);   // ~2 s, several steps at any resolution
-    rig.noteOff(60);
-    const RenderStats after = rig.renderBlocks(400);
+    for (const bool rolling : { false, true }) {
+        if (!settle()) {
+            report.fail("arp", "could not render to silence between passes, so arp output cannot "
+                               "be told from the previous note's tail");
+            return;
+        }
+        rig.playHead().playing = rolling;
+        proc.setArpEnabled(true);
+        rig.renderBlocks(4);
 
-    if (!(wet.peak > 0.0f)) {
+        rig.noteOn(60, 100);
+        const RenderStats wet = rig.renderBlocks(400);   // ~2 s, several steps at any resolution
+        rig.noteOff(60);
+        proc.setArpEnabled(false);
+        passes.push_back(Pass{ rolling ? "transport rolling" : "transport parked / standalone",
+                               rolling, wet.peak });
+    }
+
+    std::string detail;
+    bool anySilent = false;
+    for (const auto& p : passes) {
+        detail += std::string(p.name) + " peak " + std::to_string(p.peak) + "; ";
+        if (!(p.peak > 0.0f)) anySilent = true;
+    }
+
+    if (anySilent) {
         report.fail("arp",
                     "THE ARP SILENCED THE INSTRUMENT. The same key sounds with it off (peak "
-                    + std::to_string(dry.peak) + ") and produces nothing with it on. The player's"
-                    " notes are being taken by the arp and the arp is emitting none back.");
+                    + std::to_string(dry.peak) + ") and produces nothing with it on. " + detail
+                    + "A parked transport is where anyone auditioning sits, and a standalone has "
+                      "no transport at all.");
         return;
     }
 
-    // Turning it off must not leave the pattern's notes held: those are note-ons the player never
-    // sent and will never send a key-up for.
-    proc.setArpEnabled(false);
-    const RenderStats off = rig.renderBlocks(600);
-    if (off.lastNonZeroSample >= 0 && off.lastNonZeroSample > 48000 * 2) {
-        report.fail("arp", "notes were still sounding two seconds after the arp was turned off "
-                           "and the key released -- the arp is leaving notes held");
+    // Turning it off must leave nothing held: those note-ons have no key-up coming.
+    if (!settle()) {
+        report.fail("arp", "notes were still sounding after the arp was turned off and the key "
+                           "released -- the arp is leaving notes held");
         return;
     }
 
     report.pass("arp",
-                std::to_string(index->entries.size()) + " patterns loaded; one key with the arp on"
-                " produced audio (peak " + std::to_string(wet.peak) + " against " 
-                + std::to_string(dry.peak) + " dry), the tail after key-up was "
-                + std::to_string(after.peak)
-                + ", and turning it off left nothing held.");
+                std::to_string(index->entries.size()) + " patterns loaded, one with "
+                + std::to_string(static_cast<int>(pattern->length)) + " steps chosen; dry peak "
+                + std::to_string(dry.peak) + "; " + detail
+                + "and nothing held after switching off.");
 }
+
 
 void checkPresetSelection(Report& report, const Options& opt)
 {

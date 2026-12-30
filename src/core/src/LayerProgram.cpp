@@ -104,6 +104,9 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
             shape.level[s]   = clampf(pct, -100.0f, 100.0f) * 0.01f;
             shape.seconds[s] = envTimeFromRate01(e.stage[s].rate01,
                                                 ladderForStage(slot, s));
+            // Kept unmodified: the skip rule below rewrites `seconds`, and the editor must show
+            // what the preset says rather than what playback does with it.
+            out.envRate01[slot][s] = e.stage[s].rate01;
         }
 
         // THE MANUAL'S SKIP RULE, applied here and nowhere else. "If two adjacent segments have

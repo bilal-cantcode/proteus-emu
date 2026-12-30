@@ -142,6 +142,17 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     engineParams.filterFreq      = raw(layerParamId(1, 1, "filter", "freq"));
     engineParams.filterQ         = raw(layerParamId(1, 1, "filter", "q"));
 
+    arpParams.mode        = raw(scopeParamId(params::Scope::Seq, "arp",  "mode"));
+    arpParams.octaveRange = raw(scopeParamId(params::Scope::Seq, "arp",  "octave_range"));
+    arpParams.resolution  = raw(scopeParamId(params::Scope::Seq, "arp",  "resolution"));
+    arpParams.gate        = raw(scopeParamId(params::Scope::Seq, "feel", "gate"));
+    arpParams.swing       = raw(scopeParamId(params::Scope::Seq, "feel", "swing"));
+    arpParams.hold        = raw(scopeParamId(params::Scope::Seq, "feel", "hold"));
+    arpParams.syncSource  = raw(scopeParamId(params::Scope::Seq, "sync", "source"));
+    arpParams.tempo       = raw(scopeParamId(params::Scope::Seq, "sync", "tempo"));
+    arpParams.midiChannel = raw(scopeParamId(params::Scope::Seq, "sync", "midi_channel"));
+    arpParams.route       = raw(scopeParamId(params::Scope::Seq, "sync", "route"));
+
     // The sixteen parts' mixer strips and gates. `partParamId` is 1-based, as the ids are.
     for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
         auto& pp = partParams[static_cast<std::size_t>(part)];
@@ -274,18 +285,8 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     arpSink.owner = this;
     arpPlayer.prepare(sampleRate);
 
-    // THE SETTINGS, WHICH WERE NEVER SET -- so the arp ran on `ArpSettings`'s defaults, and the
-    // default `keyStart` is `Transport`: the arp waits for the host's transport to roll before it
-    // plays anything. The standalone has no transport, and a DAW that is not rolling has none
-    // either, so engaging the arp replaced every note the player pressed with silence. It looked
-    // like the arp broke the instrument; it was waiting for a start that never came.
-    proteus::ArpSettings settings;
-    settings.keyStart = proteus::ArpKeyStart::KeySync;   // start on the key, not the transport
-    settings.clock    = proteus::ArpClock::Host;         // falls back to internalTempo with no bpm
-    settings.route    = proteus::ArpDest::Internal;      // nothing routes MIDI out of here yet
-    settings.enabled  = true;                            // the toggle is ours, not the player's
-    arpPlayer.setSettings(settings);
-
+    // Settings are built from the page's own parameters once per block in `runArp`, not pinned
+    // here. Pinning them was why every control on the Arp page did nothing.
     arpPlayer.reset();
     arpSlotInUse = -1;
     // 512 events is well past what a pattern can emit in one block, and reserving here means the
@@ -1164,7 +1165,60 @@ bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
     if (!engine.publishPreset(part, liveBank.get(), static_cast<std::uint16_t>(presetIndex)))
         return false;
     partPreset[static_cast<std::size_t>(part)] = presetIndex;
+    if (part == 0) publishPresetToParameters(presetIndex);
     return true;
+}
+
+void ProteusEmuProcessor::publishPresetToParameters(int presetIndex)
+{
+    if (liveBank == nullptr) return;
+    const auto& presets = liveBank->presets();
+    if (presetIndex < 0 || presetIndex >= static_cast<int>(presets.size())) return;
+    const auto& preset = presets[static_cast<std::size_t>(presetIndex)];
+
+    const auto set = [this](const juce::String& id, float realValue) {
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(id)))
+            p->setValueNotifyingHost(p->convertTo0to1(realValue));
+    };
+
+    // PART AND LAYER ARE 1-BASED IN THE IDS. `ParameterLayout` builds them with
+    // `for (part = 1; part <= kDeepEditParts)` and `for (layer = 1; layer <= kNumLayers)`, so the
+    // ids run part1_l1 .. part1_l4. Writing part0_l0 found no parameter at all and failed
+    // silently -- every knob stayed where it was and the patch looked like it had not loaded.
+    static constexpr int kDeepEditPart = 1;
+    const int layers = juce::jmin(static_cast<int>(preset.layerCount), params::kNumLayers);
+    for (int layer = 0; layer < layers; ++layer) {
+        const int layerId = layer + 1;
+        const proteus::LayerProgram* lp =
+            liveBank->layerProgram(static_cast<std::size_t>(preset.firstLayer) 
+                                   + static_cast<std::size_t>(layer));
+        if (lp == nullptr) continue;
+
+        // Filter Freq is 0..255 and Q is 0..127 on the panel; the record stores both normalised.
+        // Filter TYPE is deliberately not written: the record's filter code has no established
+        // mapping to one of the fifty models (docs/07), so writing one would be a guess shown to
+        // the player as the patch's own setting.
+        set(ui::layerParamId(kDeepEditPart, layerId, "filter", "freq"), lp->filterFreq01 * 255.0f);
+        set(ui::layerParamId(kDeepEditPart, layerId, "filter", "q"),    lp->filterQ01 * 127.0f);
+
+        // Six record stages (A1, A2, D1, D2, R1, R2) onto the panel's five controls. Sustain is
+        // a LEVEL and comes from the stage the envelope waits at, not from a rate.
+        struct Slot { proteus::ProgramEnv env; const char* section; };
+        static constexpr Slot kSlots[] = {
+            { proteus::ProgramEnv::Volume,    "volenv"  },
+            { proteus::ProgramEnv::Filter,    "filtenv" },
+            { proteus::ProgramEnv::Auxiliary, "auxenv"  },
+        };
+        for (const Slot& slot : kSlots) {
+            const int i = static_cast<int>(slot.env);
+            set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "attack"),  lp->envRate01[i][0]);
+            set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "hold"),    lp->envRate01[i][1]);
+            set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "decay"),   lp->envRate01[i][2]);
+            set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "release"), lp->envRate01[i][4]);
+            set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "sustain"),
+                juce::jlimit(0.0f, 127.0f, lp->env[i].level[3] * 127.0f));
+        }
+    }
 }
 
 int ProteusEmuProcessor::partPresetIndex(int part) const noexcept
@@ -1212,14 +1266,15 @@ void ProteusEmuProcessor::EngineArpSink::arpNoteOn(int offset, int note, int vel
     // sound from what the player asked for, which is worse than silence from a route we do not
     // support.
     if (out == nullptr || !proteus::toInternal(dest)) return;
-    out->addEvent(juce::MidiMessage::noteOn(1, note, static_cast<juce::uint8>(velocity)), offset);
+    out->addEvent(juce::MidiMessage::noteOn(channel, note, static_cast<juce::uint8>(velocity)),
+                  offset);
 }
 
 void ProteusEmuProcessor::EngineArpSink::arpNoteOff(int offset, int note,
                                                     proteus::ArpDest dest) noexcept
 {
     if (out == nullptr || !proteus::toInternal(dest)) return;
-    out->addEvent(juce::MidiMessage::noteOff(1, note), offset);
+    out->addEvent(juce::MidiMessage::noteOff(channel, note), offset);
 }
 
 void ProteusEmuProcessor::setArpEnabled(bool shouldBeOn) noexcept
@@ -1229,6 +1284,54 @@ void ProteusEmuProcessor::setArpEnabled(bool shouldBeOn) noexcept
 
 void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcept
 {
+    const auto f = [](std::atomic<float>* p, float fallback) {
+        return p != nullptr ? p->load(std::memory_order_relaxed) : fallback;
+    };
+
+    // THE TRANSPORT, READ FIRST, because what it says decides the clock below.
+    proteus::ArpTransport transport;
+    if (auto* playHead = getPlayHead()) {
+        if (const auto pos = playHead->getPosition()) {
+            transport.valid   = true;
+            transport.playing = pos->getIsPlaying();
+            if (const auto ppq = pos->getPpqPosition()) transport.ppqPosition = *ppq;
+            if (const auto bpm = pos->getBpm())         transport.bpm         = *bpm;
+        }
+    }
+    const bool rolling = transport.valid && transport.playing;
+
+    // THE PAGE'S OWN SETTINGS. These eleven parameters were bound in the editor and read by
+    // nothing: `setSettings` ran once at startup with hardcoded values, so every control on the
+    // Arp page did precisely nothing. All of them are Latch::Block, so once per block is the
+    // contract.
+    proteus::ArpSettings settings;
+    settings.mode          = static_cast<proteus::ArpMode>(
+                                juce::jlimit(0, 7, juce::roundToInt(f(arpParams.mode, 7.0f))));
+    settings.octaveRange   = juce::jlimit(0, 3, juce::roundToInt(f(arpParams.octaveRange, 0.0f)));
+    settings.resolution    = juce::jlimit(0, 18, juce::roundToInt(f(arpParams.resolution, 6.0f)));
+    settings.gatePercent   = f(arpParams.gate, 50.0f);
+    settings.swingPercent  = f(arpParams.swing, 50.0f);
+    settings.hold          = f(arpParams.hold, 0.0f) > 0.5f;
+    settings.internalTempo = f(arpParams.tempo, 120.0f);
+    settings.midiChannel   = juce::jlimit(0, 16, juce::roundToInt(f(arpParams.midiChannel, 1.0f)));
+    // Route is an INDEX into {Internal, MIDI Out, Internal + MIDI}, not the enum's own value.
+    settings.route         = proteus::arpRouteFromIndex(
+                                juce::jlimit(0, 2, juce::roundToInt(f(arpParams.route, 2.0f))));
+    settings.keyStart      = proteus::ArpKeyStart::KeySync;
+    settings.enabled       = true;   // the ARP toggle is the wrapper's, not the player's
+
+    // THE SECOND TRANSPORT GATE, which the last fix missed. `keyStart = Transport` was one; this
+    // is the other. With `clock = Host`, `ArpPlayer` only advances while the host transport is
+    // actually rolling -- so a standalone, which has no play head at all, and a DAW parked at the
+    // start, which is where anyone auditioning sits, both produce zero notes for ever. Since
+    // `runArp` consumes the player's keys and re-emits only what the arp makes, the result is not
+    // "the arp does nothing", it is total silence. Every hardware arp free-runs when nothing is
+    // driving it, so that is what this does.
+    const int syncSource = juce::jlimit(0, 1, juce::roundToInt(f(arpParams.syncSource, 0.0f)));
+    settings.clock = (syncSource == 1 || !rolling) ? proteus::ArpClock::Internal
+                                                   : proteus::ArpClock::Host;
+    arpPlayer.setSettings(settings);
+
     const bool on = arpEnabled.load(std::memory_order_relaxed);
 
     if (!on) {
@@ -1245,18 +1348,34 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
         }
         return;
     }
-    arpWasEnabled = true;
 
     // Pick up a pattern the message thread published, once per swap rather than every block.
     const int slot = liveSlot.load(std::memory_order_acquire);
     if (slot != arpSlotInUse) {
-        // Only mark the slot as taken if it was: setPattern refuses a pattern it has no room to
-        // retire the old one for, and swallowing that would leave the arp playing the previous
-        // pattern for ever with nothing to say so.
         if (arpPlayer.setPattern(publishedSlots[static_cast<std::size_t>(slot)]))
             arpSlotInUse = slot;
     }
     arpPlayer.collectRetired();
+
+    // CAN IT SOUND AT ALL? Mode Off, or a pattern with no steps -- and the pattern browser's
+    // first row is literally "--empty--", 32 End bytes, which is the row a player clicks first --
+    // both make the arp correctly emit nothing. Swallowing the keys as well turns "the arp is
+    // not running" into "the instrument is broken". Pass them straight through instead: the
+    // worst case is then an un-arpeggiated note, which is honest and audible.
+    const bool patternPlayable =
+        !proteus::arpIsEmpty(publishedSlots[static_cast<std::size_t>(slot)]);
+    if (settings.mode == proteus::ArpMode::Off || !patternPlayable) {
+        if (arpWasEnabled) {
+            arpScratch.clear();
+            arpSink.out = &arpScratch;
+            arpPlayer.allNotesOff(0, arpSink);
+            arpSink.out = nullptr;
+            midi.addEvents(arpScratch, 0, numSamples, 0);
+        }
+        arpWasEnabled = false;
+        return;
+    }
+    arpWasEnabled = true;
 
     // The player's keys drive the arp instead of the engine. Everything else -- CCs, panic,
     // program change -- passes straight through untouched.
@@ -1269,17 +1388,8 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
         else                       arpScratch.addEvent(msg, at);
     }
 
-    proteus::ArpTransport transport;
-    if (auto* playHead = getPlayHead()) {
-        if (const auto pos = playHead->getPosition()) {
-            transport.valid   = true;
-            transport.playing = pos->getIsPlaying();
-            if (const auto ppq = pos->getPpqPosition()) transport.ppqPosition = *ppq;
-            if (const auto bpm = pos->getBpm())         transport.bpm         = *bpm;
-        }
-    }
-
-    arpSink.out = &arpScratch;
+    arpSink.out     = &arpScratch;
+    arpSink.channel = juce::jlimit(1, 16, settings.midiChannel == 0 ? 1 : settings.midiChannel);
     arpPlayer.processBlock(transport, numSamples, arpSink);
     arpSink.out = nullptr;
 

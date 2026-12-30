@@ -323,6 +323,17 @@ public:
     /// Message thread. Turning it off releases anything the arp is holding on the next block.
     void setArpEnabled(bool shouldBeOn) noexcept;
 
+    /// Writes the chosen preset's own layer values into the editor's parameters, so the knobs
+    /// show the patch instead of a set of defaults that has nothing to do with it. Message
+    /// thread, called from `setPartPreset`. Part 0 only: `kDeepEditParts` is 1, so only part 0
+    /// has per-layer parameters to write into.
+    ///
+    /// THIS IS DISPLAY, NOT YET CONTROL. The engine plays from the preset's compiled layer
+    /// programs, not from these parameters, so moving a knob afterwards does not change the
+    /// sound. Showing the patch's real numbers is still strictly better than showing numbers
+    /// belonging to nothing, and it is the half that has to exist first.
+    void publishPresetToParameters(int presetIndex);
+
 private:
     /// Drains the key queue into `buffer` at sample 0. Audio thread; lock-free, no allocation.
     void drainKeyEvents(juce::MidiBuffer& buffer) noexcept;
@@ -335,6 +346,10 @@ private:
         ProteusEmuProcessor* owner{ nullptr };
         /// Where this block's generated notes go. Set once per block by `runArp`.
         juce::MidiBuffer* out{ nullptr };
+        /// The channel the arp emits on -- `seq_sync_midi_channel`, which was ignored while this
+        /// was hardcoded to 1. Channel decides the PART downstream, so hardcoding it moved an
+        /// external keyboard's notes off its own part.
+        int channel{ 1 };
     };
 
     /// Pulls the player's own keys out of `midi`, feeds them to the arp, and puts the arp's
@@ -351,6 +366,24 @@ private:
     /// standalone that had ever seen a banks folder reloaded that folder's FIRST bank on every
     /// start, silently replacing the one it was told to open.
     bool bankNamedByEnvironment{ false };
+
+    /// The Arp page's MASTER SETTINGS, which were bound to real parameters in the editor and read
+    /// by nothing: `setSettings` was called once at startup with hardcoded values and never
+    /// again, so every control on that page did nothing at all. Resolved once, like
+    /// `engineParams`, because hashing a string has no business on the audio thread.
+    struct ArpParams {
+        std::atomic<float>* mode{ nullptr };
+        std::atomic<float>* octaveRange{ nullptr };
+        std::atomic<float>* resolution{ nullptr };
+        std::atomic<float>* gate{ nullptr };
+        std::atomic<float>* swing{ nullptr };
+        std::atomic<float>* hold{ nullptr };
+        std::atomic<float>* syncSource{ nullptr };
+        std::atomic<float>* tempo{ nullptr };
+        std::atomic<float>* midiChannel{ nullptr };
+        std::atomic<float>* route{ nullptr };
+    };
+    ArpParams arpParams;
 
     proteus::ArpPlayer arpPlayer;
     EngineArpSink      arpSink;

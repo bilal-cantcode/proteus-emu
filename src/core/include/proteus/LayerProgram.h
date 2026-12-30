@@ -35,6 +35,14 @@ struct LayerProgram {
     // downwards.
     EnvShape env[static_cast<int>(ProgramEnv::Count)]{};
 
+    /// THE RECORD'S OWN STAGE RATES, kept beside the compiled seconds above. `EnvShape::seconds`
+    /// is the playback value, run through the rate ladder and with the manual's skip rule
+    /// applied, so it cannot be turned back into what the preset stores. The editor needs what
+    /// the preset stores: a knob showing a patch has to show the patch's number, and inverting a
+    /// ladder that is itself an approximation would show a number nobody wrote.
+    /// Indexed [envelope slot][stage], stages in record order A1, A2, D1, D2, R1, R2.
+    float envRate01[static_cast<int>(ProgramEnv::Count)][kEnvSegments]{};
+
     /// True when the envelope's Attack and Decay stages repeat while the key is held (the
     /// record's Envelope Repeat flag). Never set on the volume envelope in the corpus.
     bool envRepeat[static_cast<int>(ProgramEnv::Count)]{};
