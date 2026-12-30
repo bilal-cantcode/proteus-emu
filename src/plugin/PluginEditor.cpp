@@ -27,6 +27,31 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
     loadBankButton.onClick = [this] { chooseBank(); };
     addAndMakeVisible(loadBankButton);
 
+    // --- the picker and the keyboard -----------------------------------------------------
+    addAndMakeVisible(presetPanel);
+    presetPanel.onPresetChosen = [this](int presetIndex) {
+        // Part 0: the part the keyboard and a single-timbral host both address. Re-pointing a
+        // part is already atomic and safe under a held chord (see setPartPreset), so this is
+        // safe to do while something is sounding.
+        if (!proteus.setPartPreset(0, presetIndex)) return;
+        const auto tree = proteus.getPresetTree();
+        for (const auto& cat : tree.categories)
+            for (const auto& e : cat.presets)
+                if (e.index == presetIndex) {
+                    chosenPresetName = juce::String::fromUTF8(cat.name.c_str()) + " / "
+                                     + juce::String::fromUTF8(e.name.c_str());
+                    return;
+                }
+    };
+
+    addAndMakeVisible(keyboard);
+    keyboard.setKeyWidth(18.0f);
+    // The Proteus is a 128-note instrument; the editor is not 128 keys wide. Five octaves from
+    // C1 covers everything a factory bank maps without scrolling for most of them.
+    keyboard.setAvailableRange(24, 96);
+    keyboard.setLowestVisibleKey(36);
+    keyState.addListener(&keyForwarder);
+
     for (int i = 1; i <= p::kNumParts; ++i)
         partSelector.addItem("Part " + juce::String(i), i);
     partSelector.setSelectedId(1, juce::dontSendNotification);
@@ -111,6 +136,9 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
 ProteusEmuEditor::~ProteusEmuEditor()
 {
     stopTimer();
+    // Before anything else: the forwarder holds a reference to the processor and the state holds
+    // a pointer to the forwarder.
+    keyState.removeListener(&keyForwarder);
     proteus.onPatternChanged = nullptr;
     proteus.getArpLibrary().onScanFinished = nullptr;
     setLookAndFeel(nullptr);
@@ -197,6 +225,18 @@ void ProteusEmuEditor::timerCallback()
     arpPage.setPlayheadStep(step);
 
     if (currentPage == 0) synthPage.updateTelemetry();
+
+    // Rebuilding a 1,000-preset tree on every tick would be absurd; the bank name plus the
+    // preset count is enough to tell one load from another.
+    {
+        const auto tree = proteus.getPresetTree();
+        const juce::String stamp = juce::String::fromUTF8(tree.bank.c_str()) + "/"
+                                 + juce::String(static_cast<int>(tree.presetCount()));
+        if (stamp != loadedTreeStamp) {
+            loadedTreeStamp = stamp;
+            presetPanel.setTree(tree);
+        }
+    }
 
     const auto message = proteus.getLoadMessage();
     if (statusLine.getText() != message) {
@@ -307,8 +347,35 @@ void ProteusEmuEditor::resized()
         }
     }
 
+    // The keyboard gets a fixed strip at the bottom, across the whole width: it is the thing a
+    // player reaches for and it should not move when pages change.
+    keyboard.setBounds(r.removeFromBottom(juce::jmax(56, juce::roundToInt(72.0f * uiScale))));
+    r.removeFromBottom(gap);
+
+    // The picker takes a column on the left at a usable width, and is hidden entirely at the
+    // compact width rather than squeezed into something unreadable.
+    if (compact) {
+        presetPanel.setVisible(false);
+    } else {
+        presetPanel.setVisible(true);
+        presetPanel.setUiScale(uiScale);
+        presetPanel.setBounds(r.removeFromLeft(juce::roundToInt(248.0f * uiScale)));
+        r.removeFromLeft(gap);
+    }
+
     synthPage.setBounds(r);
     arpPage.setBounds(r);
+}
+
+void ProteusEmuEditor::KeyForwarder::handleNoteOn(juce::MidiKeyboardState*, int, int note,
+                                                  float vel)
+{
+    proc.pushKeyEvent(0x90, note, juce::roundToInt(juce::jlimit(0.0f, 1.0f, vel) * 127.0f));
+}
+
+void ProteusEmuEditor::KeyForwarder::handleNoteOff(juce::MidiKeyboardState*, int, int note, float)
+{
+    proc.pushKeyEvent(0x80, note, 0);
 }
 
 }  // namespace proteus::ui

@@ -34,6 +34,7 @@
 #include "UiTelemetry.h"
 #include "proteus/ArpPattern.h"
 #include "proteus/Bank.h"
+#include "proteus/PresetTree.h"
 #include "proteus/Envelope.h"
 #include "proteus/ParameterIds.h"
 #include "proteus/VoiceEngine.h"
@@ -94,6 +95,12 @@ public:
 
     /// Last load message, for the top bar. Empty when nothing has been loaded.
     [[nodiscard]] juce::String getLoadMessage() const;
+
+    /// The live bank's presets grouped ROM -> category -> preset, for the picker. Returns a COPY,
+    /// because `liveBank` belongs to the loader thread and the editor must not hold a pointer into
+    /// something the loader can retire under it. Built once per load, not per repaint -- 1,000
+    /// presets is a tree worth building once. Empty until a bank is loaded.
+    [[nodiscard]] proteus::PresetTree getPresetTree() const;
 
     /// Editor-local view state that must survive the editor being closed and reopened: the
     /// selected page, layer, step and browser facets. Not parameters — automating "which tab is
@@ -228,6 +235,9 @@ private:
     juce::File banksRoot;
     juce::String loadMessage;   ///< the arp dump scan
     juce::String bankMessage;   ///< the .exb load, written by the loader thread
+    /// Guarded by `pathLock`, like the messages beside it: written by the loader thread, read by
+    /// the message thread, never touched on the audio thread.
+    proteus::PresetTree uiTree;
 
     void publishPattern();
     static ArpPattern makeDefaultPattern();
@@ -258,7 +268,38 @@ public:
     void setPartState(int part, const proteus::VoiceEngine::PartState& state) noexcept;
     [[nodiscard]] const proteus::VoiceEngine::PartState& partStateOf(int part) const noexcept;
 
+    // --- the on-screen keyboard ----------------------------------------------------------------
+    //
+    // NOT `juce::MidiKeyboardState`. Its `processNextMidiBuffer` takes a `ScopedLock`, and rule 3
+    // of CLAUDE.md -- no allocation, locks or file IO on the audio thread -- is not negotiable for
+    // an instrument that `docs/11-live-performance.md` says gets played on stage. The usual JUCE
+    // wiring would put a mutex between a key press and the speakers.
+    //
+    // So: a lock-free single-producer/single-consumer queue. The editor is the only producer and
+    // `processBlock` the only consumer, which is exactly what `juce::AbstractFifo` is for. Events
+    // are three bytes, so the whole queue is 1.5 kB and never allocates after construction.
+    //
+    // Overflow drops the event rather than blocking or growing. A dropped key is a missed note;
+    // a blocked audio thread is a dropout, and that is the worse failure of the two. 512 events
+    // is far beyond what ten fingers and a mouse can generate inside one block.
+    struct KeyEvent {
+        std::uint8_t status{ 0 };    ///< 0x90 note on, 0x80 note off
+        std::uint8_t note{ 0 };
+        std::uint8_t velocity{ 0 };
+    };
+    static constexpr int kKeyQueueCapacity = 512;
+
+    /// Queues one key event from the editor. Message thread. Never blocks; returns false if the
+    /// queue was full, which the caller may ignore.
+    bool pushKeyEvent(std::uint8_t status, int note, int velocity) noexcept;
+
 private:
+    /// Drains the key queue into `buffer` at sample 0. Audio thread; lock-free, no allocation.
+    void drainKeyEvents(juce::MidiBuffer& buffer) noexcept;
+
+    juce::AbstractFifo keyFifo{ kKeyQueueCapacity };
+    std::array<KeyEvent, static_cast<std::size_t>(kKeyQueueCapacity)> keyQueue{};
+
     /// Which preset each part is pointed at. Message thread only; -1 means "nothing published".
     std::array<int, proteus::VoiceEngine::kNumParts> partPreset{};   ///< filled with -1 in the constructor
     /// Pushes the note-on-latched parameters into the engine. Audio thread ONLY — the engine's

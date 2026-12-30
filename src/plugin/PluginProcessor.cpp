@@ -517,6 +517,10 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     if (numSamples <= 0 || numChannels <= 0) return;
 
+    // The on-screen keyboard's notes join the host's own MIDI before anything reads it, so a key
+    // pressed in the editor is indistinguishable downstream from a key pressed on a controller.
+    drainKeyEvents(midi);
+
     // Note-on-latched values, sampled once for the whole block.
     latchParameters();
 
@@ -734,6 +738,12 @@ void ProteusEmuProcessor::setBanksRoot(const juce::File& dir)
     arpLibrary.beginScan(dir);
 }
 
+proteus::PresetTree ProteusEmuProcessor::getPresetTree() const
+{
+    const juce::ScopedLock sl(pathLock);
+    return uiTree;
+}
+
 juce::String ProteusEmuProcessor::getLoadMessage() const
 {
     const juce::ScopedLock sl(pathLock);
@@ -832,6 +842,14 @@ void ProteusEmuProcessor::loaderThreadMain()
                                       blockCount.load(std::memory_order_relaxed));
         }
         liveBank = std::move(bank);
+
+        // The picker's view of this bank, built here on the loader thread because grouping a
+        // thousand presets is file-load work, not paint work.
+        {
+            proteus::PresetTree tree = proteus::buildPresetTree(*liveBank);
+            const juce::ScopedLock sl(pathLock);
+            uiTree = std::move(tree);
+        }
 
         // Release store inside the engine: the audio thread sees a fully-built bank or no bank.
         // Voices already sounding keep playing from the retired bank and finish normally, which is
@@ -1026,6 +1044,41 @@ const proteus::VoiceEngine::PartState&
 ProteusEmuProcessor::partStateOf(int part) const noexcept
 {
     return engine.partState(part);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The on-screen keyboard's lock-free path to the audio thread. See the note in the header for why
+// this is not `juce::MidiKeyboardState`.
+// ---------------------------------------------------------------------------------------------
+bool ProteusEmuProcessor::pushKeyEvent(std::uint8_t status, int note, int velocity) noexcept
+{
+    if (note < 0 || note > 127) return false;
+
+    const auto scope = keyFifo.write(1);
+    if (scope.blockSize1 + scope.blockSize2 < 1) return false;   // full: drop, never block
+
+    const int slot = scope.blockSize1 > 0 ? scope.startIndex1 : scope.startIndex2;
+    keyQueue[static_cast<std::size_t>(slot)] =
+        KeyEvent{ status,
+                  static_cast<std::uint8_t>(note),
+                  static_cast<std::uint8_t>(juce::jlimit(0, 127, velocity)) };
+    return true;
+}
+
+void ProteusEmuProcessor::drainKeyEvents(juce::MidiBuffer& buffer) noexcept
+{
+    const auto scope = keyFifo.read(keyFifo.getNumReady());
+    const auto emit = [&](int start, int size) {
+        for (int i = 0; i < size; ++i) {
+            const KeyEvent& e = keyQueue[static_cast<std::size_t>(start + i)];
+            // Channel 1, matching what the front panel would send. `addEvent` copies three bytes
+            // into storage the buffer already owns, so there is no allocation here for any block
+            // the host has already sized -- and the queue is bounded, so the count is too.
+            buffer.addEvent(juce::MidiMessage(e.status, e.note, e.velocity), 0);
+        }
+    };
+    emit(scope.startIndex1, scope.blockSize1);
+    emit(scope.startIndex2, scope.blockSize2);
 }
 
 }  // namespace proteus::ui

@@ -339,6 +339,9 @@ bool Bank::parsePreset(const ByteView& view, const Chunk& chunk, const TocEntry&
         layerPrograms_.resize(layers_.size());
 
         if (readPresetParams(view, chunk, params, paramError)) {
+            // The category the hardware stores. Read since the parser was written and dropped
+            // on the floor ever since; a picker cannot group a bank without it.
+            preset.groupName = params.groupName;
             const std::size_t n = params.layers.size() < count ? params.layers.size() : count;
             for (std::size_t i = 0; i < n; ++i) {
                 LayerProgram& prog = layerPrograms_[first + i];

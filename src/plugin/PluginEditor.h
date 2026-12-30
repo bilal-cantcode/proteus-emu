@@ -8,7 +8,12 @@
 #include <memory>
 
 #include <juce_audio_processors/juce_audio_processors.h>
+// MidiKeyboardComponent and MidiKeyboardState live here, not in juce_audio_processors. The module
+// was already linked; only the header was missing, and the error it gives is "no type named
+// MidiKeyboardComponent in namespace juce", which reads like a missing library.
+#include <juce_audio_utils/juce_audio_utils.h>
 
+#include "gui/PresetTreePanel.h"
 #include "gui/ArpPage.h"
 #include "gui/ProteusLookAndFeel.h"
 #include "gui/SynthPage.h"
@@ -45,6 +50,33 @@ private:
     // --- top bar -------------------------------------------------------------------------
     SegmentedControl pageTabs{ { "SYNTH", "ARP" } };
     juce::TextButton loadBankButton{ "LOAD BANK" };
+
+    // --- auditioning: a picker and a keyboard -------------------------------------------------
+    //
+    // Until these existed the editor could load a bank and then play preset 0 only, with no way
+    // to hear anything without a MIDI controller and a DAW. Nothing in this instrument could be
+    // judged by ear, which is the only way an emulator is judged at all.
+    PresetTreePanel presetPanel;
+    /// The component's own state. `processNextMidiBuffer` is deliberately NEVER called on it:
+    /// that takes a lock, and the audio thread may not (CLAUDE.md rule 3). This state is touched
+    /// on the message thread only, and key events reach the engine through the processor's
+    /// lock-free queue instead.
+    juce::MidiKeyboardState    keyState;
+    juce::MidiKeyboardComponent keyboard{ keyState,
+                                          juce::MidiKeyboardComponent::horizontalKeyboard };
+    /// Forwards the on-screen keyboard to `pushKeyEvent`.
+    struct KeyForwarder : juce::MidiKeyboardState::Listener {
+        explicit KeyForwarder(ProteusEmuProcessor& p) : proc(p) {}
+        void handleNoteOn(juce::MidiKeyboardState*, int, int note, float vel) override;
+        void handleNoteOff(juce::MidiKeyboardState*, int, int note, float vel) override;
+        ProteusEmuProcessor& proc;
+    };
+    KeyForwarder keyForwarder{ proteus };
+    /// Which preset the tree last published, so the status line can name it.
+    juce::String chosenPresetName;
+    /// Bank name plus preset count: enough to tell one load from another without rebuilding the
+    /// tree on every timer tick.
+    juce::String loadedTreeStamp;
     juce::ComboBox partSelector;
     juce::Label patternName, statusLine, voiceReadout;
     LevelMeter meter;

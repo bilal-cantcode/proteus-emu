@@ -81,6 +81,17 @@ public:
 
     struct Preset {
         std::string name;
+        /// The preset's CATEGORY, as the hardware itself stores it: a second name field in
+        /// `Phdr` holding a word like "Raw", "Bass", "Keyboard" (`PresetParams::groupName`,
+        /// PROVEN). It was parsed and then thrown away, which is why nothing could group a
+        /// bank by anything but name. Empty where the ROM never set it.
+        ///
+        /// This is the only category source worth using. The three-letter prefixes in preset
+        /// names (`bas:`, `pad:`, `arp:`) cover only 4,581 of the corpus's 7,331 presets --
+        /// the other 2,750 are plain names like "Aquarius", and a few are not presets at all
+        /// but a third-party bank's credits ("(C) 2005", "krc@gehenna.com"). Parsing names
+        /// would therefore mis-file more than a third of the library.
+        std::string groupName;
         std::uint16_t index{0};
         std::uint32_t firstLayer{0};
         std::uint32_t layerCount{0};
