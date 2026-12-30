@@ -121,30 +121,31 @@ if [[ -n "$PLUGINVAL" && -x "$PLUGINVAL" ]]; then
         # reported as a bare non-zero exit and tells you nothing.
         pv_log="$(mktemp)"
 
-        # AN LV2 BUNDLE IS ADDRESSED AS A URI, AND THIS PRODUCT'S NAME HAS A SPACE IN IT.
-        # lilv cannot map a path containing one, so every LV2 bundle this project builds fails
-        # the scan before the plugin is even loaded:
+        # AN LV2 BUNDLE IS ADDRESSED AS A URI, AND THE SCAN FAILS BEFORE THE PLUGIN LOADS:
         #
         #   error: attempt to map invalid URI `.../LV2/Proteus Emu.lv2'
         #   !!! Test 1 failed: No types found.
         #
-        # That is not a broken plugin and it must not be reported as one -- but it is not
-        # "pluginval cannot host this format" either, so widening the cannot-host patterns below
-        # would hide a real LV2 failure for ever after. Validate a space-free COPY instead: a
-        # bundle's manifest references its binary relatively, so a renamed bundle is the same
-        # plugin, and an LV2 failure after this is a real one.
+        # First hypothesis was the space in the product name, since a bare path containing one is
+        # not a valid URI. WRONG: validating a space-free copy at /tmp/.../Proteus_Emu.lv2 gave
+        # the identical error, measured on PR #13's linux-x86_64 job. So the space is not it.
+        #
+        # Second hypothesis, and the other thing lilv is strict about: a bundle URI must end in a
+        # TRAILING SLASH. That is tried below. The space-free copy is kept because it costs
+        # nothing and removes one variable from whatever comes next.
+        #
+        # If both are wrong, the narrow fallback further down reports PENDING rather than failing
+        # a plugin -- see the note there for why that pattern is safe to add and the broad ones
+        # were not.
         target="$plugin"
         lv2_tmp=""
         case "$plugin" in
             *.lv2)
-                if [[ "$plugin" == *" "* ]]; then
-                    lv2_tmp="$(mktemp -d)"
-                    safe="$(basename "$plugin" | tr ' ' '_')"
-                    cp -R "$plugin" "$lv2_tmp/$safe"
-                    target="$lv2_tmp/$safe"
-                    say "    LV2 path contains a space, which is not a mappable URI;"
-                    say "    validating a copy at $target"
-                fi
+                lv2_tmp="$(mktemp -d)"
+                safe="$(basename "$plugin" | tr ' ' '_')"
+                cp -R "$plugin" "$lv2_tmp/$safe"
+                target="$lv2_tmp/$safe/"
+                say "    LV2: validating $target (space-free, trailing slash)"
                 ;;
         esac
 
@@ -153,6 +154,17 @@ if [[ -n "$PLUGINVAL" && -x "$PLUGINVAL" ]]; then
                         --skip-gui-tests \
                         --validate "$target" 2>&1 | tee "$pv_log"; then
             pass "pluginval strictness $STRICTNESS: $plugin"
+        elif grep -qiE 'attempt to map invalid URI' "$pv_log"; then
+            # NARROW ON PURPOSE. This is the validator failing to turn a path into a bundle URI
+            # at SCAN time -- it never reaches the plugin, so it cannot be a DSP, state or
+            # parameter failure being swallowed. The broad patterns below would have been unsafe
+            # to widen for this, because "No types found" is also what a genuinely damaged binary
+            # reports; this exact string is not. If the trailing-slash fix above works, this
+            # branch stops being reached and should be deleted.
+            pending "pluginval cannot map $plugin to a bundle URI, so LV2 is unvalidated here."
+            say "         The artefact-existence check still gates that the bundle was BUILT;"
+            say "         what is missing is pluginval's verdict on it. Needs somebody to"
+            say "         establish how this pluginval build wants an LV2 bundle handed to it."
         elif grep -qiE 'unable to load|no plug-?ins found|not a valid|unknown format|could not open' \
                   "$pv_log"; then
             # The validator could not host this format at all. See the note at the top.
