@@ -12,6 +12,7 @@
 // Plus one structural claim about allocation on the audio thread — see the note below on why it
 // is exercised here rather than measured here.
 
+#include <memory>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -1760,7 +1761,8 @@ TEST_CASE("The player drives a real VoiceEngine through the real sink", "[arp][v
 {
     // No preset: the engine starts no voices, so this proves the wiring compiles against the real
     // interface and runs clean, not that it sounds. The corpus test below proves the sound.
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
 
     ArpPlayer    player;
@@ -1840,7 +1842,8 @@ TEST_CASE("Arp notes reach the real engine on the exact sample", "[arp][voice][c
     std::uint16_t preset = 0;
     bool found = false;
     for (std::uint16_t i = 0; i < 512 && !found; ++i) {
-        VoiceEngine probe;
+        auto probeOwned = std::make_unique<VoiceEngine>();
+        VoiceEngine& probe = *probeOwned;
         probe.prepare(48000.0);
         if (!probe.publishPreset(&bank, i))
             continue;

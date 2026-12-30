@@ -45,11 +45,41 @@
 
 namespace proteus {
 
+// ---------------------------------------------------------------------------------------------
+// THIS OBJECT DOES NOT GO ON THE STACK.
+// ---------------------------------------------------------------------------------------------
+// `sizeof(VoiceEngine)` is about 456 KB: 32 voice groups of ~13.8 KB each, nearly all of it the
+// per-lane scratch that `renderChunk` works in. The plugin holds one as a member of its
+// processor, which the host heap-allocates, so production has always been fine.
+//
+// A LOCAL is not. It was 228 KB while `kMaxVoices` was 64 and it doubled with the voice count,
+// and the way that surfaced is worth recording: on Linux arm64, nine of the multitimbral tests
+// died with SIGABRT or SIGSEGV while *skipping*. GCC reserves the whole frame on entry, so the
+// 456 KB was already committed when Catch2's `SKIP` threw, and the throw had no stack left to
+// unwind in -- "terminate called after throwing an instance of 'Catch::TestSkipException'". The
+// same tests passed on macOS arm64 and on x86_64, which is exactly the shape of a latent crash
+// that would have waited to happen on a Pi.
+//
+// So: `auto e = std::make_unique<VoiceEngine>();`, never `VoiceEngine e;`.
 class VoiceEngine {
 public:
-    static constexpr int kLanes     = 4;
-    static constexpr int kMaxVoices = 64;                    // docs/00: 32-64
+    static constexpr int kLanes = 4;
+
+    /// The manual's opening line: "128 voice polyphony... 128 different instrument lines can be
+    /// played at once". This was 64, and docs/00 said 32-64, which was half the machine. Raised
+    /// here rather than separately because ADR 0004 ties it to the shared pool: sixteen parts
+    /// competing for 64 voices starves, and for 128 it mostly does not.
+    ///
+    /// NOTE the cost, which is why this did not happen earlier: the worst case doubles, and
+    /// docs/02's CPU budget table is still TODO for every target. The Pi measurement is
+    /// outstanding and this number is the reason it matters.
+    static constexpr int kMaxVoices = 128;
     static constexpr int kNumGroups = kMaxVoices / kLanes;
+
+    /// Sixteen parts, one per MIDI channel (ADR 0004: 32 channels declined deliberately).
+    static constexpr int kNumParts = 16;
+    /// Main, Sub 1, Sub 2 — the hardware's three programmable stereo pairs.
+    static constexpr int kNumBuses = VoiceGroup<kLanes>::kNumBuses;
     /// Render granularity, and therefore how promptly a stolen voice's pending note
     /// can start once its fade has finished.
     static constexpr int kRenderChunk = VoiceGroup<kLanes>::kChunk;
@@ -81,10 +111,49 @@ public:
     /// the audio thread, and publishes atomically. Passing a null bank, or an index
     /// the bank does not have, selects nothing and returns false; the previously
     /// published selection is left alone in that case.
-    bool publishPreset(const Bank* bank, std::uint16_t presetIndex) noexcept;
-    /// Publishes "no preset". Running voices keep their already-copied SampleRefs
-    /// and finish normally; no new note finds anything to play.
-    void clearPreset() noexcept;
+    bool publishPreset(int part, const Bank* bank, std::uint16_t presetIndex) noexcept;
+    /// Publishes "no preset" for one part. Running voices keep their already-copied SampleRefs
+    /// and finish normally; no new note on that part finds anything to play.
+    void clearPreset(int part) noexcept;
+
+    /// Part 0, for a single-part session and for tests written before parts existed.
+    bool publishPreset(const Bank* bank, std::uint16_t presetIndex) noexcept {
+        return publishPreset(0, bank, presetIndex);
+    }
+    void clearPreset() noexcept { clearPreset(0); }
+
+    // ---------------- per-part mixer and gates ----------------
+    //
+    // ADR 0004 section 4 settled this set. These are plain values, read on the audio thread when
+    // a note starts and written from the message thread, exactly like `setDefaultEnvelope` and
+    // the filter page: each is a single aligned scalar, so a reader sees the old value or the new
+    // one and never half of each. Nothing here allocates or locks.
+    //
+    // `fxaSend`/`fxbSend` are DECLARED AND INERT. There is no FXA/FXB bus yet (ADR 0004 lists
+    // building one, with FXB feeding FXA, as outstanding). They are here now because adding a
+    // per-part parameter to a frozen contract later costs an ADR and a state migration under
+    // CLAUDE.md rule 4, and adding two dead floats today costs nothing.
+    struct PartState {
+        float        volume{1.0f};      ///< linear, applied as a note-on gain
+        float        pan{0.0f};         ///< -64..+63, the hardware's units; added to the preset's
+        bool         mute{false};
+        bool         solo{false};
+        int          transpose{0};      ///< semitones, -24..+24
+        std::uint8_t keyLow{0}, keyHigh{127};
+        std::uint8_t velLow{1}, velHigh{127};
+        std::uint8_t outputBus{0};      ///< 0 Main, 1 Sub 1, 2 Sub 2
+        float        fxaSend{0.0f};     ///< inert: no FX bus yet
+        float        fxbSend{0.0f};     ///< inert: no FX bus yet
+    };
+
+    /// Not safe to call while rendering for anything but these scalars; see the note above.
+    void setPart(int part, const PartState& state) noexcept;
+    [[nodiscard]] const PartState& partState(int part) const noexcept;
+
+    /// True when any part is soloed, which mutes every part that is not.
+    [[nodiscard]] bool anySoloed() const noexcept;
+    /// Whether `part` would sound right now, accounting for its own mute and anyone's solo.
+    [[nodiscard]] bool partAudible(int part) const noexcept;
 
     /// The envelope a voice starts with WHEN ITS LAYER HAS NO COMPILED PROGRAM — a bank whose
     /// parameter chunks did not read, or a test that publishes a synthetic bank. Every layer that
@@ -126,16 +195,36 @@ public:
     float filterQ01() const noexcept { return filterQ01_; }
     float filterFreq01() const noexcept { return filterFreq01_; }
 
-    /// Mono-timbral for this pass: one preset, no channel routing. 16 parts are a
-    /// later pass and will own 16 of these, which is why nothing here is static.
-    void noteOn(std::uint8_t note, std::uint8_t velocity) noexcept;
-    void noteOff(std::uint8_t note) noexcept;
-    /// MIDI panic. Every voice silent immediately, every pending note dropped.
+    /// Plays on `part`, 0..kNumParts-1. Out-of-range parts are ignored rather than clamped to
+    /// part 0 — a note arriving on a channel the instrument does not have should be silent, not
+    /// land somewhere surprising.
+    ///
+    /// The part's gates are applied HERE and in this order: solo, mute, key range, velocity
+    /// range, then transpose. Range is tested against the note as PLAYED and transpose applied
+    /// after, because that is what makes a keyboard split behave — the split point is where the
+    /// player's fingers are, not where the part has been shifted to.
+    void noteOn(int part, std::uint8_t note, std::uint8_t velocity) noexcept;
+    void noteOff(int part, std::uint8_t note) noexcept;
+    /// Every voice of one part silent immediately; other parts keep playing.
+    void allNotesOff(int part) noexcept;
+
+    /// Part 0, for a single-part session and for every test written before parts existed.
+    void noteOn(std::uint8_t note, std::uint8_t velocity) noexcept { noteOn(0, note, velocity); }
+    void noteOff(std::uint8_t note) noexcept { noteOff(0, note); }
+
+    /// MIDI panic. Every voice of every part silent immediately, every pending note dropped.
     /// docs/11: "A stuck note is a bug of the same severity as a crash."
     void allNotesOff() noexcept;
 
-    /// Clears `left`/`right` and renders into them.
+    /// Clears `left`/`right` and renders every part into them, whatever each part's output
+    /// assignment. This is the stereo-only host layout, and ADR 0004 requires it to keep working:
+    /// "it never forces a 17-bus setup on someone who only wants to play."
     void render(float* left, float* right, int numSamples) noexcept;
+
+    /// Clears `numBuses` stereo pairs and renders each part into the bus it is assigned to.
+    /// `numBuses` is clamped to kNumBuses; passing 1 is exactly `render`.
+    void renderBuses(float* const* busL, float* const* busR, int numBuses,
+                     int numSamples) noexcept;
 
     // ---------------- diagnostics, not on the audio path ----------------
     int activeVoiceCount() const noexcept;
@@ -146,8 +235,15 @@ public:
     /// Expected to be zero; see VoiceGroup::filterFaults().
     unsigned long long filterFaultCount() const noexcept;
     void clearCounters() noexcept;
-    bool hasPreset() const noexcept { return live_.load(std::memory_order_acquire) != nullptr; }
-    std::uint16_t presetIndex() const noexcept;
+    bool hasPreset(int part) const noexcept {
+        return (part >= 0 && part < kNumParts)
+            && live_[part].load(std::memory_order_acquire) != nullptr;
+    }
+    std::uint16_t presetIndex(int part) const noexcept;
+    bool hasPreset() const noexcept { return hasPreset(0); }
+    std::uint16_t presetIndex() const noexcept { return presetIndex(0); }
+    /// Voices currently sounding for one part, for the per-part meter.
+    int activeVoiceCount(int part) const noexcept;
 
 private:
     struct PresetSelection {
@@ -167,13 +263,28 @@ private:
         std::uint8_t rootKey{60};
         std::uint8_t note{0};
         std::uint8_t velocity{0};
+        std::uint8_t part{0};
+        std::uint8_t bus{0};
+        float panTrim{0.0f};
         float gain{0.0f};
         bool valid{false};
     };
 
     int  allocateVoice() noexcept;            ///< free slot, else -1
-    int  chooseVictim() const noexcept;       ///< oldest-quietest-released first
-    void startVoice(int voice, const SampleRef* sample, std::uint8_t rootKey,
+
+    /// Oldest-quietest-released first, with ADR 0004's one modern concession: a part at or below
+    /// its FLOOR is not robbed while any other part is above its own. The floor exists so a busy
+    /// drum part with an arpeggiator running cannot silence a held lead, which is the bar the ADR
+    /// sets. The manuals document no scheme at all, so there is nothing here being unfaithful to.
+    ///
+    /// `preferPart` is the part asking for the voice; its own voices are fair game first, because
+    /// a part stealing from itself is a player holding too many of their own notes and is exactly
+    /// what the hardware did.
+    int  chooseVictim(int preferPart) const noexcept;
+    /// Voices currently sounding or fading for `part`.
+    int  voicesHeldBy(int part) const noexcept;
+
+    void startVoice(int voice, int part, const SampleRef* sample, std::uint8_t rootKey,
                     std::uint8_t note, std::uint8_t velocity, float gain,
                     const LayerProgram* program) noexcept;
     void launchPending() noexcept;
@@ -187,16 +298,25 @@ private:
     VoiceGroup<kLanes> groups_[kNumGroups]{};
 
     std::uint8_t  note_[kMaxVoices]{};
+    std::uint8_t  part_[kMaxVoices]{};      ///< which part owns the voice in this slot
     std::uint64_t order_[kMaxVoices]{};     ///< note-on sequence number; 0 == never used
     Pending       pending_[kMaxVoices]{};
+
+    PartState     parts_[kNumParts]{};
+
+    /// Voices a part keeps before anyone may rob it. 128 voices over 16 parts is 8 each; a floor
+    /// of 4 leaves half the pool genuinely shared and still guarantees every part a chord.
+    static constexpr int kPartVoiceFloor = 4;
 
     std::uint64_t nextOrder_ = 1;
 
     EnvShape defaultEnv_ = EnvShape::ahdsr(0.003f, 0.0f, 0.0f, 1.0f, 0.120f);
 
-    PresetSelection slots_[kPublishSlots]{};
-    unsigned nextSlot_ = 0;                             ///< loader thread only
-    std::atomic<const PresetSelection*> live_{nullptr};
+    /// One published selection per part. The retire-don't-free handshake is per part as well:
+    /// a part re-pointed at a new preset cannot disturb another part's running voices.
+    PresetSelection slots_[kNumParts][kPublishSlots]{};
+    unsigned nextSlot_[kNumParts]{};                    ///< loader thread only
+    std::atomic<const PresetSelection*> live_[kNumParts]{};
 
     // Filter selection, mirrored into every group. Held here as well so the engine can
     // answer what it is set to without reaching into a group.

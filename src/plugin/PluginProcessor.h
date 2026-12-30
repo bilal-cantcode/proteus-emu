@@ -134,6 +134,25 @@ private:
     };
     EngineParams engineParams{};
 
+    /// Per-part parameter pointers, resolved once in the constructor for the same reason
+    /// `engineParams` is: `getRawParameterValue` hashes a string and has no business on the audio
+    /// thread. Twelve per part, sixteen parts.
+    struct PartParams {
+        std::atomic<float>* level{ nullptr };
+        std::atomic<float>* pan{ nullptr };
+        std::atomic<float>* mute{ nullptr };
+        std::atomic<float>* solo{ nullptr };
+        std::atomic<float>* transpose{ nullptr };
+        std::atomic<float>* keyLow{ nullptr };
+        std::atomic<float>* keyHigh{ nullptr };
+        std::atomic<float>* velLow{ nullptr };
+        std::atomic<float>* velHigh{ nullptr };
+        std::atomic<float>* output{ nullptr };
+        std::atomic<float>* sendA{ nullptr };
+        std::atomic<float>* sendB{ nullptr };
+    };
+    std::array<PartParams, proteus::VoiceEngine::kNumParts> partParams{};
+
     // --- audio-thread-only state --------------------------------------------------------------
     //
     // Which note each played key is actually sounding. Master Transpose is latched at note-on, so a
@@ -141,7 +160,10 @@ private:
     // the note sticks, and a stuck note is graded as severely as a crash. 0xFF means "not
     // sounding". Written and read only on the audio thread.
     static constexpr std::uint8_t kNotSounding = 0xFF;
-    std::array<std::uint8_t, 128> sounding{};
+    /// Per PART, because two parts can hold the same key at once and a shared table would make
+    /// one part's key-up release the other's voice. Sixteen channels of 128 bytes is 2 KiB,
+    /// which is cheaper than the bug.
+    std::array<std::array<std::uint8_t, 128>, proteus::VoiceEngine::kNumParts> sounding{};
 
     /// The envelope rates last pushed into the engine, so the shape is rebuilt only when a value
     /// moves. Audio thread only.
@@ -213,10 +235,29 @@ private:
     /// message longer than four bytes onto the heap, and a single SysEx arriving in the buffer
     /// would then allocate on the audio thread. docs/11 says zero allocation, "not nearly zero".
     void handleMidi(const std::uint8_t* data, int numBytes) noexcept;
-    /// Key-up for a played note number, releasing whatever it is actually sounding. Audio thread.
-    void releaseKey(int playedNote) noexcept;
+    /// Key-up for a played note number on one part, releasing whatever it is actually sounding.
+    /// Audio thread.
+    void releaseKey(int part, int playedNote) noexcept;
     /// Renders `count` samples. `right` is null on a mono host. Audio thread.
     void renderSpan(float* left, float* right, int count) noexcept;
+
+public:
+    /// Points one part at one preset of the live bank. Message thread: it validates the index and
+    /// publishes atomically, exactly as the bank loader does, so a part can be re-pointed under a
+    /// held chord and the voices already sounding finish from where they started.
+    ///
+    /// Returns false and changes nothing when there is no bank, or the index is not one the bank
+    /// has. A part keeps whatever it had rather than falling silent on a bad index.
+    bool setPartPreset(int part, int presetIndex);
+    /// The preset index each part is pointed at, or -1 when none has been published to it.
+    [[nodiscard]] int partPresetIndex(int part) const noexcept;
+    /// Per-part mixer and gates, straight through to the engine.
+    void setPartState(int part, const proteus::VoiceEngine::PartState& state) noexcept;
+    [[nodiscard]] const proteus::VoiceEngine::PartState& partStateOf(int part) const noexcept;
+
+private:
+    /// Which preset each part is pointed at. Message thread only; -1 means "nothing published".
+    std::array<int, proteus::VoiceEngine::kNumParts> partPreset{};   ///< filled with -1 in the constructor
     /// Pushes the note-on-latched parameters into the engine. Audio thread ONLY — the engine's
     /// default envelope is read by noteOn() on this same thread, so writing it here is ordered
     /// against every reader and is not a race. Doing it from the message thread would be.

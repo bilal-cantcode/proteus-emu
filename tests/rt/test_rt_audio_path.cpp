@@ -396,7 +396,8 @@ TEST_CASE("the voice engine's render block is real-time clean at full polyphony"
     INFO("bank: " << fixture.error);
     REQUIRE(fixture.loaded);
 
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     engine.setDefaultEnvelope(sustainingEnvelope());
     REQUIRE(engine.publishPreset(&fixture.bank, 0));
@@ -430,7 +431,8 @@ TEST_CASE("voice stealing at the polyphony limit is real-time clean", "[rt][gate
     EngineFixture fixture;
     REQUIRE(fixture.loaded);
 
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     engine.setDefaultEnvelope(sustainingEnvelope());
     REQUIRE(engine.publishPreset(&fixture.bank, 0));
@@ -466,7 +468,8 @@ TEST_CASE("MIDI panic clears every voice immediately", "[rt][gate][engine][panic
     EngineFixture fixture;
     REQUIRE(fixture.loaded);
 
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     engine.setDefaultEnvelope(sustainingEnvelope());
     REQUIRE(engine.publishPreset(&fixture.bank, 0));
@@ -518,7 +521,8 @@ TEST_CASE("a preset change while holding a chord does not allocate or block the 
     REQUIRE(fixture.loaded);
     REQUIRE(fixture.bank.presets().size() >= 4);
 
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     engine.setDefaultEnvelope(sustainingEnvelope());
     REQUIRE(engine.publishPreset(&fixture.bank, 0));
@@ -576,7 +580,8 @@ TEST_CASE("publishing a preset does not free anything under the audio thread",
     EngineFixture fixture{4};
     REQUIRE(fixture.loaded);
 
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     engine.setDefaultEnvelope(sustainingEnvelope());
     REQUIRE(engine.publishPreset(&fixture.bank, 0));
@@ -604,7 +609,8 @@ TEST_CASE("clearPreset and reset are real-time clean", "[rt][gate][engine]") {
     EngineFixture fixture;
     REQUIRE(fixture.loaded);
 
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     engine.setDefaultEnvelope(sustainingEnvelope());
     REQUIRE(engine.publishPreset(&fixture.bank, 0));

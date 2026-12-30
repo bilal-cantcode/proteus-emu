@@ -16,6 +16,7 @@
 // and always run, so a bank-less CI still exercises the interpolator, the loop
 // wrapping, the envelope and the real-time contract.
 
+#include <memory>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -667,7 +668,8 @@ TEST_CASE("the process path does not allocate, at 1 lane and at 4", "[voice][rt-
     // engine, the output buffers, the envelope shapes.
     VoiceGroup<1> one;
     VoiceGroup<4> four;
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     one.prepare(fs);
     four.prepare(fs);
     engine.prepare(fs);
@@ -819,7 +821,8 @@ TEST_CASE("a preset loads, resolves and plays", "[voice][engine][banks]") {
     if (bank == nullptr) { SUCCEED("skipped, no banks"); return; }
 
     const double fs = 48000.0;
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(fs);
 
     CHECK_FALSE(engine.hasPreset());
@@ -888,7 +891,8 @@ TEST_CASE("more note-ons than voices steals without glitching", "[voice][engine]
     const double fs = 48000.0;
     const int block = 256;
     const int blocks = 400;
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(fs);
     REQUIRE(engine.publishPreset(bank, 0));
 
@@ -980,7 +984,8 @@ TEST_CASE("every preset in a bank can be selected and played without crashing",
 
     const double fs = 48000.0;
     const int block = 64;
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(fs);
     std::vector<float> left(static_cast<std::size_t>(block), 0.0f);
     std::vector<float> right(static_cast<std::size_t>(block), 0.0f);
@@ -1010,7 +1015,8 @@ TEST_CASE("every preset in a bank can be selected and played without crashing",
 }
 
 TEST_CASE("publishing a preset is validated off the audio thread", "[voice][engine]") {
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(48000.0);
     CHECK_FALSE(engine.publishPreset(nullptr, 0));
     CHECK_FALSE(engine.hasPreset());
@@ -1542,7 +1548,8 @@ TEST_CASE("the engine routes the filter to every voice it owns", "[voice][filter
     const int n = 24000;
     const std::size_t measureAt = 9600;
 
-    VoiceEngine engine;
+    auto engineOwned = std::make_unique<VoiceEngine>();
+    VoiceEngine& engine = *engineOwned;
     engine.prepare(fs);
     CHECK(engine.filterType() == 0);              // the pool starts unfiltered
     engine.setFilterType(999);                    // out of range is no filter, not a crash
@@ -1557,7 +1564,8 @@ TEST_CASE("the engine routes the filter to every voice it owns", "[voice][filter
     if (bank == nullptr) { SUCCEED("skipped the render, no banks"); return; }
 
     const auto play = [&](int type, float q01, float freq01) {
-        VoiceEngine e;
+        auto eOwned = std::make_unique<VoiceEngine>();
+        VoiceEngine& e = *eOwned;
         e.prepare(fs);
         REQUIRE(e.publishPreset(bank, 0));
         e.setDefaultEnvelope(EnvShape::ahdsr(0.002f, 0.0f, 0.0f, 1.0f, 0.100f));

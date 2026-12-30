@@ -188,7 +188,9 @@ void VoiceGroup<Lanes>::start(int lane, const SampleRef* sample, std::uint8_t ro
     gainL_[lane] = velocityGain;
     gainR_[lane] = velocityGain;
     baseGain_[lane]   = velocityGain;
-    basePan_[lane]    = 0.0f;
+    // The part's pan is the baseline a program-less voice pans from; startModulated() overwrites
+    // this with the program's pan plus the same trim.
+    basePan_[lane]    = panTrim_[lane];
     baseFreq01_[lane] = filterFreq01_;
     laneFreq01_[lane] = filterFreq01_;
 
@@ -291,7 +293,7 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     // `start()` set the lane's baselines from the engine-wide Freq; correct them to the preset's.
     baseFreq01_[lane] = program->filterFreq01;
     laneFreq01_[lane] = program->filterFreq01;
-    basePan_[lane]    = static_cast<float>(program->pan);
+    basePan_[lane]    = static_cast<float>(program->pan) + panTrim_[lane];
 
     // Pitch: transpose shifts the keyboard assignment without resampling, so it is already in the
     // note `VoiceEngine` passed; coarse and fine DO resample and multiply the increment.
@@ -711,6 +713,56 @@ void VoiceGroup<Lanes>::addToBus(float* left, float* right, int numSamples) noex
             }
             left[done + n]  += scrubDenormal(sumL);
             right[done + n] += scrubDenormal(sumR);
+        }
+
+        done += len;
+
+        for (int l = 0; l < Lanes; ++l)
+            if (active_[l] && !env_.active(l)) retire(l);
+    }
+}
+
+template <int Lanes>
+void VoiceGroup<Lanes>::addToBuses(float* const* busL, float* const* busR, int numBuses,
+                                   int numSamples) noexcept {
+    if (!anyActive() || numBuses <= 0) return;
+
+    // Every ACTIVE lane on one bus is the ordinary case: a single-part session, a
+    // single-output host layout, or simply four voices of the same part. Take the same
+    // accumulate addToBus() takes, so the common path keeps its measured cost and the
+    // scatter below is only paid when a group genuinely straddles buses.
+    int uniform = -1;
+    for (int l = 0; l < Lanes; ++l) {
+        if (!active_[l]) continue;
+        const int b = laneBus_[l] < numBuses ? laneBus_[l] : 0;
+        if (uniform < 0) uniform = b;
+        else if (uniform != b) { uniform = -1; break; }
+    }
+    if (uniform >= 0) {
+        addToBus(busL[uniform], busR[uniform], numSamples);
+        return;
+    }
+
+    ScopedFlushDenormals flush;
+
+    int done = 0;
+    while (done < numSamples) {
+        const int len = (numSamples - done) < kChunk ? (numSamples - done) : kChunk;
+        renderChunk(len);
+
+        for (int n = 0; n < len; ++n) {
+            float sumL[kNumBuses] = {};
+            float sumR[kNumBuses] = {};
+            for (int l = 0; l < Lanes; ++l) {
+                const float e = envBuf_[l][n];
+                const int   b = laneBus_[l] < numBuses ? laneBus_[l] : 0;
+                sumL[b] += srcL_[l][n] * e * gainL_[l];
+                sumR[b] += srcR_[l][n] * e * gainR_[l];
+            }
+            for (int b = 0; b < numBuses && b < kNumBuses; ++b) {
+                busL[b][done + n] += scrubDenormal(sumL[b]);
+                busR[b][done + n] += scrubDenormal(sumR[b]);
+            }
         }
 
         done += len;

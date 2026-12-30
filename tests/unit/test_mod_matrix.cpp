@@ -369,24 +369,96 @@ TEST_CASE("codes with no established meaning answer Off and are never guessed", 
     // The codes that look most promising and are deliberately NOT mapped. 47 is the single most
     // filter-selective destination in the whole corpus (13,146 active cords in filtered layers
     // against 8 in 51,648 bypassed ones) and it is still unmapped, because "this is a filter
-    // parameter" is not the same as knowing which one. 73..76 have unanimous attack/decay labels
-    // from ONE bank's 45 presets, which is one observation and not thousands.
-    for (std::uint8_t code : { 47, 48, 49, 73, 74, 75, 76, 81, 82, 104, 144, 151, 161, 167 }) {
+    // parameter" is not the same as knowing which one -- and because filter-selectivity turned
+    // out not to discriminate at all: SIXTEEN destination codes show ratios between 50:1 and
+    // 1,611:1, which cannot all be filter parameters. A layer with a filter is a layer somebody
+    // edited, and an edited layer has more cords of every kind.
+    //
+    // 73..76, 81..83 and 89..91 are the three envelopes' own stage destinations by block
+    // position, and they stay unmapped because `ModDest` carries the Proteus 2000's four-stage
+    // list (Rates, Attack, Decay, Release) while the corpus needs the XL-7's five: offsets 3 and
+    // 4 of the volume block are used TOGETHER in 45 presets, so the block holds at least five
+    // entries, and the volume envelope has no Trigger in either manual to be the fifth. Adding
+    // Sustain changes the frozen enum, so it is its own change.
+    //
+    // 8 is the third commonest destination in the corpus and its block position says Key
+    // Sustain, which makes no sense of an active cord in 92,222 layers. Unresolved on purpose.
+    for (std::uint8_t code : { 8, 47, 48, 49, 73, 74, 75, 76, 81, 82, 104, 144, 151, 161, 167 }) {
         INFO("destination code " << static_cast<int>(code));
         if (code >= 168) continue;
         REQUIRE(cordDestEvidence(code) == CordEvidence::Unknown);
         REQUIRE(cordDestForCode(code) == ModDest::Off);
     }
-    for (std::uint8_t code : { 8, 9, 11, 17, 20, 21, 22, 80, 81, 88, 96, 104, 144, 160 }) {
+    // Source codes 20, 21 and 22 sit immediately after Pedal and carry 195,448 cords between
+    // them, and they are still NOT mapped: the XL-7 manual prints MIDI Volume, MIDI Pan and MIDI
+    // Expression at that position in its source list and the Proteus 2000 manual prints MIDI
+    // A-L, the two cannot both be right, and nothing measured in the corpus chooses between them.
+    // 96, 104 and 160 are the other big unknowns -- 96 and 104 look like the two LFOs by block
+    // position, but each uses six offsets where an LFO needs two, and their "+" form outnumbers
+    // their "±" form by better than 100:1, which is backwards for an LFO.
+    for (std::uint8_t code : { 20, 21, 22, 96, 104, 144, 160 }) {
         INFO("source code " << static_cast<int>(code));
         REQUIRE(cordSourceEvidence(code) == CordEvidence::Unknown);
         REQUIRE(cordSourceForCode(code) == ModSource::Off);
     }
 
-    // And the table has not quietly grown: 17 source codes (0 plus the 16 knobs, counted as
-    // "resolves to something", so 16 because Off is not something) and 26 destination codes.
-    REQUIRE(knownSourceCodeCount() == 17);     // 16 knobs + velocity
-    REQUIRE(knownDestCodeCount() == 26);       // 24 cord amounts + AmpVol + FiltFreq
+    // And the tables have not quietly grown. Sources: Key(2) + Velocity(3) + RlsVel + Gate = 7,
+    // Pressure/PitchWhl/ModWhl/Pedal = 4, the 16 knobs, and three envelope triples = 9. Off is
+    // not counted, because Off is not "resolves to something".
+    REQUIRE(knownSourceCodeCount() == 36);
+    // Destinations: 24 cord amounts, FiltFreq + FiltRes, AmpVol + AmpPan + RTXfade.
+    REQUIRE(knownDestCodeCount() == 29);
+}
+
+TEST_CASE("the envelopes and the performance controllers route", "[cordmap]")
+{
+    // The single biggest routing in the corpus that did not play: the filter envelope's "±" form
+    // into filter frequency, 87,047 cords across 5,833 presets. That IS the factory filter sweep.
+    REQUIRE(cordSourceForCode(81) == ModSource::FilEnvBipolar);
+    REQUIRE(cordDestForCode(56) == ModDest::FilterFreq);
+
+    // Three envelopes, three consecutive blocks, (+, ±, <) in each. Volume first, as the record's
+    // own slot order has it.
+    REQUIRE(cordSourceForCode(72) == ModSource::VolEnvPlus);
+    REQUIRE(cordSourceForCode(73) == ModSource::VolEnvBipolar);
+    REQUIRE(cordSourceForCode(74) == ModSource::VolEnvLess);
+    REQUIRE(cordSourceForCode(80) == ModSource::FilEnvPlus);
+    REQUIRE(cordSourceForCode(82) == ModSource::FilEnvLess);
+    REQUIRE(cordSourceForCode(88) == ModSource::AuxEnvPlus);
+    REQUIRE(cordSourceForCode(89) == ModSource::AuxEnvBipolar);
+    REQUIRE(cordSourceForCode(90) == ModSource::AuxEnvLess);
+    // The code after each triple belongs to no envelope and must stay Off.
+    REQUIRE(cordSourceForCode(75) == ModSource::Off);
+    REQUIRE(cordSourceForCode(83) == ModSource::Off);
+    REQUIRE(cordSourceForCode(91) == ModSource::Off);
+
+    // Block 1, anchored on the proven velocity code: Key(+,±), Velocity(+,±,<), RlsVel, Gate.
+    // The polarity order is what makes this checkable rather than assumed -- source 11 routes to
+    // filter frequency in 89% of its cords and the manual says "± ... Use for LFOs, Filt. Freq.",
+    // while the proven 12 routes to amp volume and the manual says "< ... is the proper choice
+    // when modulating Volume".
+    REQUIRE(cordSourceForCode(8)  == ModSource::KeyPlus);
+    REQUIRE(cordSourceForCode(9)  == ModSource::KeyBipolar);
+    REQUIRE(cordSourceForCode(10) == ModSource::VelocityPlus);
+    REQUIRE(cordSourceForCode(11) == ModSource::VelocityBipolar);
+    REQUIRE(cordSourceForCode(12) == ModSource::VelocityLess);
+    REQUIRE(cordSourceForCode(13) == ModSource::ReleaseVelocity);
+    REQUIRE(cordSourceForCode(14) == ModSource::Gate);
+    REQUIRE(cordSourceForCode(15) == ModSource::Off);   // unused in all 104,329 layers
+
+    // Block 2, first four only. Both manuals print these four in this order after Gate; they
+    // disagree about what follows, so 20 upwards stays Off (asserted above).
+    REQUIRE(cordSourceForCode(16) == ModSource::Pressure);
+    REQUIRE(cordSourceForCode(17) == ModSource::PitchWheel);
+    REQUIRE(cordSourceForCode(18) == ModSource::ModWheel);
+    REQUIRE(cordSourceForCode(19) == ModSource::Pedal);
+
+    // Destination block 8 is three consecutive entries in both manuals, and 64 was already
+    // measured, so 65 and 66 follow it.
+    REQUIRE(cordDestForCode(57) == ModDest::FilterRes);
+    REQUIRE(cordDestForCode(65) == ModDest::AmpPan);
+    REQUIRE(cordDestForCode(66) == ModDest::RealtimeCrossfade);
+    REQUIRE(cordDestForCode(67) == ModDest::Off);
 }
 
 TEST_CASE("compiling cords drops the unroutable and counts them", "[cordmap]")
@@ -396,8 +468,9 @@ TEST_CASE("compiling cords drops the unroutable and counts them", "[cordmap]")
     stored[0] = CordParams{ 32, 168, 50.0f };
     // Routable: velocity -> amp volume at the corpus's own commonest amount.
     stored[1] = CordParams{ 12, 64, 100.0f };
-    // Not routable: a real cord whose source has no established meaning.
-    stored[2] = CordParams{ 81, 56, 75.0f };
+    // Not routable: a real cord whose source has no established meaning. 20 is one of the three
+    // codes the two manuals disagree about, so it stays unmapped however many cords carry it.
+    stored[2] = CordParams{ 20, 56, 75.0f };
     // Not routable: a real cord whose destination has no established meaning.
     stored[3] = CordParams{ 12, 47, -30.0f };
     // Empty slots: 32 of them, and they must NOT count as unresolved.
@@ -424,7 +497,7 @@ TEST_CASE("compiled cords keep their slot position, so Cord N Amount still point
     // scale cord 6 instead. The corpus has unresolved cords scattered through the slot order, so
     // this is the normal case and not an edge one.
     CordParams stored[kLayerCordCount]{};
-    stored[0] = CordParams{ 81, 56, 50.0f };        // unresolved
+    stored[0] = CordParams{ 20, 56, 50.0f };        // unresolved (source 20, see above)
     stored[1] = CordParams{ 12, 64, 100.0f };       // routable, must stay at index 1
     stored[2] = CordParams{ 32, 169, 80.0f };       // knob -> Cord 2 Amount, i.e. slot 1
 

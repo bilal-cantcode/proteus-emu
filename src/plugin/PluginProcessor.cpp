@@ -105,7 +105,10 @@ int presetIndexFromEnvironment()
 }  // namespace
 
 ProteusEmuProcessor::ProteusEmuProcessor()
-    : AudioProcessor(BusesProperties().withOutput("Out", juce::AudioChannelSet::stereo(), true)),
+    : AudioProcessor(BusesProperties()
+                         .withOutput("Main",  juce::AudioChannelSet::stereo(), true)
+                         .withOutput("Sub 1", juce::AudioChannelSet::stereo(), false)
+                         .withOutput("Sub 2", juce::AudioChannelSet::stereo(), false)),
       apvts(*this, nullptr, "params", buildParameterLayout())
 {
     editPattern = makeDefaultPattern();
@@ -118,7 +121,8 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     viewState.setProperty("stepPage", 0, nullptr);
     viewState.setProperty("arpField", 0, nullptr);
 
-    sounding.fill(kNotSounding);
+    partPreset.fill(-1);
+    for (auto& part : sounding) part.fill(kNotSounding);
 
     // Parameter pointers are resolved once, here. `getRawParameterValue` hashes a string, which
     // has no business on the audio thread; the pointers it returns are stable for the life of the
@@ -135,6 +139,24 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     engineParams.filterType      = raw(layerParamId(1, 1, "filter", "type"));
     engineParams.filterFreq      = raw(layerParamId(1, 1, "filter", "freq"));
     engineParams.filterQ         = raw(layerParamId(1, 1, "filter", "q"));
+
+    // The sixteen parts' mixer strips and gates. `partParamId` is 1-based, as the ids are.
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
+        auto& pp = partParams[static_cast<std::size_t>(part)];
+        const int n = part + 1;
+        pp.level     = raw(partParamId(n, "mix",   "level"));
+        pp.pan       = raw(partParamId(n, "mix",   "pan"));
+        pp.mute      = raw(partParamId(n, "mix",   "mute"));
+        pp.solo      = raw(partParamId(n, "setup", "solo"));
+        pp.transpose = raw(partParamId(n, "setup", "transpose"));
+        pp.keyLow    = raw(partParamId(n, "setup", "key_low"));
+        pp.keyHigh   = raw(partParamId(n, "setup", "key_high"));
+        pp.velLow    = raw(partParamId(n, "setup", "vel_low"));
+        pp.velHigh   = raw(partParamId(n, "setup", "vel_high"));
+        pp.output    = raw(partParamId(n, "mix",   "output"));
+        pp.sendA     = raw(partParamId(n, "mix",   "send"));
+        pp.sendB     = raw(partParamId(n, "mix",   "send_b"));
+    }
 
     // Read from the contract rather than written here as a literal, so the bottom of the fader is
     // silence even if the spec's minimum moves.
@@ -199,11 +221,24 @@ ArpPattern ProteusEmuProcessor::makeDefaultPattern()
 
 bool ProteusEmuProcessor::isBusesLayoutSupported(const BusesLayout& layout) const
 {
-    // Stereo or mono out, and nothing in. A host that offers something else gets a clean no
-    // rather than a plugin that loads and then produces nothing anybody expected.
+    // The hardware's three programmable stereo pairs -- Main, Sub 1, Sub 2 (ADR 0004). Main is
+    // stereo or mono and always on; each Sub is stereo or disabled.
+    //
+    // ADR 0004 is explicit that the full layout must not be forced on anyone: "it never forces a
+    // 17-bus setup on someone who only wants to play". So the Subs ship DISABLED, a host that
+    // offers plain stereo is accepted unchanged, and in that case every part folds into Main
+    // whatever its output assignment. Generic Raspberry Pi support is a shipping target and some
+    // LV2 hosts are awkward about multi-bus plugins.
     const auto& out = layout.getMainOutputChannelSet();
     if (out != juce::AudioChannelSet::stereo() && out != juce::AudioChannelSet::mono())
         return false;
+
+    for (int b = 1; b < proteus::VoiceEngine::kNumBuses; ++b) {
+        if (b >= layout.outputBuses.size()) continue;
+        const auto& sub = layout.outputBuses.getReference(b);
+        if (sub != juce::AudioChannelSet::stereo() && !sub.isDisabled())
+            return false;
+    }
     return layout.getMainInputChannels() == 0;
 }
 
@@ -213,7 +248,7 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     // docs/11 section 3: a sample-rate or buffer-size change mid-session must not leave a voice
     // behind at the old rate.
     engine.allNotesOff();
-    sounding.fill(kNotSounding);
+    for (auto& part : sounding) part.fill(kNotSounding);
     lastEnvRates.fill(-1);   // forces the envelope to be rebuilt on the first block
     lastFilterType = -1;     // ...and the filter type to be pushed again at the new rate
 
@@ -235,7 +270,7 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 void ProteusEmuProcessor::releaseResources()
 {
     engine.allNotesOff();
-    sounding.fill(kNotSounding);
+    for (auto& part : sounding) part.fill(kNotSounding);
     reclaimRetiredBanks(true);
     telemetry.reset();
 }
@@ -261,6 +296,39 @@ void ProteusEmuProcessor::latchParameters() noexcept
     };
 
     transposeSemitones = readInt(engineParams.masterTranspose, 0);
+
+    // The per-part mixer and gates, pushed into the engine every block. Written here and not from
+    // the message thread on purpose: `latchParameters` runs on the AUDIO thread, which is the only
+    // thread that reads `PartState` in noteOn(), so there is no race to synchronise and no lock to
+    // take. Sixteen 48-byte copies is nothing next to rendering, so there is no change detection
+    // either -- one less piece of state that can go stale.
+    const auto readFloat = [](std::atomic<float>* p, float fallback) {
+        return p != nullptr ? p->load(std::memory_order_relaxed) : fallback;
+    };
+    const auto readBool = [](std::atomic<float>* p) {
+        return p != nullptr && p->load(std::memory_order_relaxed) >= 0.5f;
+    };
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
+        const auto& pp = partParams[static_cast<std::size_t>(part)];
+        proteus::VoiceEngine::PartState ps{};
+        // Level is dB in the contract and a linear gain in the engine. -60 dB is the contract's
+        // floor and it means silent, not 0.001: a fader at the bottom must actually be off.
+        const float levelDb = readFloat(pp.level, 0.0f);
+        ps.volume    = levelDb <= -60.0f ? 0.0f : juce::Decibels::decibelsToGain(levelDb);
+        ps.pan       = readFloat(pp.pan, 0.0f);
+        ps.mute      = readBool(pp.mute);
+        ps.solo      = readBool(pp.solo);
+        ps.transpose = readInt(pp.transpose, 0);
+        ps.keyLow    = static_cast<std::uint8_t>(juce::jlimit(0, 127, readInt(pp.keyLow, 0)));
+        ps.keyHigh   = static_cast<std::uint8_t>(juce::jlimit(0, 127, readInt(pp.keyHigh, 127)));
+        ps.velLow    = static_cast<std::uint8_t>(juce::jlimit(1, 127, readInt(pp.velLow, 1)));
+        ps.velHigh   = static_cast<std::uint8_t>(juce::jlimit(1, 127, readInt(pp.velHigh, 127)));
+        ps.outputBus = static_cast<std::uint8_t>(
+            juce::jlimit(0, proteus::VoiceEngine::kNumBuses - 1, readInt(pp.output, 0)));
+        ps.fxaSend   = readFloat(pp.sendA, 0.0f);   // inert: no FX bus yet
+        ps.fxbSend   = readFloat(pp.sendB, 0.0f);   // inert: no FX bus yet
+        engine.setPart(part, ps);
+    }
 
     // Rebuilt only when a rate actually moves: `envTimeFromRate` is a pow() per stage, and there
     // is no reason to pay for five of them on every block of a set that never touches them.
@@ -324,34 +392,41 @@ void ProteusEmuProcessor::handleMidi(const std::uint8_t* data, int numBytes) noe
 
     const std::uint8_t status = static_cast<std::uint8_t>(data[0] & 0xF0u);
 
-    // Omni: every channel plays. `global_engine_midi_mode` and the per-part MIDI channels exist in
-    // the contract but there is one part to route to, so filtering here would only be able to
-    // silence the instrument, never to route anything. It is wired when the parts are.
+    // MIDI channel 1..16 IS part 0..15. ADR 0004 decision: sixteen parts, sixteen channels, and
+    // the hardware's second input (which would make it 32) declined deliberately. A channel maps
+    // straight to a part, so nothing here can silence the instrument by filtering -- every
+    // channel still reaches something.
+    const int part = data[0] & 0x0Fu;
+
     switch (status) {
         case 0x90: {  // note on
             if (numBytes < 3) return;
             const int played   = data[1] & 0x7F;
             const int velocity = data[2] & 0x7F;
-            if (velocity == 0) { releaseKey(played); return; }   // running-status note-off
+            if (velocity == 0) { releaseKey(part, played); return; }   // running-status note-off
 
             const auto key = static_cast<std::size_t>(played);
+            // Master Transpose is the PLAYER's global shift and is latched here; the part's own
+            // transpose is applied inside the engine, and the two compose. The engine re-applies
+            // the part's shift on note-off, so passing the same `sounded` back is symmetrical.
             const int sounded = juce::jlimit(0, 127, played + transposeSemitones);
 
             // A second note-on for a key that is already down (a host repeating, or a transpose
             // that moved between the two) must not orphan the first: release it, or its key-up
             // arrives for a note number we are no longer tracking and the note sticks.
-            if (sounding[key] != kNotSounding && sounding[key] != static_cast<std::uint8_t>(sounded))
-                engine.noteOff(sounding[key]);
+            if (sounding[part][key] != kNotSounding
+                && sounding[part][key] != static_cast<std::uint8_t>(sounded))
+                engine.noteOff(part, sounding[part][key]);
 
-            sounding[key] = static_cast<std::uint8_t>(sounded);
-            engine.noteOn(static_cast<std::uint8_t>(sounded),
+            sounding[part][key] = static_cast<std::uint8_t>(sounded);
+            engine.noteOn(part, static_cast<std::uint8_t>(sounded),
                           static_cast<std::uint8_t>(velocity));
             return;
         }
 
         case 0x80:    // note off
             if (numBytes < 3) return;
-            releaseKey(data[1] & 0x7F);
+            releaseKey(part, data[1] & 0x7F);
             return;
 
         case 0xB0: {  // control change
@@ -362,8 +437,12 @@ void ProteusEmuProcessor::handleMidi(const std::uint8_t* data, int numBytes) noe
                 case 123:  // All Notes Off
                     // docs/11: "MIDI panic: all-notes-off clears every voice ... immediately. A
                     // stuck note is a bug of the same severity as a crash."
-                    engine.allNotesOff();
-                    sounding.fill(kNotSounding);
+                    //
+                    // Per CHANNEL, as the MIDI spec has it -- a panic on channel 3 is for part 2
+                    // and must not silence a part the player is holding on another channel. The
+                    // host-wide panic path (reset(), releaseResources()) still clears everything.
+                    engine.allNotesOff(part);
+                    sounding[part].fill(kNotSounding);
                     return;
                 default:
                     return;
@@ -375,14 +454,15 @@ void ProteusEmuProcessor::handleMidi(const std::uint8_t* data, int numBytes) noe
     }
 }
 
-void ProteusEmuProcessor::releaseKey(int playedNote) noexcept
+void ProteusEmuProcessor::releaseKey(int part, int playedNote) noexcept
 {
+    if (part < 0 || part >= proteus::VoiceEngine::kNumParts) return;
     if (playedNote < 0 || playedNote > 127) return;
     const auto key = static_cast<std::size_t>(playedNote);
-    if (sounding[key] == kNotSounding) return;
-    const auto sounded = sounding[key];
-    sounding[key] = kNotSounding;
-    engine.noteOff(sounded);
+    if (sounding[part][key] == kNotSounding) return;
+    const auto sounded = sounding[part][key];
+    sounding[part][key] = kNotSounding;
+    engine.noteOff(part, sounded);
 }
 
 void ProteusEmuProcessor::renderSpan(float* left, float* right, int count) noexcept
@@ -423,26 +503,61 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     // Note-on-latched values, sampled once for the whole block.
     latchParameters();
 
+    // The enabled output buses, in order, stopping at the first that is off: the engine's bus
+    // indices are Main, Sub 1, Sub 2 and it writes bus b to busL[b], so they have to be
+    // contiguous from zero. A layout that enables Sub 2 while Sub 1 is off therefore falls back
+    // to Main-only, which sums every part rather than dropping the ones routed to a Sub -- the
+    // wrong bus is recoverable, silence is not.
+    float* busL[proteus::VoiceEngine::kNumBuses]{};
+    float* busR[proteus::VoiceEngine::kNumBuses]{};
+    int liveBuses = 0;
+    for (int b = 0; b < proteus::VoiceEngine::kNumBuses; ++b) {
+        const auto* bus = getBus(false, b);
+        if (bus == nullptr || !bus->isEnabled()) break;
+        auto view = getBusBuffer(buffer, false, b);
+        if (view.getNumChannels() < 2) break;        // a mono bus takes the single-bus path below
+        busL[b] = view.getWritePointer(0);
+        busR[b] = view.getWritePointer(1);
+        ++liveBuses;
+    }
+
     float* const left  = buffer.getWritePointer(0);
     float* const right = numChannels > 1 ? buffer.getWritePointer(1) : nullptr;
+    const bool multiBus = liveBuses >= 2;
 
     // Split the block at every MIDI event so notes land on the sample they were sent on, not on
-    // the block boundary. docs/03: "events sample-accurate within the block". `render` clears the
-    // span it writes, so there is no separate clear of channels 0 and 1.
+    // the block boundary. docs/03: "events sample-accurate within the block". Both render paths
+    // clear the span they write, so there is no separate clear of what they cover.
+    auto renderChunkAt = [&](int offset, int count) {
+        if (count <= 0) return;
+        if (multiBus) {
+            float* l[proteus::VoiceEngine::kNumBuses];
+            float* r[proteus::VoiceEngine::kNumBuses];
+            for (int b = 0; b < liveBuses; ++b) { l[b] = busL[b] + offset; r[b] = busR[b] + offset; }
+            engine.renderBuses(l, r, liveBuses, count);
+        } else {
+            renderSpan(left + offset, right != nullptr ? right + offset : nullptr, count);
+        }
+    };
+
     int cursor = 0;
     for (const juce::MidiMessageMetadata metadata : midi) {
         const int at = juce::jlimit(0, numSamples, metadata.samplePosition);
         if (at > cursor) {
-            renderSpan(left + cursor, right != nullptr ? right + cursor : nullptr, at - cursor);
+            renderChunkAt(cursor, at - cursor);
             cursor = at;
         }
         handleMidi(metadata.data, metadata.numBytes);
     }
     if (cursor < numSamples)
-        renderSpan(left + cursor, right != nullptr ? right + cursor : nullptr,
-                   numSamples - cursor);
+        renderChunkAt(cursor, numSamples - cursor);
 
-    for (int ch = 2; ch < numChannels; ++ch) buffer.clear(ch, 0, numSamples);
+    // Only the channels nothing wrote. In the single-bus path that is everything past the Main
+    // pair, INCLUDING any Sub the host enabled -- folding every part into Main means the Subs
+    // must be silent rather than stale. In the multi-bus path the Subs were just rendered, so
+    // only channels past the last live bus are cleared.
+    for (int ch = multiBus ? liveBuses * 2 : 2; ch < numChannels; ++ch)
+        buffer.clear(ch, 0, numSamples);
 
     // Master volume, ramped across the block.
     masterGain.setTargetValue(currentMasterGain());
@@ -676,10 +791,21 @@ void ProteusEmuProcessor::loaderThreadMain()
         // Release store inside the engine: the audio thread sees a fully-built bank or no bank.
         // Voices already sounding keep playing from the retired bank and finish normally, which is
         // what makes a preset change under a held chord seamless (docs/11 section 2).
-        if (!engine.publishPreset(published, static_cast<std::uint16_t>(index))) {
+        // EVERY part, not just part 0. A sixteen-part instrument whose other fifteen channels
+        // have no preset published is a sixteen-part instrument that is silent on fifteen
+        // channels, and the player has no way to tell that from a broken bank. They all start on
+        // the same preset and each can be pointed somewhere else afterwards, which is what
+        // "synth1, synth2, each selecting its own patch" means in practice.
+        bool anyPublished = false;
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+            if (engine.publishPreset(part, published, static_cast<std::uint16_t>(index)))
+                anyPublished = true;
+        if (!anyPublished) {
             say(exb.getFileName() + ": preset " + juce::String(index) + " could not be selected");
             continue;
         }
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+            partPreset[static_cast<std::size_t>(part)] = index;
 
         juce::String text = exb.getFileNameWithoutExtension() + ", preset " + juce::String(index)
                           + " \"" + juce::String(published->presets()[static_cast<std::size_t>(index)]
@@ -821,9 +947,47 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
     if (onPatternChanged) onPatternChanged();
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Per-part preset selection and mixer
+// ---------------------------------------------------------------------------------------------
+
+bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
+{
+    if (part < 0 || part >= proteus::VoiceEngine::kNumParts) return false;
+    if (liveBank == nullptr) return false;
+    const auto count = static_cast<int>(liveBank->presets().size());
+    if (presetIndex < 0 || presetIndex >= count) return false;
+
+    if (!engine.publishPreset(part, liveBank.get(), static_cast<std::uint16_t>(presetIndex)))
+        return false;
+    partPreset[static_cast<std::size_t>(part)] = presetIndex;
+    return true;
+}
+
+int ProteusEmuProcessor::partPresetIndex(int part) const noexcept
+{
+    if (part < 0 || part >= proteus::VoiceEngine::kNumParts) return -1;
+    return partPreset[static_cast<std::size_t>(part)];
+}
+
+void ProteusEmuProcessor::setPartState(int part,
+                                       const proteus::VoiceEngine::PartState& state) noexcept
+{
+    engine.setPart(part, state);
+}
+
+const proteus::VoiceEngine::PartState&
+ProteusEmuProcessor::partStateOf(int part) const noexcept
+{
+    return engine.partState(part);
+}
+
 }  // namespace proteus::ui
 
+// JUCE's entry point, which must be at global scope.
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new proteus::ui::ProteusEmuProcessor();
 }
+
