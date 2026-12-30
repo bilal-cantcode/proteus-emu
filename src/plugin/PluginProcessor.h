@@ -332,6 +332,13 @@ private:
     /// Scratch for `runArp`. A member so the swap never allocates; sized in prepareToPlay.
     juce::MidiBuffer arpScratch;
 
+    /// True when PROTEUS_BANK named a bank at startup. A restored session then does NOT get to
+    /// load a bank over it: the variable is an explicit instruction from whoever started this
+    /// process, and restored state is a remembered preference. Letting the preference win meant a
+    /// standalone that had ever seen a banks folder reloaded that folder's FIRST bank on every
+    /// start, silently replacing the one it was told to open.
+    bool bankNamedByEnvironment{ false };
+
     proteus::ArpPlayer arpPlayer;
     EngineArpSink      arpSink;
     std::atomic<bool>  arpEnabled{ false };

@@ -175,6 +175,7 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     // test harness, auval and the reference renders name a bank.
     if (const char* env = std::getenv("PROTEUS_BANK"); env != nullptr && *env != '\0') {
         const juce::File named{ juce::String::fromUTF8(env) };
+        bankNamedByEnvironment = true;
         requestBankLoad(named, presetIndexFromEnvironment());
 
         // AND SCAN FOR ARP PATTERNS, which this did not do. `exb/` holds the voice engine's
@@ -1051,7 +1052,20 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
 
     if (root.hasProperty(kBanksRootKey)) {
         const juce::File dir{ root.getProperty(kBanksRootKey).toString() };
-        if (dir.isDirectory()) setBanksRoot(dir);
+        if (dir.isDirectory()) {
+            if (bankNamedByEnvironment) {
+                // Keep the bank the environment named and take only the pattern library from the
+                // remembered folder. Restoring the folder here reloaded ITS first bank over the
+                // one this process was started for -- which, with seventeen ROMs under `exb/`,
+                // meant AstroTones every time: eight presets, several of which are the bank
+                // author's copyright line rather than a sound.
+                arpLibrary.beginScan(dir);
+                const juce::ScopedLock sl(pathLock);
+                banksRoot = dir;
+            } else {
+                setBanksRoot(dir);
+            }
+        }
     }
 
     if (onPatternChanged) onPatternChanged();
