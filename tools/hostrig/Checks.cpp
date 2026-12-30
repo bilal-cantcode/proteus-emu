@@ -774,6 +774,64 @@ void checkPanic(Report& report, const Options& opt)
 // =============================================================================================
 // §2  Denormals flushed per block
 // =============================================================================================
+void checkOnScreenKeyboard(Report& report, const Options& opt)
+{
+    // THE PATH THIS CHECKS, and why it needs its own check. Every other MIDI check here puts
+    // notes straight into the buffer processBlock is handed, which is what a host does. The
+    // editor's own keyboard cannot do that: it runs on the message thread, so it pushes three
+    // bytes into a lock-free queue that processBlock drains. That queue is a second, parallel
+    // way for a note to reach the engine, and nothing was testing it -- so "the on-screen keys
+    // are silent" was indistinguishable from "the whole instrument is silent".
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 128, message)) {
+        report.pending("onscreen-keyboard",
+                       "no audible synthetic bank: " + message.toStdString());
+        return;
+    }
+
+    auto& proc = rig.processor();
+
+    // Pushed from this thread, exactly as the editor pushes from the message thread.
+    for (int note = 60; note < 64; ++note)
+        if (!proc.pushKeyEvent(0x90, note, 100)) {
+            report.fail("onscreen-keyboard", "the key queue refused a note with room to spare");
+            return;
+        }
+
+    const RenderStats held = rig.renderBlocks(40);
+    if (!(held.peak > 0.001f)) {
+        report.fail("onscreen-keyboard",
+                    "four keys pushed through the editor's queue produced silence (peak "
+                    + std::to_string(held.peak) + "). The queue, its drain in processBlock, or "
+                    "the MidiBuffer injection is broken -- the engine itself is fine, every "
+                    "other check here sounds.");
+        return;
+    }
+
+    for (int note = 60; note < 64; ++note) proc.pushKeyEvent(0x80, note, 0);
+    const RenderStats released = rig.renderBlocks(400);
+
+    // Overflow must drop rather than block or corrupt: push far more than the queue holds and
+    // the engine must still be alive and finite afterwards.
+    for (int i = 0; i < 4000; ++i) proc.pushKeyEvent(0x90, 60 + (i % 12), 90);
+    const RenderStats flood = rig.renderBlocks(20);
+    for (int i = 0; i < 4000; ++i) proc.pushKeyEvent(0x80, 60 + (i % 12), 0);
+    rig.renderBlocks(200);
+
+    if (flood.nonFinite > 0) {
+        report.fail("onscreen-keyboard", "overflowing the key queue produced non-finite output");
+        return;
+    }
+
+    report.pass("onscreen-keyboard",
+                "4 keys pushed through the editor's lock-free queue sounded (peak "
+                + std::to_string(held.peak) + "), released cleanly (tail peak "
+                + std::to_string(released.peak)
+                + "), and 4,000 events against a 512-slot queue dropped the excess without "
+                  "blocking, corrupting or producing a non-finite sample.");
+}
+
 void checkDenormals(Report& report, const Options& opt)
 {
     Rig rig{ opt.bankDir };

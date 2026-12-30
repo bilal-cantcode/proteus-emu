@@ -124,6 +124,25 @@ int main(int argc, char** argv)
     proteus::rig::SyntheticCorpus corpus{ scratch.getChildFile("main"), 2 };
     opt.bankDir = corpus.dir(0);
 
+    // ...UNLESS a real bank is named. The synthetic corpus is what lets this rig run in CI with
+    // no E-MU data in the repository, and that is right -- but it also means every check here
+    // has only ever proved the plugin audible with a bank the rig built itself. "The plugin is
+    // silent with a real .exb" was therefore a thing no check could catch. Point it at one:
+    //
+    //   PROTEUS_RIG_BANK="$HOME/.../banks/exb/Xtreme Lead-1" proteus_hostrig keyboard
+    //
+    // Never set in CI; nothing in the repository depends on it existing.
+    if (const char* realBank = std::getenv("PROTEUS_RIG_BANK");
+        realBank != nullptr && *realBank != '\0') {
+        const juce::File f{ juce::String::fromUTF8(realBank) };
+        if (f.exists()) {
+            opt.bankDir = f;
+            std::printf(" bank override: %s\n", f.getFullPathName().toRawUTF8());
+        } else {
+            std::printf(" bank override IGNORED, no such path: %s\n", realBank);
+        }
+    }
+
     std::printf("================================================================================\n");
     std::printf(" proteus-hostrig: %s\n", command.c_str());
     std::printf(" %s, %s\n",
@@ -149,6 +168,7 @@ int main(int argc, char** argv)
     if (want("device"))    proteus::rig::checkDeviceLoss(report, opt);
     if (want("panic"))     proteus::rig::checkPanic(report, opt);
     if (want("denormals")) proteus::rig::checkDenormals(report, opt);
+    if (want("keyboard"))  proteus::rig::checkOnScreenKeyboard(report, opt);
     if (want("cpu"))       proteus::rig::checkWorstCaseCpu(report, opt);
     if (want("ui"))        proteus::rig::checkUiNonBlocking(report, opt);
     if (want("soak"))      proteus::rig::checkSoak(report, opt);

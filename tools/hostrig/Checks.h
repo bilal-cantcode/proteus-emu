@@ -53,6 +53,8 @@ void checkPanic(Report&, const Options&);
 
 /// §2 "Denormals flushed per block."
 void checkDenormals(Report&, const Options&);
+/// The editor's on-screen keyboard: its lock-free queue is a second path into the engine.
+void checkOnScreenKeyboard(Report&, const Options&);
 
 /// §2 / §5 "Worst case is the budget, not average."
 void checkWorstCaseCpu(Report&, const Options&);
