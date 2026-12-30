@@ -4,6 +4,8 @@
 #include "ParameterLayout.h"
 #include "PluginEditor.h"
 #include "proteus/ParameterIds.h"
+#include "proteus/PresetArp.h"
+#include "SyntheticBank.h"
 
 #include <algorithm>
 #include <chrono>
@@ -2208,6 +2210,481 @@ void checkParameterFuzz(Report& report, const Options& opt)
                         soundingRounds, peakVoices, static_cast<double>(loudest),
                         textRoundTrips));
     }
+}
+
+
+// =============================================================================================
+// The preset's OWN arpeggiator pattern and settings
+//
+// `checkArp` proves the arpeggiator can play A pattern. It cannot prove it plays THE RIGHT ONE,
+// because the pattern it uses is one the check itself picked -- and until now nothing picked a
+// pattern on the player's behalf at all: selecting a preset changed the sound and left the
+// arpeggiator exactly as it was, so an `arp:` preset, which is written to be arpeggiated, held
+// one note.
+//
+// This check builds a corpus where the right answer is distinguishable from the wrong one: two
+// patterns, in slots 0 and 7, with different names and different step counts, and a preset dump
+// whose arpeggiator block names slot 7. Picking the first pattern, the only pattern, or any
+// pattern fails; picking slot 7 passes.
+// =============================================================================================
+namespace {
+
+/// A bank whose preset NAMES are chosen, with `.syx` dumps beside it that carry an arpeggiator
+/// block. Every byte is generated from the format description in `PresetArp.h` and `ArpPattern.h`
+/// -- CLAUDE.md rule 1, nothing derived from `banks/` reaches this repository.
+struct StockArpCorpus {
+    juce::File root;
+
+    static constexpr const char* kStockPreset = "arp:QA Stock";
+    static constexpr const char* kPlainPreset = "syn:QA Plain";
+    // NAMED SO THE WRONG ANSWER SORTS FIRST. The index is sorted alphabetically, so a version of
+    // this that took `entries.front()`, or entry 0, or the lowest slot, would land on "QA ALPHA"
+    // -- and the check would fail, which is the point. That is exactly the shape of the false
+    // pass the old `arp` check shipped on.
+    static constexpr const char* kWrongPattern = "QA ALPHA";  // slot 0: what a naive pick takes
+    static constexpr const char* kRightPattern = "QA ZULU";   // slot 7: what the preset names
+    static constexpr int         kStockPatternSlot = 7;
+    static constexpr int         kStockNoteValue   = 16;      // the manual's 16th note
+    /// Deliberately neither the parameter's default nor a value anybody would choose: Pattern
+    /// mode ignores Gate on the hardware, and this fixture pins that it is ignored here too.
+    static constexpr int         kStockGatePercent = 17;
+
+    explicit StockArpCorpus(const juce::File& dir) : root(dir)
+    {
+        auto exb  = root.getChildFile("exb");
+        auto pool = exb.getChildFile("SamplePool");
+        pool.createDirectory();
+
+        for (std::uint16_t id = 1; id <= 4; ++id) {
+            qa::SampleSpec sample;
+            sample.id          = id;
+            sample.frames      = 24000;
+            sample.sampleRate  = 44100;
+            sample.channelCode = 1;
+            sample.loopEnabled = true;
+            sample.name        = "QA SAMPLE";
+            const auto bytes = qa::buildEblSplitFile(sample);
+            const auto name = juce::String("QASTOKSL")
+                            + juce::String(static_cast<int>(id)).paddedLeft('0', 3) + ".ebl";
+            pool.getChildFile(name).replaceWithData(bytes.data(), bytes.size());
+        }
+
+        qa::ExbSpec spec;
+        spec.presets         = 2;
+        spec.layersPerPreset = 4;
+        spec.zones           = { qa::ZoneSpec{ 1, 60, 2, 0, 127, 0, 127 },
+                                 qa::ZoneSpec{ 2, 60, 2, 0, 127, 0, 127 },
+                                 qa::ZoneSpec{ 3, 60, 2, 0, 127, 0, 127 },
+                                 qa::ZoneSpec{ 4, 60, 2, 0, 127, 0, 127 } };
+        spec.declaredSamplesPerFile = { 1, 2, 3, 4 };
+        spec.presetNames     = { kStockPreset, kPlainPreset };
+        const auto exbBytes = qa::buildExb(spec);
+        exb.getChildFile("QASTOK.exb").replaceWithData(exbBytes.data(), exbBytes.size());
+
+        // `syx/<ROM>/arps` and `syx/<ROM>/presets`, the layout the scanner reads the ROM name from.
+        auto arps    = root.getChildFile("syx/QAROM/arps");
+        auto presets = root.getChildFile("syx/QAROM/presets");
+        arps.createDirectory();
+        presets.createDirectory();
+
+        qa::SyxArpSpec slow;
+        slow.slot = 0; slow.name = kWrongPattern; slow.steps = 4;  slow.duration = 10; // 1/4
+        const auto slowBytes = qa::buildSyxArpShaped(slow);
+        arps.getChildFile("00-0000-QAALPHA_ARP.syx")
+            .replaceWithData(slowBytes.data(), slowBytes.size());
+
+        qa::SyxArpSpec fast;
+        fast.slot = static_cast<std::uint16_t>(kStockPatternSlot);
+        fast.name = kRightPattern; fast.steps = 12; fast.duration = 4;                 // 1/16
+        const auto fastBytes = qa::buildSyxArpShaped(fast);
+        arps.getChildFile("00-0007-QAZULU_ARP.syx")
+            .replaceWithData(fastBytes.data(), fastBytes.size());
+
+        qa::SyxPresetSpec stock;
+        stock.presetNumber   = 0;
+        stock.name           = kStockPreset;
+        stock.arpEnabled     = true;
+        stock.arpMode        = 7;                                     // Pattern
+        stock.arpPattern     = static_cast<std::uint16_t>(kStockPatternSlot);
+        stock.arpNoteValue   = static_cast<std::uint8_t>(kStockNoteValue);
+        stock.arpGatePercent = static_cast<std::uint8_t>(kStockGatePercent);  // must be IGNORED
+        stock.arpLatch       = 0;                                     // so an override is visible
+        const auto stockBytes = qa::buildSyxPresetWithArp(stock);
+        presets.getChildFile("00-0000-arpQAStock_PRES.syx")
+            .replaceWithData(stockBytes.data(), stockBytes.size());
+
+        qa::SyxPresetSpec plain;
+        plain.presetNumber = 1;
+        plain.name         = kPlainPreset;
+        plain.arpEnabled   = false;
+        const auto plainBytes = qa::buildSyxPresetWithArp(plain);
+        presets.getChildFile("00-0001-synQAPlain_PRES.syx")
+            .replaceWithData(plainBytes.data(), plainBytes.size());
+    }
+};
+
+}  // namespace
+
+void checkPresetArp(Report& report, const Options& opt)
+{
+    auto dir = opt.corpusRoot.getChildFile("stock-arp");
+    dir.createDirectory();
+    const StockArpCorpus corpus{ dir };
+
+    Rig rig{ dir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("preset-arp", "the stock-arp fixture did not play: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+
+    // The library scans on its own thread and publishes through an AsyncUpdater, so pump.
+    std::shared_ptr<const proteus::ui::PatternIndex> index;
+    for (int waited = 0; waited < 150; ++waited) {
+        index = proc.getArpLibrary().getIndex();
+        if (index != nullptr && index->presetsScanned > 0 && index->entries.size() >= 2) break;
+        if (auto* mm = juce::MessageManager::getInstanceWithoutCreating())
+            mm->runDispatchLoopUntil(100);
+        else
+            juce::Thread::sleep(100);
+    }
+    if (index == nullptr || index->presetsScanned == 0) {
+        report.fail("preset-arp", "the scanner read no preset dumps from the fixture, so the "
+                                  "preset's own arpeggiator block was never decoded");
+        return;
+    }
+
+    // ------------------------------------------------------------------------------------
+    // 1. Selecting the preset loads ITS pattern, not the first one and not any one.
+    // ------------------------------------------------------------------------------------
+    if (!proc.setPartPreset(0, 0)) {
+        report.fail("preset-arp", "could not select preset 0 of the fixture");
+        return;
+    }
+    const auto stock = proc.getStockArp();
+    if (!stock.found) {
+        report.fail("preset-arp",
+                    "no arpeggiator block was found for \"" + stock.presetName.toStdString()
+                    + "\": the .exb preset name and the .syx dump name did not match, which is "
+                      "the whole bridge between the two formats");
+        return;
+    }
+    if (!stock.patternLoaded) {
+        report.fail("preset-arp", "the preset names pattern "
+                    + std::to_string(static_cast<int>(stock.settings.pattern))
+                    + " but that pattern was not resolved out of the index");
+        return;
+    }
+
+    const auto loaded = juce::String(proc.getEditPattern().name).trim();
+    if (loaded != StockArpCorpus::kRightPattern) {
+        report.fail("preset-arp",
+                    std::string("the preset names pattern slot ")
+                    + std::to_string(StockArpCorpus::kStockPatternSlot) + " (\""
+                    + StockArpCorpus::kRightPattern + "\") and the arp loaded \""
+                    + loaded.toStdString() + "\" instead"
+                    + (loaded == StockArpCorpus::kWrongPattern
+                           ? " -- which is slot 0, i.e. whichever pattern the index happened to "
+                             "put first"
+                           : ""));
+        return;
+    }
+
+    // The block also has to reach the master controls, or the pattern plays at the wrong note
+    // value and gate and the page shows numbers belonging to nothing.
+    // The REAL values, not the host's normalised 0..1: `Rig::getParam` returns the latter, and
+    // reading 3-of-18 as 0.167 and rounding it is how this check first "failed".
+    const auto realParam = [&proc](const juce::String& id) {
+        const auto* v = proc.getState().getRawParameterValue(id);
+        return v != nullptr ? v->load() : -1.0f;
+    };
+    const float res  = realParam(ui::scopeParamId(params::Scope::Seq, "arp", "resolution"));
+    const float gate = realParam(ui::scopeParamId(params::Scope::Seq, "feel", "gate"));
+    const int   wantRes = proteus::arpResolutionFromNoteValue(StockArpCorpus::kStockNoteValue);
+    if (juce::roundToInt(res) != wantRes) {
+        report.fail("preset-arp", "the preset's note value "
+                    + std::to_string(StockArpCorpus::kStockNoteValue) + " should set resolution "
+                    + std::to_string(wantRes) + "; the parameter reads "
+                    + std::to_string(juce::roundToInt(res)));
+        return;
+    }
+    // GATE MUST NOT MOVE IN PATTERN MODE. See the long note in `writeArpSettingsToParameters`:
+    // the factory presets' stored gate is an unwritten 1 in 288 of the 472 pattern-mode presets,
+    // and the hardware ignores Gate in Pattern mode because it is a percentage of the Note Value,
+    // which Pattern mode also ignores. The fixture stores a gate the player did not choose, and
+    // this pins that it stays the player's.
+    const float wantGate = params::findSpec(params::kSeqSpecs, params::kNumSeqSpecs,
+                                            "feel", "gate")->defaultValue;
+    if (std::abs(gate - wantGate) > 0.5f) {
+        report.fail("preset-arp", "a pattern-mode preset moved seq_feel_gate to "
+                    + std::to_string(gate) + "; it should have been left at "
+                    + std::to_string(wantGate));
+        return;
+    }
+
+    // ------------------------------------------------------------------------------------
+    // 2. It actually sounds, parked and rolling, with silence proven between the passes.
+    //
+    // The same false-pass trap `checkArp` documents applies here: a release tail from the
+    // previous pass reads as an arpeggio. So every pass starts from measured digital zero.
+    // ------------------------------------------------------------------------------------
+    // SELECTING A PRESET REWRITES THE ENVELOPE KNOBS from the patch (`publishPresetToParameters`),
+    // which undoes the fast attack and full sustain `bringUp` set -- so the audible passes below
+    // have to ask for them again, after the selection, or the key sounds nothing and the check
+    // fails for a reason that has nothing to do with the arpeggiator.
+    rig.setParam(volumeId(), 1.0f);
+    rig.setParam(attackId(), 0.0f);
+    rig.setParam(sustainId(), 1.0f);
+
+    const auto settle = [&] {
+        proc.setArpEnabled(false);
+        rig.setParam(ui::scopeParamId(params::Scope::Seq, "feel", "hold"), 0.0f);
+        rig.cc(123, 0);
+        for (int i = 0; i < 12; ++i)
+            if (rig.renderBlocks(100).peak == 0.0f) return true;
+        return false;
+    };
+
+    settle();
+    rig.noteOn(60, 100);
+    const RenderStats dry = rig.renderBlocks(200);
+    rig.noteOff(60);
+    if (!(dry.peak > 0.0f)) {
+        report.fail("preset-arp", "the fixture preset made no sound with the arp off, so nothing "
+                                  "below means anything");
+        return;
+    }
+
+    float parked = 0.0f, rolling = 0.0f;
+    for (const bool roll : { false, true }) {
+        if (!settle()) {
+            report.fail("preset-arp", "could not render to silence between passes, so arp output "
+                                      "cannot be told from the previous note's tail");
+            return;
+        }
+        rig.playHead().playing = roll;
+        proc.setArpEnabled(true);
+        rig.renderBlocks(4);
+        rig.noteOn(60, 100);
+        const RenderStats wet = rig.renderBlocks(400);
+        rig.noteOff(60);
+        (roll ? rolling : parked) = wet.peak;
+    }
+    if (!(parked > 0.0f) || !(rolling > 0.0f)) {
+        report.fail("preset-arp",
+                    "the preset's own pattern was loaded but produced no sound (parked peak "
+                    + std::to_string(parked) + ", rolling peak " + std::to_string(rolling)
+                    + ") while the same key sounds with the arp off at " + std::to_string(dry.peak));
+        return;
+    }
+
+    // ------------------------------------------------------------------------------------
+    // 3. A MASTER CONTROL STILL OVERRIDES. The fixture preset stores Latch off, so with the
+    //    preset's own settings in force the arp stops when the key is released. Turning
+    //    seq_feel_hold on must keep it running -- that is the master control winning over the
+    //    preset, measured rather than asserted.
+    // ------------------------------------------------------------------------------------
+    if (!settle()) {
+        report.fail("preset-arp", "the arp left notes held after being switched off");
+        return;
+    }
+    proc.setArpEnabled(true);
+    rig.renderBlocks(4);
+    rig.noteOn(60, 100);
+    const RenderStats heldUnlatched = rig.renderBlocks(40);
+    rig.noteOff(60);
+    const int blocksToSilenceUnlatched = renderUntilSilent(rig, 600);
+    if (!(heldUnlatched.peak > 0.0f)) {
+        report.fail("preset-arp", "the arp made no sound while the key was held in the override "
+                                  "pass, so the comparison after release means nothing");
+        return;
+    }
+
+    if (!settle()) {
+        report.fail("preset-arp", "the arp left notes held before the override pass");
+        return;
+    }
+    rig.setParam(ui::scopeParamId(params::Scope::Seq, "feel", "hold"), 1.0f);
+    proc.setArpEnabled(true);
+    rig.renderBlocks(4);
+    rig.noteOn(60, 100);
+    rig.renderBlocks(40);
+    rig.noteOff(60);
+    rig.renderBlocks(600);
+    // Measured 3.2 s AFTER the key came up, which is far past the longest release this patch can
+    // have (`getTailLengthSeconds` is the release plus a margin, and the check sets release to
+    // its default) -- so this cannot be a decaying tail. It is the arp still running.
+    const RenderStats latched = rig.renderBlocks(100);
+    rig.setParam(ui::scopeParamId(params::Scope::Seq, "feel", "hold"), 0.0f);
+
+    if (blocksToSilenceUnlatched >= 600) {
+        report.fail("preset-arp", "the arp never went quiet after the key was released with the "
+                                  "preset's own Latch off, so the override below proves nothing");
+        return;
+    }
+    if (!(latched.peak > 0.0f)) {
+        report.fail("preset-arp",
+                    "seq_feel_hold did not override the preset: with Latch forced on the arp "
+                    "still stopped when the key was released (peak "
+                    + std::to_string(latched.peak) + ")");
+        return;
+    }
+
+    // ------------------------------------------------------------------------------------
+    // 4. A preset with the arpeggiator OFF must not clear the pattern the player chose. The
+    //    hardware's Status is per preset; it is not a command to forget everything.
+    // ------------------------------------------------------------------------------------
+    settle();
+    proc.setPartPreset(0, 1);
+    const auto afterPlain = proc.getStockArp();
+    const auto patternAfterPlain = juce::String(proc.getEditPattern().name).trim();
+    if (afterPlain.settings.enabled) {
+        report.fail("preset-arp", "the fixture's non-arp preset reported its arpeggiator as on");
+        return;
+    }
+    if (patternAfterPlain != StockArpCorpus::kRightPattern) {
+        report.fail("preset-arp", "selecting a preset with no arpeggiator replaced the loaded "
+                                  "pattern with \"" + patternAfterPlain.toStdString() + "\"");
+        return;
+    }
+
+    report.pass("preset-arp",
+                std::to_string(index->presetsScanned) + " preset dumps decoded, "
+                + std::to_string(index->presetsWithArpOn) + " with the arpeggiator on; \""
+                + stock.presetName.toStdString() + "\" loaded its own pattern \""
+                + loaded.toStdString() + "\" (slot "
+                + std::to_string(static_cast<int>(stock.settings.pattern))
+                + ") rather than slot 0's \"" + StockArpCorpus::kWrongPattern
+                + "\"; resolution " + std::to_string(wantRes)
+                + " came from the preset and its stored gate of "
+                + std::to_string(StockArpCorpus::kStockGatePercent)
+                + "% was correctly ignored in Pattern mode; dry peak "
+                + std::to_string(dry.peak) + ", parked " + std::to_string(parked)
+                + ", rolling " + std::to_string(rolling)
+                + "; released key fell silent in " + std::to_string(blocksToSilenceUnlatched)
+                + " blocks with the preset's Latch off and kept playing (peak "
+                + std::to_string(latched.peak) + ") with seq_feel_hold forced on; a preset with "
+                  "no arpeggiator left the pattern alone.");
+
+    // ------------------------------------------------------------------------------------
+    // 5. THE SAME THING AGAINST REAL DATA, when a real bank is named.
+    //
+    // The fixture above proves the mechanism. It cannot prove the decode: every byte of it was
+    // written from this project's own description of the format, so it would pass just as
+    // happily if word 64 were the wrong word. Only real `.syx` dumps can answer that, and they
+    // are never in this repository -- so this is PENDING in CI and measured on the bench.
+    // ------------------------------------------------------------------------------------
+    const bool realBankNamed = opt.bankDir != juce::File{}
+                            && !opt.bankDir.isAChildOf(opt.corpusRoot);
+    if (!realBankNamed) {
+        report.pending("preset-arp-real",
+                       "the fixture above is this project's own description of the format played "
+                       "back to itself -- point PROTEUS_RIG_BANK at a real ROM beside a syx/ "
+                       "folder to check the decode against hardware dumps");
+        return;
+    }
+
+    Rig real{ opt.bankDir };
+    juce::String realMessage;
+    if (!bringUp(real, 48000.0, 256, realMessage)) {
+        report.pending("preset-arp-real", "the named bank did not play: " + realMessage.toStdString());
+        return;
+    }
+    auto& realProc = real.processor();
+
+    std::shared_ptr<const proteus::ui::PatternIndex> realIndex;
+    for (int waited = 0; waited < 600; ++waited) {    // 11,904 preset dumps is a minute of IO
+        realIndex = realProc.getArpLibrary().getIndex();
+        if (realIndex != nullptr && realIndex->presetsScanned > 0) break;
+        if (auto* mm = juce::MessageManager::getInstanceWithoutCreating())
+            mm->runDispatchLoopUntil(100);
+        else
+            juce::Thread::sleep(100);
+    }
+    if (realIndex == nullptr || realIndex->presetsScanned == 0) {
+        report.pending("preset-arp-real", "no preset dumps were found beside the named bank");
+        return;
+    }
+
+    // The first preset in this ROM that carries an enabled arpeggiator in its own dump.
+    int chosen = -1;
+    juce::String chosenName;
+    for (const auto& cat : realProc.getPresetTree().categories) {
+        for (const auto& e : cat.presets) {
+            const auto* pa = findPresetArp(*realIndex, juce::String(e.name));
+            if (pa != nullptr && pa->settings.playsStoredPattern() && pa->patternEntry >= 0) {
+                chosen = static_cast<int>(e.index);
+                chosenName = juce::String(e.name);
+                break;
+            }
+        }
+        if (chosen >= 0) break;
+    }
+    if (chosen < 0) {
+        report.pending("preset-arp-real",
+                       std::to_string(realIndex->presetsScanned) + " preset dumps were decoded and "
+                       + std::to_string(realIndex->presetsWithArpOn) + " carry an enabled "
+                       "arpeggiator, but none of them is a preset of the loaded ROM");
+        return;
+    }
+
+    realProc.setPartPreset(0, chosen);
+    real.setParam(volumeId(), 1.0f);
+    real.setParam(attackId(), 0.0f);
+    real.setParam(sustainId(), 1.0f);
+    const auto realStock = realProc.getStockArp();
+    if (!realStock.patternLoaded
+        || realProc.getEditPattern().slot != realStock.settings.pattern) {
+        report.fail("preset-arp-real",
+                    "\"" + chosenName.toStdString() + "\" names pattern "
+                    + std::to_string(static_cast<int>(realStock.settings.pattern))
+                    + " and the arp holds slot "
+                    + std::to_string(static_cast<int>(realProc.getEditPattern().slot)));
+        return;
+    }
+
+    const auto realSettle = [&] {
+        realProc.setArpEnabled(false);
+        real.cc(123, 0);
+        for (int i = 0; i < 12; ++i)
+            if (real.renderBlocks(100).peak == 0.0f) return true;
+        return false;
+    };
+    realSettle();
+    real.noteOn(60, 100);
+    const RenderStats realDry = real.renderBlocks(200);
+    real.noteOff(60);
+    if (!realSettle()) {
+        report.fail("preset-arp-real", "could not render the real bank to silence between passes");
+        return;
+    }
+    real.playHead().playing = true;
+    realProc.setArpEnabled(true);
+    real.renderBlocks(4);
+    real.noteOn(60, 100);
+    const RenderStats realWet = real.renderBlocks(400);
+    real.noteOff(60);
+    realProc.setArpEnabled(false);
+
+    if (!(realWet.peak > 0.0f)) {
+        report.fail("preset-arp-real",
+                    "\"" + chosenName.toStdString() + "\" loaded its own pattern \""
+                    + realStock.patternName.toStdString() + "\" and then made no sound (dry peak "
+                    + std::to_string(realDry.peak) + ")");
+        return;
+    }
+
+    report.pass("preset-arp-real",
+                std::to_string(realIndex->presetsScanned) + " real preset dumps decoded, "
+                + std::to_string(realIndex->presetsWithArpOn)
+                + " with the arpeggiator on and naming a pattern that is in this archive; \""
+                + chosenName.toStdString() + "\" loaded slot "
+                + std::to_string(static_cast<int>(realStock.settings.pattern)) + " \""
+                + realStock.patternName.toStdString() + "\" from ROM "
+                + realStock.rom.toStdString() + " and played it (dry peak "
+                + std::to_string(realDry.peak) + ", arp peak " + std::to_string(realWet.peak)
+                + ").");
 }
 
 }  // namespace proteus::rig

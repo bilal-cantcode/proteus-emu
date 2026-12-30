@@ -240,7 +240,9 @@ Bytes buildExb(const ExbSpec& spec) {
         ChunkSpec c;
         c.tag = "E5P1";
         c.index = index++;
-        c.name = "QA PRESET " + std::to_string(p);
+        c.name = (static_cast<std::size_t>(p) < spec.presetNames.size())
+                     ? spec.presetNames[static_cast<std::size_t>(p)]
+                     : "QA PRESET " + std::to_string(p);
         c.body = presetBody(spec.layersPerPreset, spec.zones);
         chunks.push_back(std::move(c));
     }
@@ -458,6 +460,101 @@ Bytes buildSyxArp(std::uint16_t patternNumber, std::uint8_t deviceId) {
     }
     w14(0x11A, 0);  // bank id
     out[kArpFileBytes - 1] = 0xF7;
+    return out;
+}
+
+Bytes buildSyxArpShaped(const SyxArpSpec& spec) {
+    Bytes out(kArpFileBytes, 0);
+    out[0] = 0xF0;
+    out[1] = 0x18;
+    out[2] = 0x0F;
+    out[3] = static_cast<std::uint8_t>(spec.deviceId & 0x7F);
+    out[4] = 0x55;
+    out[5] = 0x18;
+
+    auto w14 = [&](std::size_t at, std::uint16_t v) {
+        out[at] = static_cast<std::uint8_t>(v & 0x7F);
+        out[at + 1] = static_cast<std::uint8_t>((v >> 7) & 0x7F);
+    };
+    w14(0x06, static_cast<std::uint16_t>(spec.slot % 400));
+    w14(0x08, 32);
+    w14(0x0A, 4);
+    w14(0x0C, static_cast<std::uint16_t>(spec.steps));
+
+    for (std::size_t i = 0; i < 12; ++i)
+        out[0x0E + i] = static_cast<std::uint8_t>(i < spec.name.size() ? spec.name[i] : ' ');
+
+    for (int s = 0; s < 32; ++s) {
+        const std::size_t p = 0x1A + static_cast<std::size_t>(s) * 8;
+        const std::int16_t key = (s < spec.steps)
+                                     ? static_cast<std::int16_t>((s * spec.keyStride) % 25)
+                                     : std::int16_t{-52};   // End
+        w14(p + 0, static_cast<std::uint16_t>(static_cast<std::uint32_t>(key) & 0x3FFF));
+        w14(p + 2, 100);
+        w14(p + 4, spec.duration);
+        w14(p + 6, 0);
+    }
+    w14(0x11A, spec.bankId);
+    out[kArpFileBytes - 1] = 0xF7;
+    return out;
+}
+
+Bytes buildSyxPresetWithArp(const SyxPresetSpec& spec) {
+    // Payload word index -> value, for the sixteen-word arpeggiator block. See PresetArp.h.
+    constexpr std::size_t kArpFirstWord = 64;
+    const std::uint16_t arp[16] = {
+        static_cast<std::uint16_t>(spec.arpEnabled ? 1 : 0),
+        spec.arpMode,
+        spec.arpPattern,
+        spec.arpNoteValue,
+        spec.arpVelocity,
+        spec.arpGatePercent,
+        spec.arpExtensionCount,
+        spec.arpExtensionInterval,
+        spec.arpSync,
+        spec.arpPreDelay,
+        spec.arpDuration,
+        spec.arpRecycle,
+        spec.arpKeyboardThru,
+        spec.arpLatch,
+        spec.arpKeyRangeLow,
+        spec.arpKeyRangeHigh,
+    };
+
+    // Build the 1509-byte payload first, then cut it into the seven data frames: the block spans
+    // payload bytes 128..159, which lands inside frame 1's 244 bytes, but writing it through the
+    // payload rather than into a frame means this fixture cannot drift if the framing changes.
+    Bytes payload(1509, 0);
+    for (std::size_t i = 0; i < 16; ++i) {
+        const std::size_t at = (kArpFirstWord + i) * 2;
+        payload[at]     = static_cast<std::uint8_t>(arp[i] & 0x7F);
+        payload[at + 1] = static_cast<std::uint8_t>((arp[i] >> 7) & 0x7F);
+    }
+    for (std::size_t i = 0; i < 16; ++i)
+        payload[i] = static_cast<std::uint8_t>(i < spec.name.size()
+                                                   ? (spec.name[i] & 0x7F) : ' ');
+
+    Bytes out;
+    out.reserve(kPresetFileBytes);
+    std::size_t taken = 0;
+    for (std::size_t f = 0; f < 8; ++f) {
+        const std::uint32_t size = kPresetFrameSizes[f];
+        const std::size_t payloadBytes = size - kPresetFrameHeaderBytes - 1;
+        const std::uint16_t index = (f == 0) ? spec.presetNumber : static_cast<std::uint16_t>(f);
+        out.push_back(0xF0);
+        out.push_back(0x18);
+        out.push_back(0x0F);
+        out.push_back(static_cast<std::uint8_t>(spec.deviceId & 0x7F));
+        out.push_back(0x55);
+        out.push_back(0x10);
+        out.push_back(static_cast<std::uint8_t>(f == 0 ? 0x01 : 0x02));
+        out.push_back(static_cast<std::uint8_t>(index & 0x7F));
+        out.push_back(static_cast<std::uint8_t>((index >> 7) & 0x7F));
+
+        for (std::size_t i = 0; i < payloadBytes; ++i)
+            out.push_back(f == 0 ? std::uint8_t{0} : payload[taken++]);
+        out.push_back(0xF7);
+    }
     return out;
 }
 

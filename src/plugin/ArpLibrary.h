@@ -14,13 +14,16 @@
 #pragma once
 
 #include <atomic>
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <juce_core/juce_core.h>
 #include <juce_events/juce_events.h>
 
 #include "proteus/ArpPattern.h"
+#include "proteus/PresetArp.h"
 
 namespace proteus::ui {
 
@@ -48,12 +51,47 @@ struct PatternEntry {
     /// ids, so this is a list, not a field — and it is why de-duplication is by step content.
     juce::StringArray sourceRoms;
 
+    /// The presets that name this pattern as THEIR pattern, "ROM / preset name". Empty for the
+    /// majority: 198 distinct patterns are claimed by the 472 presets that ship with the
+    /// arpeggiator switched on, out of 604 distinct patterns in the archive. A player browsing
+    /// the list wants to know "this is the one arp:Sine Drum plays", which is the question this
+    /// answers and nothing else in the index could.
+    juce::StringArray stockFor;
+
     [[nodiscard]] juce::String displayName() const;
+};
+
+/// One preset's own arpeggiator settings, as read out of its `.syx` hardware dump.
+///
+/// The `.exb` the plugin plays carries no arpeggiator block at all (see PresetArp.h), so this is
+/// the only place the preset's own phrase can come from. The bridge between the two formats is
+/// the preset NAME, which both carry identically.
+struct PresetArpEntry {
+    juce::String       presetName;   ///< the 16-character name, category prefix included
+    juce::String       rom;          ///< the `banks/syx/<ROM>/` folder this dump came from
+    std::uint16_t      presetNumber{ 0 };
+    PresetArpSettings  settings{};
+    /// Index into `PatternIndex::entries` of the pattern this preset names, or -1 when that
+    /// pattern is not in the archive (its ROM's `arps/` folder is missing, which is true of 8 of
+    /// the 23 ROMs here).
+    int                patternEntry{ -1 };
 };
 
 /// An immutable snapshot. Built on a background thread, then handed to the message thread whole.
 struct PatternIndex {
     std::vector<PatternEntry> entries;
+
+    /// Every preset dump that was scanned and parsed, in scan order.
+    std::vector<PresetArpEntry> presetArps;
+    /// presetName -> index into `presetArps`. A name can appear in several ROMs; only 5 of the
+    /// 417 names with the arp enabled disagree about their settings between ROMs, so the first
+    /// wins and `findPresetArp` prefers an exact ROM match when the caller knows one.
+    std::map<juce::String, std::size_t> presetArpByName;
+
+    int presetsScanned{ 0 };
+    int presetsRejected{ 0 };
+    int presetsWithArpOn{ 0 };
+
     juce::StringArray roms;         ///< every ROM seen, sorted, for the Source facet
     int filesScanned{ 0 };
     int filesRejected{ 0 };         ///< failed validation; counted, never fatal
@@ -64,6 +102,12 @@ struct PatternIndex {
 /// Derives the facets for one pattern. Pure, so a test can check it against known factory
 /// patterns without touching the filesystem.
 void deriveFacets(PatternEntry& entry);
+
+/// The arp settings stored in the named preset, or nullptr when that preset has no `.syx` dump
+/// under the scanned folder. `preferredRom` is consulted only to break a tie between ROMs.
+[[nodiscard]] const PresetArpEntry* findPresetArp(const PatternIndex& index,
+                                                  const juce::String& presetName,
+                                                  const juce::String& preferredRom = {});
 
 /// Scans a `banks/` root for arp dumps and builds the index, off the message thread.
 ///

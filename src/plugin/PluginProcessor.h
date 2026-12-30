@@ -34,6 +34,7 @@
 #include "UiTelemetry.h"
 #include "proteus/ArpPattern.h"
 #include "proteus/ArpPlayer.h"
+#include "proteus/PresetArp.h"
 #include "proteus/Bank.h"
 #include "proteus/PresetTree.h"
 #include "proteus/Envelope.h"
@@ -42,7 +43,8 @@
 
 namespace proteus::ui {
 
-class ProteusEmuProcessor : public juce::AudioProcessor {
+class ProteusEmuProcessor : public juce::AudioProcessor,
+                            private juce::Timer {
 public:
     ProteusEmuProcessor();
     ~ProteusEmuProcessor() override;
@@ -88,6 +90,25 @@ public:
 
     /// Called when the editor changes the pattern, so other open views refresh.
     std::function<void()> onPatternChanged;
+
+    /// What the selected preset's own arpeggiator block says, and where it came from. Empty when
+    /// no preset is selected or no `.syx` dump for it was found. Message thread only; the Arp
+    /// page reads it to tell the player which preset the current pattern belongs to.
+    struct StockArp {
+        bool          found{ false };     ///< a `.syx` dump for this preset was located at all
+        bool          patternLoaded{ false };  ///< its pattern was in the archive and is loaded
+        juce::String  presetName;
+        juce::String  rom;
+        juce::String  patternName;
+        PresetArpSettings settings{};
+    };
+    [[nodiscard]] StockArp getStockArp() const { return stockArp; }
+
+    /// Re-applies the selected preset's own arpeggiator settings, discarding any master-control
+    /// edits made since. The hardware has no such button -- it has the main screen's Arp field,
+    /// which is a parameter we may not add (CLAUDE.md rule 4) -- so this is how a player gets
+    /// back to the patch's own phrase without reselecting the patch. Message thread.
+    void reapplyStockArp();
 
     /// Where the player's banks live. Persisted in the plugin state, so a reloaded session finds
     /// the same patterns without being asked again.
@@ -249,9 +270,41 @@ private:
     // load. `docs/11-live-performance.md`: preset and bank changes are published atomically, the
     // audio thread reads a pointer and keeps going, and nothing is freed under it. Nothing here
     // allocates, so there is nothing to reclaim later either.
+    // THE PATTERN HANDOVER, which used to be here and is now `ArpPlayer`'s own.
+    //
+    // There were two defects in the old two-slot scheme and both are gone with it. First,
+    // `runArp` called `setPattern` and `collectRetired` from the AUDIO thread, against the
+    // contract stated in ArpPlayer.h ("prepare / reset / setPattern / collectRetired ... message
+    // thread") -- `collectRetired` writes `bufferFree_`, which the message thread also writes
+    // inside `setPattern`, so that was a live data race on every pattern change. Second, the
+    // slot index flipped 0 -> 1 -> 0, so TWO selections between two audio blocks left the index
+    // back where the audio thread had last seen it and the second pattern was never picked up:
+    // click two rows in the browser quickly and you kept playing the first.
+    //
+    // `ArpPlayer` already owns a correct three-buffer handover (pending / active / retired) that
+    // is built for exactly this, so the message thread now publishes into it directly and the
+    // audio thread does nothing but play. `arpPatternPlayable` replaces the audio thread's old
+    // peek at `publishedSlots[slot]`.
     ArpPattern editPattern{};
-    std::array<ArpPattern, 2> publishedSlots{};
-    std::atomic<int> liveSlot{ 0 };
+    std::atomic<bool> arpPatternPlayable{ false };
+    /// Set when `setPattern` found no free buffer; the timer retries. Message thread only.
+    bool patternPublishPending{ false };
+    /// `ArpSettings::keyStart` is NOT a frozen parameter, so the preset's Sync field is carried
+    /// here rather than through the APVTS. Audio thread reads it once a block.
+    std::atomic<std::uint8_t> arpKeyStart{ static_cast<std::uint8_t>(ArpKeyStart::KeySync) };
+
+    StockArp stockArp;   ///< message thread only
+
+    /// Writes the preset's own arpeggiator block into the master controls and loads its pattern.
+    /// Message thread; called from `setPartPreset`.
+    void applyPresetArp(int presetIndex);
+    /// The half of that which touches the frozen `seq_*` parameters. Message thread.
+    void writeArpSettingsToParameters(const PresetArpSettings&);
+
+    /// 20 Hz, and it does almost nothing: it takes back retired pattern buffers and retries a
+    /// publish that found none free. Both are message-thread work that used to be done on the
+    /// audio thread.
+    void timerCallback() override;
 
     juce::ValueTree viewState{ "view" };
 
@@ -408,9 +461,6 @@ private:
     proteus::ArpPlayer arpPlayer;
     EngineArpSink      arpSink;
     std::atomic<bool>  arpEnabled{ false };
-    /// The slot the player last took its pattern from, so a swap is noticed once rather than
-    /// re-applied every block.
-    int  arpSlotInUse{ -1 };
     bool arpWasEnabled{ false };
 
     juce::AbstractFifo keyFifo{ kKeyQueueCapacity };

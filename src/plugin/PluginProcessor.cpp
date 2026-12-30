@@ -114,8 +114,6 @@ ProteusEmuProcessor::ProteusEmuProcessor()
       apvts(*this, nullptr, "params", buildParameterLayout())
 {
     editPattern = makeDefaultPattern();
-    publishedSlots[0] = editPattern;
-    publishedSlots[1] = editPattern;
 
     viewState.setProperty("page", 0, nullptr);
     viewState.setProperty("layer", 0, nullptr);
@@ -182,6 +180,11 @@ ProteusEmuProcessor::ProteusEmuProcessor()
 
     loaderThread = std::thread([this] { loaderThreadMain(); });
 
+    // The default pattern has to reach the player the same way every later one does, and the
+    // timer has to be running before anything can need a retry.
+    publishPattern();
+    startTimerHz(20);
+
     // Startup-only environment override. A shipped build must not have a path to anybody's E-MU
     // data compiled into it, and there is no bank parameter to persist one in, so this is how a
     // test harness, auval and the reference renders name a bank.
@@ -214,6 +217,7 @@ ProteusEmuProcessor::ProteusEmuProcessor()
 
 ProteusEmuProcessor::~ProteusEmuProcessor()
 {
+    stopTimer();
     {
         const std::lock_guard<std::mutex> lock(loaderMutex);
         loaderQuit = true;
@@ -289,7 +293,9 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     // Settings are built from the page's own parameters once per block in `runArp`, not pinned
     // here. Pinning them was why every control on the Arp page did nothing.
     arpPlayer.reset();
-    arpSlotInUse = -1;
+    // `prepare` clears the player's buffers, so the current pattern has to be published again
+    // or the first note after a sample-rate change arpeggiates nothing.
+    publishPattern();
     // 512 events is well past what a pattern can emit in one block, and reserving here means the
     // swap in runArp never allocates on the audio thread.
     arpScratch.ensureSize(512 * 4);
@@ -721,11 +727,26 @@ juce::AudioProcessorEditor* ProteusEmuProcessor::createEditor()
 // ---------------------------------------------------------------------------------------------
 void ProteusEmuProcessor::publishPattern()
 {
-    // Write the slot the audio thread is NOT reading, then flip. A trivially copyable 164-byte
-    // struct, so the copy cannot allocate or throw.
-    const int target = 1 - liveSlot.load(std::memory_order_relaxed);
-    publishedSlots[static_cast<std::size_t>(target)] = editPattern;
-    liveSlot.store(target, std::memory_order_release);
+    // MESSAGE THREAD ONLY, which is `ArpPlayer`'s stated contract for both of these calls. It
+    // flattens into a spare buffer and parks it; the audio thread takes it with one exchange at
+    // the top of a block. Nothing is copied, freed or locked under the audio thread.
+    arpPlayer.collectRetired();
+    patternPublishPending = !arpPlayer.setPattern(editPattern);
+
+    // What the audio thread needs to know about the pattern without reading it: whether it has
+    // any steps at all. The browser's first row really is "--empty--" and a player clicks it.
+    arpPatternPlayable.store(!proteus::arpIsEmpty(editPattern), std::memory_order_release);
+}
+
+void ProteusEmuProcessor::timerCallback()
+{
+    // Takes back whatever the audio thread displaced, and retries a publish that found no free
+    // buffer. `setPattern` can only fail when two selections land between two audio blocks, so
+    // this is the path that makes the SECOND of two fast browser clicks actually play -- the
+    // thing the old two-slot index silently dropped.
+    arpPlayer.collectRetired();
+    if (patternPublishPending)
+        patternPublishPending = !arpPlayer.setPattern(editPattern);
 }
 
 void ProteusEmuProcessor::setEditPattern(const ArpPattern& p)
@@ -1178,8 +1199,126 @@ bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
     if (!engine.publishPreset(part, liveBank.get(), static_cast<std::uint16_t>(presetIndex)))
         return false;
     partPreset[static_cast<std::size_t>(part)] = presetIndex;
-    if (part == 0) publishPresetToParameters(presetIndex);
+    if (part == 0) {
+        publishPresetToParameters(presetIndex);
+        applyPresetArp(presetIndex);
+    }
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The preset's own arpeggiator
+// ---------------------------------------------------------------------------------------------
+//
+// WHAT THE HARDWARE DOES, because that is the behaviour to prefer and it answers the awkward
+// question directly. XL-7 manual, p228: "The Arp field in the main screen defines which
+// arpeggiator settings will be used. 'M' uses the master Arpeggiator settings and on/off status.
+// 'P' uses the preset's arpeggiator settings and on/off status. Choosing 'On' uses the preset's
+// arpeggiator settings regardless of whether or not it is turned on in the Edit menu and Off
+// turns off the arpeggiator regardless." And p208, on changing presets while arpeggiating:
+// "changing the preset not only changes the sound, but the arpeggiator as well."
+//
+// So on the hardware there are TWO stores of arpeggiator settings and a three-way switch choosing
+// between them. In 'P' every preset change replaces every arpeggiator parameter; in 'M' a preset
+// change touches none of them.
+//
+// WHAT HAPPENS HERE. There is one store -- the ten frozen `seq_*` parameters -- because that
+// switch would be a new parameter and parameter ids are frozen (CLAUDE.md rule 4). So this plugin
+// behaves as the hardware does in 'P': selecting a preset WRITES the preset's arpeggiator block
+// into the master controls and loads its pattern, and any knob the player moves afterwards
+// overrides it and keeps overriding it until the next preset change. The master page therefore
+// always shows what is actually playing, which the hardware's 'M' mode cannot claim.
+//
+// The missing piece is named rather than built: a `seq_arp_source` choice of Master / Preset /
+// On / Off would reproduce the hardware exactly, and it needs an ADR and a state migration.
+// `reapplyStockArp()` is the stopgap -- it is 'P' applied on demand.
+void ProteusEmuProcessor::applyPresetArp(int presetIndex)
+{
+    stockArp = StockArp{};
+    if (liveBank == nullptr) return;
+    const auto& presets = liveBank->presets();
+    if (presetIndex < 0 || presetIndex >= static_cast<int>(presets.size())) return;
+
+    stockArp.presetName = juce::String(presets[static_cast<std::size_t>(presetIndex)].name);
+
+    const auto index = arpLibrary.getIndex();
+    if (index == nullptr) return;
+
+    // The `.exb` carries NO arpeggiator block -- see PresetArp.h for the measurement -- so the
+    // preset's own phrase can only come from its `.syx` dump, matched by name. A bank with no
+    // `.syx` counterpart in the folder simply leaves the arp alone, which is the right thing: a
+    // player who has chosen a pattern does not want it silently cleared by a preset that has
+    // nothing to say about the arpeggiator.
+    const PresetArpEntry* stock = findPresetArp(*index, stockArp.presetName);
+    if (stock == nullptr) return;
+
+    stockArp.found    = true;
+    stockArp.rom      = stock->rom;
+    stockArp.settings = stock->settings;
+
+    if (stock->patternEntry >= 0
+        && stock->patternEntry < static_cast<int>(index->entries.size())) {
+        const auto& entry = index->entries[static_cast<std::size_t>(stock->patternEntry)];
+        stockArp.patternName   = entry.displayName();
+        stockArp.patternLoaded = true;
+        setEditPattern(entry.pattern);   // publishes, and recomputes the length from the End step
+    }
+
+    writeArpSettingsToParameters(stock->settings);
+    setArpEnabled(stock->settings.enabled);
+}
+
+void ProteusEmuProcessor::writeArpSettingsToParameters(const PresetArpSettings& a)
+{
+    const auto set = [this](const juce::String& id, float realValue) {
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(id)))
+            p->setValueNotifyingHost(p->convertTo0to1(realValue));
+    };
+
+    // Only the fields the frozen ten can express. `PresetArp.h` states what each translation
+    // drops; the rest of the block (Velocity, Pre-Delay, Duration, Post-Delay's absence, Recycle,
+    // Keyboard Thru, Key Range) is decoded and reported but has nowhere to go, and inventing a
+    // parameter for it is the one thing rule 4 forbids.
+    set(scopeParamId(params::Scope::Seq, "arp", "mode"),
+        static_cast<float>(static_cast<int>(proteus::arpModeFromPreset(a.mode))));
+    set(scopeParamId(params::Scope::Seq, "arp", "resolution"),
+        static_cast<float>(proteus::arpResolutionFromNoteValue(a.noteValue)));
+    set(scopeParamId(params::Scope::Seq, "arp", "octave_range"),
+        static_cast<float>(proteus::arpOctaveRangeFromPreset(a.extensionCount,
+                                                             a.extensionInterval)));
+    // GATE IS DELIBERATELY NOT TAKEN IN PATTERN MODE, and this is the one place where applying
+    // the decode literally made the feature worse rather than better.
+    //
+    // 296 of the 493 factory presets that ship with the arpeggiator on store 1 in that field, and
+    // 288 of those are in Pattern mode. Applied as a gate percentage it sounds every note for 1%
+    // of its step: the first version of this patch loaded "arp:X-light" correctly and played it
+    // at a peak of 0.000007 against a dry note of 0.004290, which is inaudible -- the same
+    // complaint the whole feature exists to fix, arrived by a new route.
+    //
+    // The hardware's own rule resolves it. The XL-7 manual defines Gate Time as a percentage of
+    // the NOTE VALUE ("Just as Note Value defines the length of a note, the Gate Time sets the
+    // percentage of the Note Value time played", p232), and says of Note Value that it "has no
+    // effect when the mode is set to pattern" (p231) -- because in Pattern mode the step's own
+    // DUR field is the length, which is exactly what `ArpPattern.h` says too. A parameter
+    // measured as a percentage of something the mode ignores is itself ignored.
+    //
+    // Note also that the 1s and the 100s split cleanly BY ROM rather than by preset -- eight ROMs
+    // store 1 in nearly every preset and three store 100 -- which is the signature of an
+    // unwritten default in the dump, not of a musical decision anybody made 296 times.
+    //
+    // So in Pattern mode the master Gate is left exactly where the player put it, and in the
+    // chord modes, where the manual says it applies, the preset's value is used.
+    if (a.mode != PresetArpMode::Pattern)
+        set(scopeParamId(params::Scope::Seq, "feel", "gate"), static_cast<float>(a.gatePercent));
+    set(scopeParamId(params::Scope::Seq, "feel", "hold"), a.latch ? 1.0f : 0.0f);
+
+    arpKeyStart.store(static_cast<std::uint8_t>(proteus::arpKeyStartFromPreset(a.sync)),
+                      std::memory_order_relaxed);
+}
+
+void ProteusEmuProcessor::reapplyStockArp()
+{
+    if (partPreset[0] >= 0) applyPresetArp(partPreset[0]);
 }
 
 void ProteusEmuProcessor::publishPresetToParameters(int presetIndex)
@@ -1342,7 +1481,10 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
     // Route is an INDEX into {Internal, MIDI Out, Internal + MIDI}, not the enum's own value.
     settings.route         = proteus::arpRouteFromIndex(
                                 juce::jlimit(0, 2, juce::roundToInt(f(arpParams.route, 2.0f))));
-    settings.keyStart      = proteus::ArpKeyStart::KeySync;
+    // The manual's Sync parameter, which the selected preset carries and which is not a frozen
+    // automatable id -- so it travels in an atomic rather than through the APVTS.
+    settings.keyStart      = static_cast<proteus::ArpKeyStart>(
+                                arpKeyStart.load(std::memory_order_relaxed));
     settings.enabled       = true;   // the ARP toggle is the wrapper's, not the player's
 
     // THE SECOND TRANSPORT GATE, which the last fix missed. `keyStart = Transport` was one; this
@@ -1374,21 +1516,17 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
         return;
     }
 
-    // Pick up a pattern the message thread published, once per swap rather than every block.
-    const int slot = liveSlot.load(std::memory_order_acquire);
-    if (slot != arpSlotInUse) {
-        if (arpPlayer.setPattern(publishedSlots[static_cast<std::size_t>(slot)]))
-            arpSlotInUse = slot;
-    }
-    arpPlayer.collectRetired();
+    // Nothing to do here any more: the message thread publishes straight into the player, and the
+    // player's own exchange at the top of `processBlock` picks it up. `setPattern` and
+    // `collectRetired` used to be called from THIS line, on the audio thread, against their
+    // documented contract.
 
     // CAN IT SOUND AT ALL? Mode Off, or a pattern with no steps -- and the pattern browser's
     // first row is literally "--empty--", 32 End bytes, which is the row a player clicks first --
     // both make the arp correctly emit nothing. Swallowing the keys as well turns "the arp is
     // not running" into "the instrument is broken". Pass them straight through instead: the
     // worst case is then an un-arpeggiated note, which is honest and audible.
-    const bool patternPlayable =
-        !proteus::arpIsEmpty(publishedSlots[static_cast<std::size_t>(slot)]);
+    const bool patternPlayable = arpPatternPlayable.load(std::memory_order_acquire);
     if (settings.mode == proteus::ArpMode::Off || !patternPlayable) {
         if (arpWasEnabled) {
             arpScratch.clear();

@@ -185,13 +185,20 @@ void PatternBrowser::applyFilters()
                                   + " files.",
                         juce::dontSendNotification);
     } else {
-        summary.setText(juce::String(filtered.size()) + " of "
-                            + juce::String(index->entries.size()) + " patterns"
-                            + (index->duplicatesCollapsed > 0
-                                   ? kDot + juce::String(index->duplicatesCollapsed)
-                                         + " duplicates collapsed"
-                                   : juce::String()),
-                        juce::dontSendNotification);
+        const auto stock = processor.getStockArp();
+        juce::String text = juce::String(filtered.size()) + " of "
+                          + juce::String(index->entries.size()) + " patterns";
+        if (index->duplicatesCollapsed > 0)
+            text += kDot + juce::String(index->duplicatesCollapsed) + " duplicates collapsed";
+        // The selected preset's OWN pattern, named, so that picking another one is a visible
+        // choice rather than something the player discovers by ear.
+        if (stock.patternLoaded)
+            text += kDot + "stock for " + stock.presetName + ": " + stock.patternName;
+        else if (stock.found && stock.settings.enabled)
+            text += kDot + stock.presetName + " wants pattern "
+                  + juce::String(static_cast<int>(stock.settings.pattern))
+                  + ", not in this folder";
+        summary.setText(text, juce::dontSendNotification);
     }
 
     list.updateContent();
@@ -228,8 +235,28 @@ void PatternBrowser::paintListBoxItem(int row, juce::Graphics& g, int width, int
     g.drawText(facets, r.removeFromRight(facetW), juce::Justification::centredRight, false);
 
     g.setColour(selected ? t::text : t::text.withAlpha(0.88f));
-    g.setFont(t::valueFont(t::fontSize(11.5f, uiScale, 10.0f), selected));
-    g.drawText(e.displayName(), r, juce::Justification::centredLeft, false);
+    const auto nameFont = t::valueFont(t::fontSize(11.5f, uiScale, 10.0f), selected);
+    g.setFont(nameFont);
+    const auto name = e.displayName();
+    const int nameW = juce::jmin(r.getWidth(),
+                                 juce::GlyphArrangement::getStringWidthInt(nameFont, name));
+    g.drawText(name, r.removeFromLeft(nameW), juce::Justification::centredLeft, false);
+
+    // WHICH PRESET THIS PATTERN BELONGS TO. 198 of the 604 distinct patterns in the archive are
+    // some preset's own stock phrase, and that is the single most useful thing the browser can
+    // say about a row: "this is what arp:Sine Drum plays" tells a player more than any derived
+    // facet. It is read out of the preset dumps' own arpeggiator block (PresetArp.h), not guessed
+    // from the names -- a pattern and the preset that uses it are very often named differently.
+    if (!e.stockFor.isEmpty() && r.getWidth() > juce::roundToInt(60.0f * uiScale)) {
+        // "ROM / preset name"; the ROM is dropped here because the row has no room for it and
+        // the preset name is what the player recognises.
+        auto label = e.stockFor[0].fromLastOccurrenceOf("/ ", false, false);
+        if (e.stockFor.size() > 1)
+            label += " +" + juce::String(e.stockFor.size() - 1);
+        g.setColour(t::accent.withAlpha(selected ? 0.95f : 0.7f));
+        g.setFont(t::uiFont(t::fontSize(9.5f, uiScale, 8.5f)));
+        g.drawText(kDot + label, r, juce::Justification::centredLeft, false);
+    }
 }
 
 void PatternBrowser::selectedRowsChanged(int) { loadSelected(); }

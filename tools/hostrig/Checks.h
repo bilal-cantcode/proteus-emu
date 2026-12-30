@@ -59,6 +59,9 @@ void checkOnScreenKeyboard(Report&, const Options&);
 void checkPresetSelection(Report&, const Options&);
 /// Does engaging the arp produce notes rather than silence? Needs a folder holding syx/.
 void checkArp(Report&, const Options&);
+/// Does selecting a preset load THAT preset's own arpeggiator pattern and settings -- and do the
+/// master controls still win afterwards? Runs on its own generated fixture, so it needs no banks.
+void checkPresetArp(Report&, const Options&);
 /// Can a ROM be listed and chosen, rather than stumbled into by sort order?
 void checkRomPicker(Report&, const Options&);
 /// Do the editor's knobs follow the selected patch?

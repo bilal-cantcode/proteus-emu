@@ -3,7 +3,11 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <utility>
 #include <vector>
+
+#include "proteus/PresetArp.h"
+#include "proteus/Sysex.h"
 
 namespace proteus::ui {
 
@@ -164,6 +168,22 @@ void deriveFacets(PatternEntry& entry)
     else                                 entry.velocity = VelocityStyle::Played;
 }
 
+const PresetArpEntry* findPresetArp(const PatternIndex& index, const juce::String& presetName,
+                                    const juce::String& preferredRom)
+{
+    const auto it = index.presetArpByName.find(presetName);
+    if (it == index.presetArpByName.end()) return nullptr;
+
+    const PresetArpEntry* first = &index.presetArps[it->second];
+    if (preferredRom.isEmpty()) return first;
+
+    // A tie between ROMs is rare and almost always harmless, but when the caller knows which ROM
+    // is loaded, taking that ROM's copy is free and strictly more correct.
+    for (const auto& e : index.presetArps)
+        if (e.presetName == presetName && e.rom == preferredRom) return &e;
+    return first;
+}
+
 // ---------------------------------------------------------------------------------------------
 
 ArpLibrary::ArpLibrary() : juce::Thread("proteus-arp-scan") {}
@@ -209,8 +229,13 @@ void ArpLibrary::run()
         syxRoot.findChildFiles(files, juce::File::findFiles, true, "*.syx");
 
     std::map<std::uint64_t, std::size_t> byContent;
-    std::vector<std::uint8_t> bytes;
-    bytes.reserve(kArpFileSize);
+    // (ROM, pattern slot) -> entry index, so a preset's pattern NUMBER can be resolved to the
+    // pattern it actually names. De-duplication collapses identical patterns across ROMs, so the
+    // surviving entry's own `slot` is only one of the slots it answers to — this map is what
+    // remembers the rest, and without it a preset's pattern index resolves to the wrong phrase
+    // whenever the de-duplicated representative came from another ROM.
+    std::map<std::pair<juce::String, std::uint16_t>, std::size_t> bySlot;
+    std::vector<juce::File> presetFiles;
 
     const int total = juce::jmax(1, files.size());
     int done = 0;
@@ -221,9 +246,13 @@ void ArpLibrary::run()
         ++done;
         if ((done & 63) == 0) progress.store(static_cast<float>(done) / static_cast<float>(total));
 
-        // Every arp dump is exactly 285 bytes. Anything else is a preset dump or something else
-        // entirely, and is skipped silently rather than counted as a rejection — it was never
-        // claiming to be a pattern.
+        // Every arp dump is exactly 285 bytes and every preset dump exactly 1615. A preset dump
+        // is collected for the second pass below rather than skipped: it is where the preset's
+        // OWN arpeggiator settings live, and the `.exb` the plugin plays has none.
+        if (file.getSize() == static_cast<juce::int64>(sysex::kPresetFileSize)) {
+            presetFiles.push_back(file);
+            continue;
+        }
         if (file.getSize() != static_cast<juce::int64>(kArpFileSize)) continue;
 
         juce::MemoryBlock block;
@@ -250,6 +279,7 @@ void ArpLibrary::run()
         if (existing != byContent.end()) {
             ++built->duplicatesCollapsed;
             built->entries[existing->second].sourceRoms.addIfNotAlreadyThere(rom);
+            bySlot.emplace(std::make_pair(rom, pattern.slot), existing->second);
             continue;
         }
 
@@ -260,7 +290,58 @@ void ArpLibrary::run()
         deriveFacets(entry);
 
         byContent.emplace(hash, built->entries.size());
+        bySlot.emplace(std::make_pair(rom, pattern.slot), built->entries.size());
         built->entries.push_back(std::move(entry));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Second pass: the preset dumps, for the arpeggiator block each preset carries.
+    //
+    // 11,904 files of 1,615 bytes is about 19 MB of reads. It happens once, on this background
+    // thread, and the result is published whole — the same contract the pattern pass has always
+    // had. `PresetRecord` is 1.7 kB and lives on the stack here rather than being allocated per
+    // file.
+    // -----------------------------------------------------------------------------------------
+    for (const auto& file : presetFiles) {
+        if (threadShouldExit()) return;
+
+        juce::MemoryBlock block;
+        if (!file.loadFileAsData(block)
+            || block.getSize() != sysex::kPresetFileSize) { ++built->presetsRejected; continue; }
+
+        sysex::PresetRecord record{};
+        PresetArpSettings   settings{};
+        const auto status = parsePresetArp(
+            std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(block.getData()),
+                                          block.getSize()),
+            record, settings);
+        if (status != sysex::Status::Ok) { ++built->presetsRejected; continue; }
+
+        ++built->presetsScanned;
+
+        // The ROM is the folder above `presets/`, matching how the pattern pass reads it.
+        const auto rom = file.getParentDirectory().getFileName() == "presets"
+                             ? file.getParentDirectory().getParentDirectory().getFileName()
+                             : file.getParentDirectory().getFileName();
+
+        PresetArpEntry pe;
+        pe.presetName   = juce::String(record.name).trimEnd();
+        pe.rom          = rom;
+        pe.presetNumber = record.presetNumber;
+        pe.settings     = settings;
+
+        if (settings.playsStoredPattern()) {
+            ++built->presetsWithArpOn;
+            const auto hit = bySlot.find(std::make_pair(rom, settings.pattern));
+            if (hit != bySlot.end()) {
+                pe.patternEntry = static_cast<int>(hit->second);
+                built->entries[hit->second].stockFor.addIfNotAlreadyThere(
+                    rom + " / " + pe.presetName);
+            }
+        }
+
+        built->presetArpByName.emplace(pe.presetName, built->presetArps.size());
+        built->presetArps.push_back(std::move(pe));
     }
 
     for (const auto& e : built->entries)
@@ -268,12 +349,35 @@ void ArpLibrary::run()
             built->roms.addIfNotAlreadyThere(rom);
     built->roms.sort(true);
 
-    std::sort(built->entries.begin(), built->entries.end(),
-              [](const PatternEntry& a, const PatternEntry& b) {
-                  const auto an = a.displayName(), bn = b.displayName();
-                  const int c = an.compareIgnoreCase(bn);
-                  return c != 0 ? c < 0 : a.contentHash < b.contentHash;
-              });
+    // SORTING MOVES THE ENTRIES, and `PresetArpEntry::patternEntry` is an index into them. Sorting
+    // first and resolving afterwards would be simpler but would need the slot map rebuilt against
+    // the new order; remapping is cheaper and, more to the point, it cannot be forgotten the next
+    // time somebody changes the sort. Without this every preset would load a pattern chosen by
+    // alphabetical accident, which is precisely the class of bug the old `entries.front()` check
+    // shipped on.
+    std::vector<std::size_t> oldToNew(built->entries.size());
+    {
+        std::vector<std::size_t> order(built->entries.size());
+        for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(),
+                  [&](std::size_t a, std::size_t b) {
+                      const auto& ea = built->entries[a];
+                      const auto& eb = built->entries[b];
+                      const auto an = ea.displayName(), bn = eb.displayName();
+                      const int c = an.compareIgnoreCase(bn);
+                      return c != 0 ? c < 0 : ea.contentHash < eb.contentHash;
+                  });
+        std::vector<PatternEntry> sorted;
+        sorted.reserve(order.size());
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            oldToNew[order[i]] = i;
+            sorted.push_back(std::move(built->entries[order[i]]));
+        }
+        built->entries = std::move(sorted);
+    }
+    for (auto& pe : built->presetArps)
+        if (pe.patternEntry >= 0)
+            pe.patternEntry = static_cast<int>(oldToNew[static_cast<std::size_t>(pe.patternEntry)]);
 
     progress.store(1.0f);
     pending = built;
