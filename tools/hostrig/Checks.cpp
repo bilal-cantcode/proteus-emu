@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <numeric>
 #include <random>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -1367,6 +1368,264 @@ void checkBusLayouts(Report& report, const Options& opt)
                         "case is what pluginval leaves behind after its bus tests, and it used to "
                         "segfault.",
                         survived, detail.c_str()));
+    }
+}
+
+// =============================================================================================
+// Parameter fuzzing (§3 "no crashes, ever", and the reason this check exists)
+// =============================================================================================
+//
+// The VST3 segfaulted under pluginval at "Fuzz parameters" and nothing in this repository could
+// reproduce it. `checkBusLayouts` came close -- it walks hostile buffer/layout pairs -- but it
+// walks them with DEFAULT parameter values, and a default is the one value in a range that gets
+// exercised by every other test too. What was missing was the product: a hostile layout AND a
+// parameter set nobody chose.
+//
+// So this drives the whole frozen contract to random values, including both ends of every range,
+// against a buffer and a bus layout that change underneath it, with notes sounding. Anything the
+// plugin indexes, divides by, allocates from or routes with is reachable from a parameter, and
+// this is the only check that reaches all of them.
+//
+// Deterministic by default: the seed is printed and settable, because a fuzz failure nobody can
+// replay is a rumour. A crash here takes the process down, which is the verdict -- the surviving
+// round count is printed as it goes so the last line of the log names the round that died.
+void checkParameterFuzz(Report& report, const Options& opt)
+{
+    const int rounds = opt.quick ? 40 : opt.fuzzRounds;
+    std::mt19937 rng{ opt.fuzzSeed };
+
+    Rig rig{ opt.bankDir };
+    juce::String loaderMessage;
+    const bool haveBank = rig.waitForBank(8000, loaderMessage);
+    auto& proc = rig.processor();
+
+    const auto& params = proc.getParameters();
+    if (params.isEmpty()) {
+        report.fail("param-fuzz", "the processor exposes no parameters at all");
+        return;
+    }
+
+    // A value a host actually sends. Uniform random never hits an endpoint, and the endpoints are
+    // where the off-by-ones live: a third of the draws are exactly 0 or exactly 1.
+    const auto draw = [&rng]() {
+        const auto roll = rng() % 6u;
+        if (roll == 0u) return 0.0f;
+        if (roll == 1u) return 1.0f;
+        return static_cast<float>(rng() % 10001u) / 10000.0f;
+    };
+
+    const double rates[]  = { 44100.0, 48000.0, 96000.0 };
+    const int    blocks[] = { 1, 7, 64, 256, 512 };
+    const int    chans[]  = { 1, 2, 3, 4, 6 };
+
+    int survived = 0, nonFinite = 0, textCalls = 0, peakVoices = 0, soundingRounds = 0;
+    float loudest = 0.0f;
+
+    // A fuzzed part is almost always SILENT, and a fuzz that never makes a voice fuzzes nothing.
+    // Random values mute a part, solo a different one, or put its key and velocity windows past
+    // the note being played -- the first version of this check ran 250 rounds in 0.33 s of which
+    // 0.07 s was user time, because hardly a note in it ever reached a voice. So after the random
+    // pass, a few parts have their GATES ONLY forced open: mute, solo, the key and velocity
+    // windows, and a level that is audible. Everything else about those parts stays random, and
+    // the number of voices the round actually started is reported, so "it survived" can never
+    // again mean "it did nothing".
+    const auto openTheGates = [&](int part) {
+        using proteus::ui::partParamId;
+        rig.setParam(partParamId(part, "mix",   "mute"),     0.0f);
+        rig.setParam(partParamId(part, "setup", "solo"),     0.0f);
+        rig.setParam(partParamId(part, "setup", "key_low"),  0.0f);
+        rig.setParam(partParamId(part, "setup", "key_high"), 1.0f);
+        rig.setParam(partParamId(part, "setup", "vel_low"),  0.0f);
+        rig.setParam(partParamId(part, "setup", "vel_high"), 1.0f);
+        rig.setParam(partParamId(part, "mix",   "level"),    0.9f);
+    };
+
+    for (int round = 0; round < rounds; ++round) {
+        const int    busesEnabled = 1 + static_cast<int>(rng() % 3u);
+        const int    channels     = chans[rng() % 5u];
+        const int    blockSize    = blocks[rng() % 5u];
+        const double sampleRate   = rates[rng() % 3u];
+
+        for (int b = 0; b < proc.getBusCount(false); ++b)
+            if (auto* bus = proc.getBus(false, b))
+                bus->enable(b < busesEnabled);
+
+        proc.setRateAndBufferSizeDetails(sampleRate, blockSize);
+        proc.prepareToPlay(sampleRate, blockSize);
+
+        // EVERY parameter, every round. Fuzzing a subset would leave the contract's 693rd id
+        // tested once in a blue moon; there are only 693 of them and setting one is a store.
+        for (auto* p : params)
+            if (p != nullptr) p->setValue(draw());
+
+        // One to four of the sixteen parts can be heard this round, chosen by the same seed.
+        const int audibleParts = 1 + static_cast<int>(rng() % 4u);
+        for (int k = 0; k < audibleParts; ++k)
+            openTheGates(1 + static_cast<int>(rng() % 16u));   // part ids are 1-based
+
+        // What a host's generic UI asks of a parameter it is about to display. pluginval does
+        // this too, and a choice index that ran off its name table dies here rather than in DSP.
+        if ((round % 8) == 0) {
+            for (auto* p : params) {
+                if (p == nullptr) continue;
+                for (int step = 0; step <= 4; ++step) {
+                    const auto text = p->getText(static_cast<float>(step) / 4.0f, 32);
+                    juce::ignoreUnused(p->getValueForText(text));
+                    ++textCalls;
+                }
+            }
+        }
+
+        juce::AudioBuffer<float> buffer(channels, blockSize);
+        buffer.clear();
+
+        for (int block = 0; block < 12; ++block) {
+            juce::MidiBuffer midi;
+            const int events = 2 + static_cast<int>(rng() % 10u);
+            for (int e = 0; e < events; ++e) {
+                const int channel = 1 + static_cast<int>(rng() % 16u);     // all sixteen parts
+                const int note    = static_cast<int>(rng() % 128u);
+                const int offset  = static_cast<int>(rng() % static_cast<unsigned>(blockSize));
+                switch (rng() % 8u) {
+                    case 0: case 1: case 2: case 3:
+                        midi.addEvent(juce::MidiMessage::noteOn(
+                                          channel, note,
+                                          static_cast<std::uint8_t>(1 + rng() % 127u)), offset);
+                        break;
+                    case 4: case 5:
+                        midi.addEvent(juce::MidiMessage::noteOff(channel, note), offset);
+                        break;
+                    case 6:
+                        midi.addEvent(juce::MidiMessage::controllerEvent(
+                                          channel, 123, 0), offset);      // panic, mid-storm
+                        break;
+                    default:
+                        midi.addEvent(juce::MidiMessage::controllerEvent(
+                                          channel, static_cast<int>(rng() % 128u),
+                                          static_cast<int>(rng() % 128u)), offset);
+                        break;
+                }
+            }
+
+            // Parameters move DURING the storm as well as before it: a host automating a fader
+            // while notes land is the ordinary case, not the exotic one.
+            for (int k = 0; k < 8; ++k)
+                if (auto* p = params[static_cast<int>(rng() % static_cast<unsigned>(params.size()))])
+                    p->setValue(draw());
+
+            proc.processBlock(buffer, midi);
+
+            const int voices = rig.activeVoices();
+            if (voices > peakVoices) peakVoices = voices;
+            if (voices > 0) ++soundingRounds;
+
+            for (int ch = 0; ch < buffer.getNumChannels(); ++ch) {
+                const auto* d = buffer.getReadPointer(ch);
+                for (int n = 0; n < buffer.getNumSamples(); ++n) {
+                    if (!std::isfinite(d[n])) { ++nonFinite; break; }
+                    loudest = std::max(loudest, std::abs(d[n]));
+                }
+            }
+        }
+
+        proc.releaseResources();
+        ++survived;
+
+        // Printed as it happens, not collected: if the next round takes the process down, the
+        // last line of the log is the round before it and the seed that produced it.
+        if ((round % 25) == 0 || round == rounds - 1)
+            std::printf("         fuzz round %d/%d survived (seed %u)\n", round + 1, rounds,
+                        opt.fuzzSeed);
+        std::fflush(stdout);
+    }
+
+    // ---- phase B: pluginval's own shape ----------------------------------------------------
+    //
+    // Read out of pluginval rather than guessed at, because this project has already guessed
+    // wrong twice about what pluginval was doing. `source/tests/ParameterFuzzTests.cpp`: for each
+    // AUTOMATABLE non-bypass parameter it sets five random normalised values, and around each one
+    // asks for getValue, getCurrentValueAsText, getText(value, 1024) and getValueForText. It
+    // calls processBlock exactly nowhere.
+    //
+    // And `source/PluginTests.h` line 120: "By default tests are run on a background thread."
+    // Fuzz parameters declares no Requirements, so it takes that default. That matters more than
+    // the values do -- the APVTS flushes parameter changes into its ValueTree from a timer on the
+    // MESSAGE thread, so a background-thread setValue is the one place in this plugin where two
+    // threads touch the same parameter state. Phase A above cannot see that: it sets parameters
+    // from the thread it processes on, like every other check in this rig.
+    //
+    // So: the message loop runs here while a background thread does exactly what pluginval does.
+    int textRoundTrips = 0;
+    {
+        juce::Array<juce::AudioProcessorParameter*> automatable;
+        for (auto* p : params)
+            if (p != nullptr && p->isAutomatable() && p != proc.getBypassParameter())
+                automatable.add(p);
+
+        proc.setRateAndBufferSizeDetails(48000.0, 256);
+        proc.prepareToPlay(48000.0, 256);
+
+        std::atomic<bool> done{ false };
+        std::atomic<int>  trips{ 0 };
+        const int passes = opt.quick ? 2 : 8;
+
+        std::thread fuzzer([&] {
+            std::mt19937 tr{ opt.fuzzSeed ^ 0x9e3779b9u };
+            for (int pass = 0; pass < passes; ++pass) {
+                for (auto* p : automatable) {
+                    for (int i = 0; i < 5; ++i) {
+                        const float value = static_cast<float>(tr() % 10001u) / 10000.0f;
+                        p->setValue(value);
+                        juce::ignoreUnused(p->getValue());
+                        juce::ignoreUnused(p->getCurrentValueAsText());
+                        const auto text = p->getText(value, 1024);
+                        juce::ignoreUnused(p->getValueForText(text));
+                        trips.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            done.store(true, std::memory_order_release);
+        });
+
+        // The host's message thread, awake throughout: this is where the APVTS timer lives, and a
+        // fuzzer racing a message loop that is asleep races nothing.
+        while (!done.load(std::memory_order_acquire))
+            Rig::pump(20);
+
+        fuzzer.join();
+        textRoundTrips = trips.load(std::memory_order_relaxed);
+        proc.releaseResources();
+    }
+    Rig::pump(200);   // let the APVTS timer flush whatever the last writes left pending
+
+    const std::string bank = haveBank ? "with a bank loaded"
+                                      : ("WITHOUT a bank: " + loaderMessage.toStdString());
+
+    if (nonFinite > 0) {
+        report.fail("param-fuzz",
+                    fmt("%d blocks carried a non-finite sample over %d rounds (seed %u, %s)",
+                        nonFinite, survived, opt.fuzzSeed, bank.c_str()));
+    } else if (haveBank && soundingRounds == 0) {
+        // Surviving a fuzz that produced no sound proves nothing about the voice path, and a
+        // check that cannot tell those two apart is worse than no check.
+        report.fail("param-fuzz",
+                    fmt("%d rounds survived but NOT ONE of them started a voice, so nothing in "
+                        "the voice path was fuzzed (seed %u)", survived, opt.fuzzSeed));
+    } else {
+        report.pass("param-fuzz",
+                    fmt("%d rounds survived with finite output (seed %u, %s). Each round set all "
+                        "%d parameters to random values -- a third of them to an exact endpoint "
+                        "-- then played note storms across all sixteen channels into a buffer of "
+                        "1..6 channels at 1..512 samples with 1..3 output buses enabled, moving "
+                        "parameters again between blocks. %d getText/getValueForText calls. "
+                        "%d of those blocks had a voice sounding, %d voices at once at the most. "
+                        "Peak %.3f. Then pluginval's own shape, %d parameter/text round trips "
+                        "driven from a BACKGROUND thread with the message loop awake and no "
+                        "processBlock at all, which is what its Fuzz parameters test actually "
+                        "does.",
+                        survived, opt.fuzzSeed, bank.c_str(), params.size(), textCalls,
+                        soundingRounds, peakVoices, static_cast<double>(loudest),
+                        textRoundTrips));
     }
 }
 

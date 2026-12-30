@@ -38,6 +38,26 @@ fail()    { printf 'FAIL     %s\n' "$*"; }
 
 say "=== pluginval / auval ==========================================================="
 
+# LINE-BUFFERED, SO THE LAST LINE IN THE LOG IS THE LAST LINE THAT HAPPENED.
+#
+# pluginval prints "Starting tests in: ... <test name>" as each test begins. Piped into `tee`
+# its stdout is a pipe, so libc buffers it in 4 KB blocks -- and a segfault throws that buffer
+# away. The test named on the last surviving line is therefore the last line that FLUSHED, not
+# the test that died, and it can be several tests behind.
+#
+# That cost real time: the VST3 crash on linux-x86_64 was attributed to "Fuzz parameters" on
+# exactly this evidence, and pluginval's Fuzz parameters test (source/tests/ParameterFuzzTests.cpp)
+# does not call processBlock at all -- so the name may well have been pointing at the wrong test
+# the whole time. One `stdbuf` makes the log mean what it appears to mean.
+PV_PREFIX=""
+if command -v stdbuf >/dev/null 2>&1; then
+    PV_PREFIX="stdbuf -oL -eL"
+    say "pluginval output is line-buffered via stdbuf, so a crash cannot lose the test name"
+else
+    say "NOTE: stdbuf is not installed, so a crash may discard buffered output and the last"
+    say "      test named in the log is not necessarily the test that crashed."
+fi
+
 # ---- locate the plugin binaries ---------------------------------------------------------
 #
 # NOT `mapfile`. macOS ships bash 3.2 — `/bin/bash --version` on a current macOS runner says
@@ -149,7 +169,7 @@ if [[ -n "$PLUGINVAL" && -x "$PLUGINVAL" ]]; then
                 ;;
         esac
 
-        if "$PLUGINVAL" --strictness-level "$STRICTNESS" \
+        if $PV_PREFIX "$PLUGINVAL" --strictness-level "$STRICTNESS" \
                         --validate-in-process \
                         --skip-gui-tests \
                         --validate "$target" 2>&1 | tee "$pv_log"; then
@@ -172,6 +192,35 @@ if [[ -n "$PLUGINVAL" && -x "$PLUGINVAL" ]]; then
         else
             fail "pluginval strictness $STRICTNESS: $plugin"
             STATUS=1
+
+            # A SEGFAULT WITH NO STACK IS NOT A BUG REPORT. The VST3 died here on linux-x86_64
+            # with nothing in the log but "Segmentation fault (core dumped)", and the same commit
+            # passed on another run, so there was nothing to read and nothing to reproduce: a
+            # whole day went into guessing at it from the test name alone. The failing run is
+            # repeated ONCE under gdb purely to print where it died.
+            #
+            # Deliberately only in this branch: the passing path is not touched, the re-run cannot
+            # change the verdict above, and a crash that does not reproduce on the second run just
+            # says so -- which is itself the useful fact that it is intermittent.
+            if grep -qiE 'segmentation fault|signal 11|sigsegv|bus error|sigabrt|aborted' "$pv_log" \
+               && command -v gdb >/dev/null 2>&1; then
+                say "    the run above crashed; repeating it once under gdb for a stack"
+                gdb --batch --quiet \
+                    -ex 'handle SIGPIPE nostop noprint pass' \
+                    -ex run \
+                    -ex 'echo \n==== backtrace, all threads ====\n' \
+                    -ex 'thread apply all backtrace' \
+                    --args "$PLUGINVAL" --strictness-level "$STRICTNESS" \
+                                        --validate-in-process \
+                                        --skip-gui-tests \
+                                        --validate "$target" 2>&1 \
+                    | tail -120 \
+                    | sed 's/^/    gdb: /'
+            elif grep -qiE 'segmentation fault|signal 11|sigsegv|bus error' "$pv_log"; then
+                say "    the run above crashed and gdb is not installed, so there is no stack."
+                say "    Install gdb on this machine and run it again: without a stack this is"
+                say "    guesswork, and guessing at it has already cost a day."
+            fi
         fi
         rm -f "$pv_log"
         [[ -n "$lv2_tmp" ]] && rm -rf "$lv2_tmp"

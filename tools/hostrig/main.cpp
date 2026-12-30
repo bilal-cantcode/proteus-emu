@@ -7,6 +7,8 @@
 //   rates          sample-rate and buffer-size changes, including mid-session (§3)
 //   device         the interface disappearing and returning (§3)
 //   state          save/restore, older schema versions, unknown fields, damaged state (§3, §5)
+//   buses          the three output pairs against a host that under-provisions the buffer
+//   fuzz           every parameter driven to random values while notes play (§3)
 //   panic          MIDI panic and stuck notes (§3)
 //   denormals      denormals flushed per block (§2)
 //   cpu            worst-case CPU (§2, §5)
@@ -17,6 +19,8 @@
 // Options
 //   --soak-seconds N     soak budget; the §5 gate is 14400 (4 hours)
 //   --state-version N    the version a written fixture should claim; default: this build's
+//   --fuzz-seed N        the parameter fuzzer's seed; printed with its verdict either way
+//   --fuzz-rounds N      how many fuzz rounds to run
 //   --fixtures <dir>     where older-version state fixtures live; default tests/golden/state
 //   --out <file>         also write the results as JSON
 //   --max-rss-growth-mb N
@@ -37,8 +41,8 @@ namespace {
 
 int usage()
 {
-    std::printf("usage: proteus_hostrig <all|rates|device|state|panic|denormals|cpu|soak|ui|"
-                "write-fixture> [options]\n"
+    std::printf("usage: proteus_hostrig <all|rates|device|state|buses|fuzz|panic|denormals|cpu|"
+                "soak|ui|write-fixture> [options]\n"
                 "       see the comment at the top of tools/hostrig/main.cpp\n");
     return 2;
 }
@@ -86,6 +90,8 @@ int main(int argc, char** argv)
         else if (a == "--fixture-out")        fixtureOut = juce::File(juce::String(next()));
         else if (a == "--max-rss-growth-mb")  opt.maxRssGrowthMb = std::stod(next());
         else if (a == "--max-cpu-drift-pct")  opt.maxCpuDriftPct = std::stod(next());
+        else if (a == "--fuzz-seed")          opt.fuzzSeed = static_cast<unsigned>(std::stoul(next()));
+        else if (a == "--fuzz-rounds")        opt.fuzzRounds = std::stoi(next());
         else if (a == "--quick")              opt.quick = true;
         else if (a == "-h" || a == "--help")  return usage();
         else { std::printf("unknown argument: %s\n", a.c_str()); return usage(); }
@@ -138,6 +144,7 @@ int main(int argc, char** argv)
 
     if (want("state"))     proteus::rig::checkStateRoundTrip(report, opt);
     if (want("buses"))     proteus::rig::checkBusLayouts(report, opt);
+    if (want("fuzz"))      proteus::rig::checkParameterFuzz(report, opt);
     if (want("rates"))     proteus::rig::checkRatesAndBuffers(report, opt);
     if (want("device"))    proteus::rig::checkDeviceLoss(report, opt);
     if (want("panic"))     proteus::rig::checkPanic(report, opt);

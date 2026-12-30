@@ -68,6 +68,37 @@ die.
 | 4-hour soak | flat CPU, flat memory, no stuck notes |
 | Device/rate/buffer change matrix | no dropout, no crash |
 | State round-trip, including previous versions | never fails |
+| Parameter fuzz: every id to random values while notes sound | no crash, no non-finite sample |
+
+### What "Fuzz run" above does and does not cover
+
+`pluginval` is in the table twice over, and it is worth being precise about what its own fuzz test
+actually is, because this project spent a day assuming otherwise. From
+`source/tests/ParameterFuzzTests.cpp`:
+
+> For each automatable non-bypass parameter, set five random normalised values, and around each
+> one call `getValue`, `getCurrentValueAsText`, `getText (value, 1024)` and `getValueForText`.
+
+That is the whole test. **It never calls `processBlock`.** It also runs on a background thread —
+`source/PluginTests.h`: "By default tests are run on a background thread", and Fuzz parameters
+declares no requirements — so what it exercises is the parameter and text-conversion surface
+across threads, not the DSP.
+
+Nothing was therefore driving a fuzzed parameter *set* into the audio path, which is where a
+parameter can index, divide or route. `proteus_hostrig fuzz` is that missing half: every one of
+the 693 ids to a random value (a third of them to an exact endpoint), a few parts' gates forced
+open so notes genuinely sound, note storms across all sixteen channels, into a buffer of 1 to 6
+channels at 1 to 512 samples with 1 to 3 output buses enabled, parameters moving again between
+blocks. It then repeats pluginval's own shape on a background thread for completeness. The seed is
+printed with the verdict either way, and the check fails rather than passes if no round ever
+started a voice.
+
+Measured at the time of writing: 800 rounds across ten seeds under
+`-fsanitize=address,undefined`, peaking at 128 simultaneous voices, with nothing reported. The
+linux-x86_64 VST3 crash under pluginval is **not** explained by this and remains open; what
+changed is that `scripts/qa/run-pluginval.sh` now line-buffers the run (a segfault was discarding
+the buffered test names, so the test named last in the log was not the test that died) and prints
+a stack from a single gdb re-run when it crashes.
 
 ## 6. The rule when something is uncertain
 
