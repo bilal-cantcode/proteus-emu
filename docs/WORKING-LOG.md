@@ -568,3 +568,157 @@ behind that number** — and it is newly possible, because the Pi finally builds
 - Still open and unchanged: the filter type code mapping (presets select the **wrong filter**),
   the FX bus, `COMPANY_NAME` still literally `"TODO"`, and the plugin side of multitimbral —
   bus layout, part-aware parameter contract, sixteen arpeggiators, GUI part selector.
+
+---
+
+# 2026-12-30
+
+Written at the end of the day. Everything with a number against it was measured today, in this
+repository or by a probe against the real banks; everything unverified says so.
+
+## F. What landed on `main`
+
+Seven pull requests, all merged, `main` at `e9a7e2b` plus the day's later merges.
+
+| PR | What |
+|---|---|
+| #23 | Parameter fuzz into the audio path, and a readable pluginval crash |
+| #24 | Volume-envelope rates read as the floats ADR 0003 made them, not rounded to 0 or 1 |
+| #25 | The envelope rate table does not exist in any Proteus 2000 source |
+| #26 | E-MU's printed rate table, from the **Proteus/1** manual p.116 |
+| #27 | CI tells a starved runner from a label that does not resolve; `preflight.sh` |
+| #28 | The 34 unimplemented filter types dropped: they are 6% of the library |
+| #29 | All four printed per-stage ladders, not one for every stage |
+
+### The envelope story, because it is the day's one solved problem
+
+`docs/02-dsp-spec.md` said "Rate tables come from the manual." It was wrong, and that line is why
+the engine shipped an invented curve. Three official sources were read end to end and none maps a
+rate to a time: the Proteus 2000 manual (210 pp), the XL-7 manual (364 pp), and the *Proteus
+Family MIDI SysEx Specification v2.2*, which lists every rate parameter as a bare `min = 0;
+max = 127` with no unit in tables that give `%`, `ms` and `dB` freely.
+
+**The table is in the Proteus/1 manual, p.116**, "LFO, DELAY and ENVELOPE TIMES" — printed
+knob-to-seconds for Delay, Attack, Hold, Decay and Release. Four columns, not one: at knob 99 Hold
+reaches 6.5 s where Decay reaches 40 s and Release 60 s. Attack and Release are identical to the
+digit, which the page's own note explains.
+
+Measured effect: non-zero releases under 44 ms in Xtreme Lead-1 fell from **93.8% to 0.3%**.
+`pad:Strings Box` went from a 3 ms attack and a 26 ms release to 0.29 s and 1.58 s.
+
+Still assumed, and the only assumption: the Proteus/1 axis is 0..99 and the Proteus 2000's is
+0..127, so each ladder is extended from its own printed knob-99 value by the 8/3 the Proteus 2000
+manual's "approximately 160 seconds" implies against the Proteus/1's printed 60 s.
+
+### CI, and why it kept going red
+
+Every red run was `build (macOS-arm64)` cancelled after exactly 15m03s with `runner_name: ""` and
+zero steps — GitHub never assigned a machine, about half the time. Pinning the image would not
+have helped; the label resolves. The gate could not tell that from an unsatisfiable label, which
+cancels in about a second and is the bug the gate exists to catch. It now tells them apart by how
+long the job waited, reports starvation as NOT MEASURED on a branch and still fails on `main`, and
+has nine tests of its own.
+
+`scripts/qa/preflight.sh` does the whole check locally in **3m31s** — core, tests, and all three
+plugin formats including the AU — against fifteen minutes of waiting to be told GitHub had no Mac.
+CLAUDE.md rule 6 now names it.
+
+## G. The open branch: `feat/preset-tree-and-keyboard`
+
+Pushed, **no pull request opened yet**. Everything in §H below lives here.
+
+- **Preset tree picker.** ROM → category → preset. The categories are the ROMs' own: every preset
+  record carries a second name field in `Phdr` holding a category word, read since the parser was
+  written and used by nothing. 5,642 of 7,331 presets carry one, 70 distinct categories.
+- **ROM picker.** `banks/exb/` holds seventeen and the plugin loads one at a time, so "load a bank
+  from this folder" took whichever sorted first — AstroTones, eight presets, three of them the
+  bank author's copyright line. **Every bug reported from a live session before this was measured
+  against that bank.** The tree's top level is now the machines.
+- **On-screen keyboard**, playable by mouse, by computer keyboard, and by MIDI. Not
+  `juce::MidiKeyboardState`: its `processNextMidiBuffer` takes a lock and rule 3 forbids one on
+  the audio thread. A lock-free `AbstractFifo` of three-byte events instead.
+- **The arpeggiator is wired in** — `ArpPlayer` had never appeared in `src/plugin` at all.
+- **The knobs show the loaded patch**, which they never did. Still display, not control: the
+  engine plays from the preset's compiled layer programs, not from these parameters.
+- **Host rig checks:** `keyboard`, `presets`, `arp`, `roms`, `presetparams`, and
+  `PROTEUS_RIG_BANK` so the rig can run against a real ROM instead of only its synthetic one.
+
+## H. The seven-point plan, where it actually got to
+
+| # | | State |
+|---|---|---|
+| 1 | Crash diagnostics | **Done**, #23. The VST3 segfault has not reproduced since; the diagnostics are in place for when it does |
+| 2 | Dead envelope parameters | **Done**, #24 |
+| 2b | The envelope rate ladder | **Done**, #25 / #26 / #29 |
+| 3 | Make it auditionable | **Mostly done**, on the open branch: ROM picker, category tree, keyboard, knobs following the patch |
+| 4 | A/B against real hardware | **Blocked.** No Proteus 2000 or XL-7, and no Windows machine for Proteus VX. `proteus-vx_202103.zip` is in `~/Downloads` with nothing on this machine able to run it. `tests/reference/` is still empty |
+| 5 | Arpeggiator into the plugin | **Done**, on the open branch |
+| 6 | The remaining 34 filter types | **Dropped**, #28 — 6% of the library |
+| 7 | Front panel | **Not started.** A macro / quick-edit page is being designed |
+
+Step 4 is the one that matters and it has not moved. Nothing in this instrument has ever been
+compared to a real Proteus: **all 16 implemented filters are `HandDesigned`, zero `Fitted`**, the
+envelope ladder is a previous generation's printed table, and the Freq axis is unresolved.
+
+## I. Found today, not fixed
+
+These are the day's real output and none of them is closed.
+
+1. **Layer windows are parsed and applied nowhere.** `keyWindow`, `velocityWindow` and
+   `realtimeWindow` are all marked PROVEN in `PresetParams.h` and appear in neither
+   `VoiceEngine.cpp` nor `Voice.cpp`. We gate on the *zone's* key and velocity and on nothing
+   else, so **every layer of every preset sounds on every note.** Reported from a live session as
+   a Bass preset playing drums: TSCY preset 293 "Dokter SH101" has two SH-101 bass layers and a
+   third of 41 one-key zones — a drum map — and nothing gates it.
+   **Gating on them was written and reverted:** the windows decode as `keys 0..0` on the bass
+   layers and `keys 141..194` on the drums, and keys stop at 127. `decodeWindow`'s offsets or the
+   `ETW` slot assignment is wrong. Shipping it would have muted most of the library.
+2. **Preset levels: it is the filter, not the amplifier.** Sample peaks are normalised — 87.2% of
+   Xtreme Lead-1's 1,372 samples peak at ≥ 0.90, p5→p95 spread 1.12x — and `volumeDb` predicts
+   output at log-log r = 0.971 over 507 presets. The divergence is the filter: ×0.75 against
+   ×0.0135 on two presets, 55x. `startModulated` refused to guess the filter TYPE for an
+   unresolved code and applied the preset's Freq and Q anyway; 1,133 of 1,146 layers (98.9%) carry
+   an unresolved code and 741 of those store `filterFreq01 == 0.000`, dead data behind a bypassed
+   filter, handed to a live Z-plane model as a cutoff. Eleven presets, a perfect split.
+   **The rule was changed and the measured levels did not move.** The agent measured
+   engine-direct; the rig measures through `PluginProcessor`, which pushes Filter Type 1 and a
+   Freq parameter into every preset. Closing that gap is step one of fixing levels.
+3. **Once the filter stops muting, 276 of 512 presets (53.9%) peak above full scale.**
+   `kVoiceHeadroom` is a flat 0.5 against `volumeDb` spanning −96..+10 dB, and 25.1% of layers
+   boost above 0 dB. Separately, velocity has been removed from the gain for 99.4% of layers in
+   favour of an AmpVolume cord whose corpus mean amount is 0.261 — 1.2x to 1.5x of velocity range
+   across the whole bank. `docs/13` justifies the linear law at cord amount 1.00, which **occurs
+   in no cord in this bank**.
+4. **Preset-level cords are parsed and never compiled.** 1,022 active cords across 511 presets,
+   exactly two per preset and identical in every one, so they cannot explain inter-preset
+   variation — but they are dropped on the floor.
+5. **My own arp check was a false pass.** It took `entries.front()` as its pattern — always
+   `"--empty--"`, 32 End bytes, because `-` sorts below every letter — and never set the transport
+   rolling, so the arp could not emit a note under any circumstance. The peak it reported as proof
+   was the dry note's release tail. It would have passed on a plugin incapable of arpeggiating,
+   and it did. Rewritten to require a pattern with steps, silence proven between passes, and both
+   transport states.
+6. Smaller, from the arp investigation: a 2-slot publish race loses a second pattern selection
+   inside one audio block; `setPattern`/`collectRetired` are called from the audio thread against
+   their documented contract; two controls in the top bar are both labelled "ARP"; the pattern
+   browser's first row is the empty pattern.
+
+## J. Next
+
+In the order they are worth doing.
+
+1. **A sweep check over every preset in every ROM** — 7,331 across 17 — asserting each one sounds,
+   is finite, does not clip and leaves nothing held. Every bug above was found by a person playing
+   the instrument and reporting it. This is the thing that stops that.
+2. **Settle the layer-window decode** against the `.syx`, then gate on it. A whole class of "this
+   preset sounds wrong" is explained by every layer always sounding.
+3. **Levels**, starting by measuring engine-direct rather than through the plugin.
+4. **Hover descriptions in a footer.** Every parameter already carries a written description in
+   `ParameterIds.h` and nothing displays it.
+5. **The macro / quick-edit page** — one set of core controls over the whole patch, as the XL-1
+   and JV-1080 do.
+6. Open a pull request for `feat/preset-tree-and-keyboard`. It has grown well past one change.
+
+And standing above all of it: **step 4 of the seven, the reference render.** The filter codes, the
+Freq axis, the envelope curve and the level structure are four unknowns that one afternoon with a
+real machine would collapse into measurements.
