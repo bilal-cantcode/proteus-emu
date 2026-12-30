@@ -18,8 +18,12 @@ Where the "sounds wrong" bugs live. Decide these before Phase 2, not during.
   (approximately 1 ms to 160 seconds)", once for the volume envelope and once for the filter
   envelope; the *Proteus Family MIDI SysEx Specification v2.2* lists every rate parameter
   (`LAYER_VENV_ATK1_RATE` id 1794 onward) as `min = 0; max = 127` with **no unit at all**, while
-  giving units freely elsewhere in the same tables (`%`, `ms`, `dB`). The curve has to be
-  measured. See `docs/12-preset-parameters.md` §4, which says so and says not to invent it.
+  giving units freely elsewhere in the same tables (`%`, `ms`, `dB`).
+  **The table is in the Proteus/1 manual instead** — p.116, "LFO, DELAY and ENVELOPE TIMES", a
+  printed knob-to-seconds table for every stage. That is the previous generation of the same
+  family on a 0..99 axis rather than 0..127, so it is published manufacturer data and not a
+  measurement of a Proteus 2000; the engine now uses it, and a reference render is still what
+  would confirm it. See `docs/12-preset-parameters.md` §4 for the table and the reasoning.
 - **Filter:** see `05-zplane-research.md`. Must be stable across the whole morph range at every
   cutoff and Q; add a sweep test that asserts no NaN/blow-up.
 - **Voice stealing:** bounded voice pool, oldest-quietest-released first, with a short fade to

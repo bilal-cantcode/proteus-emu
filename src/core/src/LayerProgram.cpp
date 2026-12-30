@@ -38,7 +38,39 @@ float envTimeFromRate01(float rate01) noexcept {
     // library, which is audible as a soft edge on percussive material.
     if (!(rate01 > 0.0f)) return 0.0f;
     const float r = rate01 > 1.0f ? 1.0f : rate01;
-    return 0.001f * std::pow(160.0f / 0.001f, r);
+    const float panel = r * 127.0f;
+
+    // E-MU PUBLISHED THIS LADDER. Proteus/1 operation manual, p.116, "LFO, DELAY and ENVELOPE
+    // TIMES" -- a printed knob-to-seconds table for every envelope stage. The Alternate Attack
+    // and Release columns are identical to the digit, which the page's own note explains ("the
+    // alternate and auxiliary envelope parameters are identical except for the attack times"),
+    // so one ladder covers both. Knob and panel are treated as the same axis: the Proteus/1
+    // range is 0..99 and the Proteus 2000's is 0..127, and reading the extra 28 steps as travel
+    // ADDED ON TOP is what reconciles the two manuals -- it leaves every printed Proteus/1 time
+    // in place and still arrives at the Proteus 2000's documented 160 s at 127. The alternative,
+    // rescaling the axis by 127/99, would move all twelve published points and honour neither.
+    //
+    // The two endpoints come from the Proteus 2000 manual: ~1 ms just above zero, 160 s at 127.
+    // Everything between is E-MU's own printed data, log-interpolated -- which reproduces all
+    // twelve printed values exactly and assumes only the shape between them.
+    //
+    // STATUS: published manufacturer data for the previous generation of the same family, not a
+    // measurement of a Proteus 2000. That is weaker than a reference render and far stronger than
+    // the geometric guess it replaces, which put 81-96% of the factory library's releases under
+    // 44 ms. See `docs/12-preset-parameters.md` §4. Decay and Hold have their OWN published
+    // ladders on the same page (Decay reaches 40 s at knob 99, Hold only 6.5 s); wiring a
+    // per-stage curve needs the stage index here and is a follow-up, not this function.
+    static constexpr int   kPoints   = 13;
+    static constexpr float kKnob[kPoints] = { 0.0f,  5.0f, 10.0f, 15.0f, 20.0f, 30.0f, 40.0f,
+                                             50.0f, 60.0f, 75.0f, 80.0f, 99.0f, 127.0f };
+    static constexpr float kSec[kPoints]  = { 0.001f, 0.125f, 0.25f, 0.4f,  0.6f,  1.2f,  2.2f,
+                                              4.0f,   9.0f,  15.0f, 20.0f, 60.0f, 160.0f };
+
+    int i = 0;
+    while (i + 2 < kPoints && panel > kKnob[i + 1]) ++i;
+    const float span = kKnob[i + 1] - kKnob[i];
+    const float frac = span > 0.0f ? (panel - kKnob[i]) / span : 0.0f;
+    return kSec[i] * std::pow(kSec[i + 1] / kSec[i], frac);
 }
 
 void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {

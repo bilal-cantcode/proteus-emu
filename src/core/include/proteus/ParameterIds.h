@@ -26,10 +26,10 @@
 // counterpart (master volume, the 16-part mixer, the effects) it uses musical units: dB, %, ms,
 // BPM.
 //
-// This is deliberate. There is no envelope rate table in the manual to transcribe -- see
-// `docs/02-dsp-spec.md` and `docs/12-preset-parameters.md` §4 -- so the engine's rate-to-seconds
-// mapping is a placeholder awaiting a measurement. If envelope times were parameters in seconds,
-// every saved session would shift the day the measured curve lands. Pinned to the hardware's own space the
+// This is deliberate. The envelope rate-to-seconds ladder is E-MU's own printed table from the
+// PREVIOUS generation's manual (Proteus/1 p.116), not a measurement of a Proteus 2000 -- see
+// `docs/12-preset-parameters.md` §4. If envelope times were parameters in seconds, every saved
+// session would shift the day a reference render refines that ladder. Pinned to the hardware's own space the
 // contract cannot move: only the engine's mapping from the stored value to seconds changes.
 //
 // ENVELOPE RATES ARE THE ONE EXCEPTION, AND THEY ARE MEASURED (ADR 0003 part 2). The front panel
@@ -372,7 +372,7 @@ inline constexpr Spec kLayerSpecs[] = {
     { "filter", "freq",   "Filter Freq",  Scope::Layer, Type::Float,    0.0f,  255.0f,255.0f, kLinear, Unit::Raw,       Latch::Smooth, "Filter",    "THE MORPH AXIS. The hardware has no separate morph control: Freq drives both the morph position and the frequency shift, differently per type. Verified in both manuals; see docs/05-zplane-research.md." },
     { "filter", "q",      "Filter Q (note-on)", Scope::Layer, Type::Float, 0.0f, 127.0f, 0.0f, kLinear, Unit::Raw,     Latch::NoteOn, "Filter",    "LATCHED AT NOTE-ON, as the hardware does. Stated twice in both manuals and confirmed by the modulation destination list. Automate it freely between notes; it takes effect at the next note-on and is never smoothed. The label carries the warning because a generic host UI shows nothing else." },
 
-    { "volenv",  "attack",  "Vol Attack",  Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "Normalised stage rate, as the record stores it; shown as 0..127. ADR 0003: no integer range holds 36.8% of factory rates. The rate-to-seconds curve is NOT in the manual or the SysEx spec and is currently a placeholder; see docs/12 §4." },
+    { "volenv",  "attack",  "Vol Attack",  Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "Normalised stage rate, as the record stores it; shown as 0..127. ADR 0003: no integer range holds 36.8% of factory rates. The rate-to-seconds ladder is E-MU's printed table from the Proteus/1 manual p.116, not a Proteus 2000 measurement; see docs/12 §4." },
     { "volenv",  "hold",    "Vol Hold",    Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "" },
     { "volenv",  "decay",   "Vol Decay",   Scope::Layer, Type::Float, 0.0f, 1.0f, 0.503937f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "" },
     { "volenv",  "sustain", "Vol Sustain", Scope::Layer, Type::Int, 0.0f, 127.0f, 127.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "A level, not a rate." },

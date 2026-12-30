@@ -233,17 +233,76 @@ panel 48 at 93 ms and only reaches 0.42 s at panel 64.
 Whatever the true curve is, this is the constraint it has to satisfy: **the panel 8–70 band
 has to land roughly in 10 ms – 3 s**, because that is where the factory library lives.
 
-#### Two leads for recovering it
+#### E-MU printed the table — in the PREVIOUS manual
 
-1. **Tempo-based envelopes in the corpus.** 1,091 of the 312,987 `E5Ev` records are mode 2.
-   In that mode the hardware displays note divisions, and the tempo table has exactly 25
-   entries — so if `rate01` on those records encodes a division index, the pairs give a real
-   rate-to-index ladder, which is how the LFO rate curve in §5 was recovered (max error
-   0.00063 Hz from 72 pairs). Not yet checked.
-2. **A reference render.** `tests/reference/` is still empty. Measuring one layer's release at
-   a handful of known panel values — hardware, or Proteus VX, which wrote these `.exb` files
-   and therefore knows the mapping — fixes the curve directly. Proteus VX is not installed on
-   this machine.
+Proteus/1 operation manual, **p.116, "LFO, DELAY and ENVELOPE TIMES"**. Knob → seconds, for
+every stage. The envelope axis there is 0..99, not the Proteus 2000's 0..127.
+
+| Knob | Alt attack | Hold | Decay | Release | Aux attack | Delay (0..127) |
+|---|---|---|---|---|---|---|
+| 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 5 | 0.125 | 0.125 | 0.125 | 0.125 | 0.125 | 0.125 |
+| 10 | 0.25 | 0.25 | 0.25 | 0.25 | 0.25 | 0.25 |
+| 15 | 0.4 | — | — | 0.4 | 0.5 | — |
+| 20 | 0.6 | 0.4 | 0.4 | 0.6 | 0.8 | 0.6 |
+| 30 | 1.2 | 0.8 | 0.75 | 1.2 | 1.5 | — |
+| 40 | 2.2 | 1.3 | 1.5 | 2.2 | 2.75 | 1.5 |
+| 50 | 4 | 1.75 | 3 | 4 | 5.25 | — |
+| 60 | 9 | 2.3 | 5 | 9 | 9 | — |
+| 70 | — | 3.2 | 9 | — | — | — |
+| 75 | 15 | 3.5 | 12 | 15 | 23 | 3.5 |
+| 80 | 20 | 4.2 | 18 | 20 | — | 4.2 |
+| 99 | 60 | 6.5 | 40 | 60 | 136 | — |
+
+Three things make this trustworthy rather than a lucky find:
+
+* **Alt attack and Release are identical to the digit**, and the page's own note explains why:
+  *"the alternate and auxiliary envelope parameters are identical except for the attack times"*.
+  An extraction artefact would not reproduce a documented relationship.
+* **The stages have genuinely different ceilings** — Hold tops out at 6.5 s, Decay at 40 s,
+  Release at 60 s, Aux attack at 136 s. So the hardware used per-stage ladders, which is
+  consistent with `docs/02-dsp-spec.md`'s "non-linear segment curves".
+* Fitting the same `a·2^(x/k) − b` family that recovered the LFO curve in §5 gives
+  `0.296·2^(x/12.93) − 0.284` for Release, within 5% from knob 10 to 50 and 21% worst case at
+  knob 60. Close, but not exact — so the engine **interpolates the printed points** rather than
+  substituting a formula, and reproduces all twelve exactly.
+
+#### How it maps onto the Proteus 2000, and what is assumed
+
+Knob and panel are read as **the same axis**, with the Proteus 2000's extra 28 steps as travel
+added on top:
+
+```
+panel 0..99    → the Proteus/1 times above, unchanged
+panel 99..127  → 60 s rising to the Proteus 2000 manual's documented 160 s
+panel 0..5     → the manual's "approximately 1 ms" rising to the printed 0.125 s
+```
+
+This is the reading that leaves every published number from both manuals intact. Rescaling the
+axis by 127/99 instead would move all twelve printed Proteus/1 points *and* still need the top
+stretched, honouring neither. It also explains the two manuals' different floors: 0..99 is the
+old range and the Proteus 2000 added slower times above it, so the bottom of the ladder is the
+same in both, and 1 ms sits just above zero where the Proteus/1 table simply prints nothing.
+
+**It is corroborated by the corpus.** Factory volume-envelope rates cluster at panel 8–70, with
+releases concentrated at 8–47. On this ladder that band is **0.2 s – 3.3 s** — exactly where a
+sample library's releases belong. The geometric placeholder mapped the same band to 2–44 ms.
+After the change, non-zero releases under 44 ms in Xtreme Lead-1 fall from **93.8% to 0.3%**,
+and presets read as what their names say: `pad:Strings Box` 0.29 s attack / 1.58 s release where
+it had 3 ms / 26 ms, `bas:ReedBass` 0.76 s and 1.31 s decays where it had 9 ms and 20 ms.
+
+**Still assumed, and worth a reference render:** that a Proteus 2000 reuses its predecessor's
+ladder at all, and the shape between the printed points. `envTimeFromRate01` carries one ladder
+for every stage even though the Proteus/1 prints four; wiring per-stage curves needs the stage
+index at the call site and has not been done.
+
+#### Remaining lead
+
+**Tempo-based envelopes in the corpus.** 1,091 of the 312,987 `E5Ev` records are mode 2. In that
+mode the hardware displays note divisions, and the tempo table has exactly 25 entries — so if
+`rate01` on those records encodes a division index, the pairs give an independent check on the
+ladder above, the way §5's LFO curve was recovered (max error 0.00063 Hz from 72 pairs). Not yet
+checked.
 
 Note also, from the SysEx spec: `LAYER_VOL_ENV_MODE` is `min = 0; max = 2` with **0 = factory**,
 1 = abs time-based, 2 = tempo-based. That confirms as documented what `PresetParams.h` had only
