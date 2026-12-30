@@ -57,6 +57,8 @@ void checkDenormals(Report&, const Options&);
 void checkOnScreenKeyboard(Report&, const Options&);
 /// Do different presets actually produce different audio? Needs a real bank to mean anything.
 void checkPresetSelection(Report&, const Options&);
+/// Does engaging the arp produce notes rather than silence? Needs a folder holding syx/.
+void checkArp(Report&, const Options&);
 
 /// §2 / §5 "Worst case is the budget, not average."
 void checkWorstCaseCpu(Report&, const Options&);

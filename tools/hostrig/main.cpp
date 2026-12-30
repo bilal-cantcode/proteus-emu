@@ -170,6 +170,7 @@ int main(int argc, char** argv)
     if (want("denormals")) proteus::rig::checkDenormals(report, opt);
     if (want("keyboard"))  proteus::rig::checkOnScreenKeyboard(report, opt);
     if (want("presets"))   proteus::rig::checkPresetSelection(report, opt);
+    if (want("arp"))       proteus::rig::checkArp(report, opt);
     if (want("cpu"))       proteus::rig::checkWorstCaseCpu(report, opt);
     if (want("ui"))        proteus::rig::checkUiNonBlocking(report, opt);
     if (want("soak"))      proteus::rig::checkSoak(report, opt);

@@ -774,6 +774,95 @@ void checkPanic(Report& report, const Options& opt)
 // =============================================================================================
 // §2  Denormals flushed per block
 // =============================================================================================
+void checkArp(Report& report, const Options& opt)
+{
+    // THE CHECK THAT SHOULD HAVE EXISTED BEFORE THE ARP WAS SHIPPED. It was wired in and handed
+    // over untested, and the first thing it did in a real session was replace every note with
+    // silence: `ArpSettings` defaults `keyStart` to `Transport`, so the arp waited for a host
+    // transport that a standalone never has. Nothing here could have caught that, because
+    // nothing here ever turned the arp on.
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("arp", "no audible synthetic bank: " + message.toStdString());
+        return;
+    }
+
+    auto& proc = rig.processor();
+
+    // A pattern with something in it. The synthetic corpus has no .syx, so this needs a real
+    // bank folder via PROTEUS_RIG_BANK; without one there is nothing honest to measure.
+    // Wait for PATTERNS, not for the scanning flag. The flag is false both before the scan
+    // starts and after it finishes, so polling it raced the start and reported "no patterns" on
+    // a library that was about to have thousands.
+    //
+    // AND PUMP THE MESSAGE LOOP. `ArpLibrary` scans on its own thread but publishes the finished
+    // index from an `AsyncUpdater`, which only fires when a message loop runs. This rig is a
+    // console program and never ran one, so the scan completed and the index was never handed
+    // over -- the library looked permanently empty however long anything waited.
+    std::shared_ptr<const proteus::ui::PatternIndex> index;
+    for (int waited = 0; waited < 150; ++waited) {
+        index = proc.getArpLibrary().getIndex();
+        if (index != nullptr && !index->entries.empty()) break;
+        if (auto* mm = juce::MessageManager::getInstanceWithoutCreating())
+            mm->runDispatchLoopUntil(100);
+        else
+            juce::Thread::sleep(100);
+    }
+    if (index == nullptr || index->entries.empty()) {
+        report.pending("arp", "no arp patterns found -- point PROTEUS_RIG_BANK at a folder "
+                              "holding syx/ to measure this");
+        return;
+    }
+
+    // Baseline: the same key with the arp OFF must sound, or this measures nothing.
+    proc.setArpEnabled(false);
+    rig.renderBlocks(4);
+    rig.noteOn(60, 100);
+    const RenderStats dry = rig.renderBlocks(200);
+    rig.noteOff(60);
+    rig.renderBlocks(200);
+    if (!(dry.peak > 0.0f)) {
+        report.fail("arp", "the preset made no sound with the arp off, so nothing below means "
+                           "anything");
+        return;
+    }
+
+    proc.setEditPattern(index->entries.front().pattern);
+    proc.setArpEnabled(true);
+    rig.renderBlocks(4);
+
+    rig.noteOn(60, 100);
+    const RenderStats wet = rig.renderBlocks(400);   // ~2 s, several steps at any resolution
+    rig.noteOff(60);
+    const RenderStats after = rig.renderBlocks(400);
+
+    if (!(wet.peak > 0.0f)) {
+        report.fail("arp",
+                    "THE ARP SILENCED THE INSTRUMENT. The same key sounds with it off (peak "
+                    + std::to_string(dry.peak) + ") and produces nothing with it on. The player's"
+                    " notes are being taken by the arp and the arp is emitting none back.");
+        return;
+    }
+
+    // Turning it off must not leave the pattern's notes held: those are note-ons the player never
+    // sent and will never send a key-up for.
+    proc.setArpEnabled(false);
+    const RenderStats off = rig.renderBlocks(600);
+    if (off.lastNonZeroSample >= 0 && off.lastNonZeroSample > 48000 * 2) {
+        report.fail("arp", "notes were still sounding two seconds after the arp was turned off "
+                           "and the key released -- the arp is leaving notes held");
+        return;
+    }
+
+    report.pass("arp",
+                std::to_string(index->entries.size()) + " patterns loaded; one key with the arp on"
+                " produced audio (peak " + std::to_string(wet.peak) + " against " 
+                + std::to_string(dry.peak) + " dry), the tail after key-up was "
+                + std::to_string(after.peak)
+                + ", and turning it off left nothing held.");
+}
+
 void checkPresetSelection(Report& report, const Options& opt)
 {
     // "Many of the presets just play the same thing." A picker that publishes a preset the
@@ -790,6 +879,18 @@ void checkPresetSelection(Report& report, const Options& opt)
 
     auto& proc = rig.processor();
 
+    // MASTER VOLUME BACK TO ITS DEFAULT. `bringUp` sets it to 1.0 so that "is it audible" is
+    // answered loudly, which is right for every other check here and wrong for this one: the
+    // parameter is -60..+6 dB with a default of 0, so 1.0 is +6 dB and every figure below would
+    // be twice what a player hears. The first run of this check reported a preset clipping at
+    // 2.31 partly for that reason.
+    float masterDb = 6.0f;
+    if (auto* p = proc.getState().getParameter(volumeId())) {
+        p->setValueNotifyingHost(p->getDefaultValue());
+        masterDb = 0.0f;
+    }
+    rig.renderBlocks(8);
+
     struct Sound { int index; float peak; int lastNonZero; };
     std::vector<Sound> sounds;
     int refused = 0, silent = 0;
@@ -798,9 +899,14 @@ void checkPresetSelection(Report& report, const Options& opt)
         if (!proc.setPartPreset(0, index)) { ++refused; continue; }
         rig.renderBlocks(2);
         rig.chordOn(60, 3);
-        const RenderStats st = rig.renderBlocks(24);
+        // LONG ENOUGH TO CLEAR THE ATTACK. The first version of this rendered 24 blocks -- 128 ms
+        // at 256/48k -- and called the result the preset's level. Attacks now reach a third of a
+        // second (the Proteus/1 rate ladder), so a slow preset was still ramping up when its
+        // "peak" was taken, and the 385x spread that measurement reported was partly the window,
+        // not the instrument. Two seconds clears every attack in the factory library.
+        const RenderStats st = rig.renderBlocks(400);
         rig.cc(123, 0);
-        rig.renderBlocks(24);
+        rig.renderBlocks(100);
         if (!(st.peak > 0.0f)) ++silent;
         sounds.push_back(Sound{ index, st.peak, st.lastNonZeroSample });
     }
@@ -820,7 +926,8 @@ void checkPresetSelection(Report& report, const Options& opt)
     const auto last = std::unique(peaks.begin(), peaks.end());
     const auto distinct = static_cast<std::size_t>(std::distance(peaks.begin(), last));
 
-    std::string detail = std::to_string(sounds.size()) + " presets played: ";
+    std::string detail = std::to_string(sounds.size()) + " presets at master "
+                       + std::to_string(static_cast<int>(masterDb)) + " dB: ";
     for (const auto& s : sounds)
         detail += "#" + std::to_string(s.index) + " " + std::to_string(s.peak) + "  ";
 

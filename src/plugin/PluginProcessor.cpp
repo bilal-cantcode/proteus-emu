@@ -187,9 +187,13 @@ ProteusEmuProcessor::ProteusEmuProcessor()
         //
         // Walk up from whatever was named -- a .exb, its ROM folder, or `exb/` itself -- until a
         // folder holding `syx/` is found, and scan that. Nothing happens if there is none.
+        // SCAN ONLY. `setBanksRoot` also calls `requestBankLoad` on the folder, which fired a
+        // SECOND load straight over the one two lines above -- so naming a .exb loaded it and
+        // then immediately replaced it with whatever the folder walk found. That is why the
+        // preset tree emptied. The arp library is all that is wanted here.
         juce::File root = named.isDirectory() ? named : named.getParentDirectory();
         for (int up = 0; up < 4 && root.exists(); ++up) {
-            if (root.getChildFile("syx").isDirectory()) { setBanksRoot(root); break; }
+            if (root.getChildFile("syx").isDirectory()) { arpLibrary.beginScan(root); break; }
             root = root.getParentDirectory();
         }
     }
@@ -268,6 +272,19 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 
     arpSink.owner = this;
     arpPlayer.prepare(sampleRate);
+
+    // THE SETTINGS, WHICH WERE NEVER SET -- so the arp ran on `ArpSettings`'s defaults, and the
+    // default `keyStart` is `Transport`: the arp waits for the host's transport to roll before it
+    // plays anything. The standalone has no transport, and a DAW that is not rolling has none
+    // either, so engaging the arp replaced every note the player pressed with silence. It looked
+    // like the arp broke the instrument; it was waiting for a start that never came.
+    proteus::ArpSettings settings;
+    settings.keyStart = proteus::ArpKeyStart::KeySync;   // start on the key, not the transport
+    settings.clock    = proteus::ArpClock::Host;         // falls back to internalTempo with no bpm
+    settings.route    = proteus::ArpDest::Internal;      // nothing routes MIDI out of here yet
+    settings.enabled  = true;                            // the toggle is ours, not the player's
+    arpPlayer.setSettings(settings);
+
     arpPlayer.reset();
     arpSlotInUse = -1;
     // 512 events is well past what a pattern can emit in one block, and reserving here means the
