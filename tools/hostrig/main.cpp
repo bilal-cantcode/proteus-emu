@@ -173,6 +173,7 @@ int main(int argc, char** argv)
     if (want("arp"))       proteus::rig::checkArp(report, opt);
     if (want("roms"))      proteus::rig::checkRomPicker(report, opt);
     if (want("presetparams")) proteus::rig::checkPresetParameters(report, opt);
+    if (want("sweep"))     proteus::rig::checkPresetSweep(report, opt);
     if (want("cpu"))       proteus::rig::checkWorstCaseCpu(report, opt);
     if (want("ui"))        proteus::rig::checkUiNonBlocking(report, opt);
     if (want("soak"))      proteus::rig::checkSoak(report, opt);

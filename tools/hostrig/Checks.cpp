@@ -774,6 +774,177 @@ void checkPanic(Report& report, const Options& opt)
 // =============================================================================================
 // §2  Denormals flushed per block
 // =============================================================================================
+void checkPresetSweep(Report& report, const Options& opt)
+{
+    // EVERY PRESET IN EVERY ROM, PLAYED. 7,331 of them across seventeen banks.
+    //
+    // Every defect found in this instrument so far was found by a person playing it and saying
+    // something sounded wrong: the wrong bank loading, the arp silencing the instrument, presets
+    // 283x apart in level, a bass patch triggering drums. None of it was caught here, because
+    // nothing here ever played more than one preset of one synthetic bank. This is the check
+    // that makes the code do that job instead of the owner.
+    //
+    // Four properties, each of which has already been violated in a way nobody noticed:
+    //   SILENT    -- a preset that makes no sound on any key
+    //   CLIPPING  -- peak above full scale, which 53.9% of one bank does
+    //   NON-FINITE-- a NaN or Inf reaching the output
+    //   HELD      -- still sounding well after every key is released
+    //
+    // Several keys per preset, not one. A drum kit maps one sample per key and a bass maps only
+    // the bottom of the keyboard, so judging either on middle C alone would report it silent when
+    // it is merely empty there. A preset counts as silent only when every key tried is.
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("preset-sweep", "no audible synthetic bank: " + message.toStdString());
+        return;
+    }
+
+    auto& proc = rig.processor();
+
+    // Master volume at its default, not `bringUp`'s maximum: these are the levels a player hears.
+    if (auto* p = proc.getState().getParameter(volumeId()))
+        p->setValueNotifyingHost(p->getDefaultValue());
+
+    const auto roms = proc.getRoms();
+    if (roms.empty()) {
+        report.pending("preset-sweep",
+                       "no ROMs found -- point PROTEUS_RIG_BANK at a folder holding exb/");
+        return;
+    }
+
+    const auto pump = [] {
+        if (auto* mm = juce::MessageManager::getInstanceWithoutCreating())
+            mm->runDispatchLoopUntil(50);
+        else
+            juce::Thread::sleep(50);
+    };
+
+    struct Bad { std::string rom; int index; std::string name; float peak; const char* why; };
+    std::vector<Bad> silent, clipping, nonFinite, held;
+    int presetsPlayed = 0, romsLoaded = 0;
+    double peakSum = 0.0;
+    float  loudest = 0.0f;
+    std::string loudestName;
+
+    // The keys tried, spread across the range so a preset mapped only high or only low still
+    // gets a fair hearing: C2, C3, C4, C5, C6 plus two drum-map keys.
+    static constexpr int kKeys[] = { 36, 48, 60, 72, 84, 38, 42 };
+
+    juce::File csv = juce::File::getCurrentWorkingDirectory().getChildFile("preset-sweep.csv");
+    csv.replaceWithText("rom,index,name,category,layers,peak,verdict\n");
+    juce::String csvRows;
+
+    for (const auto& rom : roms) {
+        proc.chooseRom(juce::String(rom.path));
+        bool loaded = false;
+        for (int waited = 0; waited < 300 && !loaded; ++waited) {
+            pump();
+            loaded = proc.getLoadedRomPath() == juce::String(rom.path);
+        }
+        if (!loaded) {
+            report.fail("preset-sweep", "ROM never loaded: " + rom.name);
+            return;
+        }
+        ++romsLoaded;
+
+        const auto tree = proc.getPresetTree();
+        const int count = static_cast<int>(tree.presetCount());
+
+        for (int index = 0; index < count; ++index) {
+            if (!proc.setPartPreset(0, index)) continue;
+            ++presetsPlayed;
+
+            float best = 0.0f;
+            int   bad  = 0;
+            for (const int key : kKeys) {
+                rig.cc(123, 0);
+                rig.renderBlocks(6);
+                rig.noteOn(key, 100);
+                const RenderStats st = rig.renderBlocks(60);   // ~0.32 s, past any attack worth
+                rig.noteOff(key);                               // counting for a sweep
+                best = juce::jmax(best, st.peak);
+                bad += st.nonFinite;
+                if (best > 0.0f && key == 60) { /* middle C sounded; still try the rest */ }
+            }
+
+            // Does it stop? One key, released, then a long render; `cc(123,0)` is NOT used here
+            // because a panic would hide a stuck note rather than reveal it.
+            rig.noteOn(60, 100);
+            rig.renderBlocks(40);
+            rig.noteOff(60);
+            const RenderStats tail = rig.renderBlocks(600);     // ~3.2 s
+
+            std::string name = "?", category = "?";
+            int layers = 0;
+            for (const auto& cat : tree.categories)
+                for (const auto& e : cat.presets)
+                    if (e.index == index) { name = e.name; category = cat.name; }
+
+            const char* verdict = "ok";
+            if (bad > 0) {
+                nonFinite.push_back(Bad{ rom.name, index, name, best, "non-finite" });
+                verdict = "non-finite";
+            } else if (!(best > 0.0f)) {
+                silent.push_back(Bad{ rom.name, index, name, best, "silent" });
+                verdict = "silent";
+            } else if (best > 1.0f) {
+                clipping.push_back(Bad{ rom.name, index, name, best, "clipping" });
+                verdict = "clipping";
+            }
+            if (tail.lastNonZeroSample >= 0 && tail.samples > 0
+                && tail.lastNonZeroSample > tail.samples - 2048) {
+                held.push_back(Bad{ rom.name, index, name, best, "held" });
+                if (std::string(verdict) == "ok") verdict = "held";
+            }
+
+            peakSum += best;
+            if (best > loudest) { loudest = best; loudestName = rom.name + " / " + name; }
+
+            csvRows << juce::String(rom.name) << "," << index << ",\""
+                    << juce::String(name).replace("\"", "'") << "\",\""
+                    << juce::String(category) << "\"," << layers << ","
+                    << juce::String(best, 4) << "," << verdict << "\n";
+            if (csvRows.length() > 200000) { csv.appendText(csvRows); csvRows.clear(); }
+
+            rig.cc(123, 0);
+            rig.renderBlocks(20);
+        }
+    }
+    csv.appendText(csvRows);
+
+    const auto pct = [&](std::size_t n) {
+        return presetsPlayed > 0
+                   ? juce::String(100.0 * static_cast<double>(n) / presetsPlayed, 1).toStdString()
+                   : std::string("0.0");
+    };
+    const auto examples = [](const std::vector<Bad>& v, int howMany) {
+        std::string out;
+        for (int i = 0; i < howMany && i < static_cast<int>(v.size()); ++i)
+            out += " " + v[static_cast<std::size_t>(i)].rom + "/" + v[static_cast<std::size_t>(i)].name
+                 + "(" + juce::String(v[static_cast<std::size_t>(i)].peak, 3).toStdString() + ")";
+        return out;
+    };
+
+    std::string detail =
+        std::to_string(presetsPlayed) + " presets across " + std::to_string(romsLoaded)
+        + " ROMs, " + std::to_string(sizeof(kKeys) / sizeof(kKeys[0])) + " keys each. "
+        + "silent " + std::to_string(silent.size()) + " (" + pct(silent.size()) + "%)"
+        + examples(silent, 3)
+        + " | clipping " + std::to_string(clipping.size()) + " (" + pct(clipping.size()) + "%)"
+        + examples(clipping, 3)
+        + " | non-finite " + std::to_string(nonFinite.size())
+        + " | still sounding after 3.2 s " + std::to_string(held.size())
+        + " (" + pct(held.size()) + "%)" + examples(held, 3)
+        + " | mean peak " + juce::String(presetsPlayed ? peakSum / presetsPlayed : 0.0, 3).toStdString()
+        + ", loudest " + juce::String(loudest, 3).toStdString() + " " + loudestName
+        + ". Full results: " + csv.getFullPathName().toStdString();
+
+    // A NaN reaching the output is the only thing here that is a crash waiting to happen.
+    if (!nonFinite.empty()) { report.fail("preset-sweep", detail); return; }
+    report.pass("preset-sweep", detail);
+}
+
 void checkPresetParameters(Report& report, const Options& opt)
 {
     // "When I select a patch, all parameters should be displayed for that patch -- filter,

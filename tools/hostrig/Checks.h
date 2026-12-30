@@ -63,6 +63,8 @@ void checkArp(Report&, const Options&);
 void checkRomPicker(Report&, const Options&);
 /// Do the editor's knobs follow the selected patch?
 void checkPresetParameters(Report&, const Options&);
+/// Every preset in every ROM, played: silent, clipping, non-finite or stuck.
+void checkPresetSweep(Report&, const Options&);
 
 /// §2 / §5 "Worst case is the budget, not average."
 void checkWorstCaseCpu(Report&, const Options&);
