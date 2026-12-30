@@ -8,7 +8,15 @@ name: CI
 # WHAT THE MACOS RUNNER ACTUALLY DOES, measured on 2026-12-29 over ~20 jobs. A macOS job that is
 # not given a runner within about 15 minutes is CANCELLED with `runner_name: ""` and zero steps.
 # Roughly half of them got one; the rest timed out. That is the same signature as the eleven
-# cancelled `macos-14` runs, and `gate` fails a run for it.
+# cancelled `macos-14` runs, and `gate` USED TO FAIL a run for it.
+#
+# IT NO LONGER DOES, on a branch. `scripts/ci/check-jobs.sh` tells the two cases apart by how
+# long the job waited: a label that does not resolve is cancelled in about a second and still
+# fails the run everywhere, while a fifteen-minute wait with no runner assigned is reported as
+# NOT MEASURED. On a push to main it still fails, because main is where the platform guarantee
+# has to hold. Failing every pull request for something GitHub did, and which re-running fixes,
+# taught everyone to ignore a red gate -- which is exactly how the `macos-14` bug survived for
+# the repository's whole history.
 #
 # A REPO-WIDE macOS CONCURRENCY GROUP WAS TRIED HERE AND MADE IT WORSE. The idea was to make
 # macOS jobs queue for each other instead of racing. Two things killed it. GitHub holds only ONE
@@ -212,51 +220,20 @@ jobs:
     # is the last job that should be allowed to vanish unnoticed.
     needs: [build, fuzz, plugin]
     runs-on: ubuntu-22.04
+    # Reading the run's own jobs is what lets this tell "GitHub never gave us a machine" apart
+    # from "this platform's label does not resolve". `needs.<job>.result` reports both as
+    # `cancelled` and cannot distinguish them.
+    permissions:
+      actions: read
     steps:
+      - uses: actions/checkout@v4
       - name: Check every job's result
         env:
-          BUILD_RESULT: ${{ needs.build.result }}
-          FUZZ_RESULT: ${{ needs.fuzz.result }}
-          PLUGIN_RESULT: ${{ needs.plugin.result }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -u
-          status=0
-          for pair in "build:$BUILD_RESULT" "fuzz:$FUZZ_RESULT" "plugin:$PLUGIN_RESULT"; do
-            job="${pair%%:*}"
-            result="${pair#*:}"
-            case "$result" in
-              success)
-                echo "ok       $job: success"
-                ;;
-              skipped|cancelled)
-                echo "FAIL     $job: '$result' — this job never ran. That is not a pass."
-                echo "         A matrix entry whose runner label cannot be satisfied is"
-                echo "         cancelled with zero steps and looks like nothing happened."
-                status=1
-                ;;
-              *)
-                echo "FAIL     $job: '$result'"
-                status=1
-                ;;
-            esac
-          done
-          {
-            echo "### Gate"
-            echo
-            echo "| job | result |"
-            echo "| --- | --- |"
-            echo "| build | \`$BUILD_RESULT\` |"
-            echo "| fuzz | \`$FUZZ_RESULT\` |"
-            echo "| plugin | \`$PLUGIN_RESULT\` |"
-            echo
-            if [ "$status" -ne 0 ]; then
-              echo "**This run did not pass.** A \`skipped\` or \`cancelled\` job has not"
-              echo "verified anything — treat it exactly as a failure."
-            else
-              echo "Every job ran and succeeded."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit "$status"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
+            > jobs.json
+          ./scripts/ci/check-jobs.sh jobs.json "${GITHUB_EVENT_NAME}"
 
   # ────────────────────────────────────────────────────────────────────────────
   # The plugin itself. Until this existed every job configured with

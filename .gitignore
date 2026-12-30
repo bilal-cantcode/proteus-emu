@@ -39,3 +39,6 @@ crash-*
 timeout-*
 oom-*
 leak-*
+
+# scripts/qa/preflight.sh working files. `build-*/` already covers its build trees.
+.preflight*

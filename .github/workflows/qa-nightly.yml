@@ -155,21 +155,16 @@ jobs:
     if: always()
     needs: [fuzz, soak]
     runs-on: ubuntu-22.04
+    # See the gate in ci.yml: reading the run's own jobs is what tells a runner GitHub never
+    # provided apart from a runner label that does not resolve.
+    permissions:
+      actions: read
     steps:
+      - uses: actions/checkout@v4
       - name: Check every job's result
         env:
-          FUZZ_RESULT: ${{ needs.fuzz.result }}
-          SOAK_RESULT: ${{ needs.soak.result }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -u
-          status=0
-          for pair in "fuzz:$FUZZ_RESULT" "soak:$SOAK_RESULT"; do
-            job="${pair%%:*}"; result="${pair#*:}"
-            case "$result" in
-              success) echo "ok       $job: success" ;;
-              skipped|cancelled)
-                echo "FAIL     $job: '$result' — never ran, which is not a pass"; status=1 ;;
-              *) echo "FAIL     $job: '$result'"; status=1 ;;
-            esac
-          done
-          exit "$status"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
+            > jobs.json
+          ./scripts/ci/check-jobs.sh jobs.json "${GITHUB_EVENT_NAME}"

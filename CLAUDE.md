@@ -20,7 +20,13 @@ play it like the hardware.
 3. No allocation, locks or file IO on the audio thread.
 4. Parameter IDs are frozen. Changing one needs an ADR and a state migration.
 5. Every feature branch is its own branch, pushed, merged by PR only. Never merge to main locally.
-6. Verify the build before you commit. A broken main blocks three other agents.
+6. **Verify the build before you commit — run `scripts/qa/preflight.sh`.** A broken main blocks
+   three other agents. "Verify" means the plugin too, not just the core: GitHub gives us a macOS
+   runner only about half the time, so on roughly every other pull request nothing checks that
+   the thing a host actually loads still links, and you find out fifteen minutes after pushing,
+   if at all. This machine is the Mac the plugin gets played on and can do that check in minutes.
+   Pass `--banks <dir>` to include the corpus tests. Linux, the Pi target, the sanitiser fuzz job
+   and pluginval still only run in CI, so this is not a substitute for a green run.
 7. **Research agents never write to this repository.** A spawned agent that investigates
    something returns its findings as its final message, and a human-reviewed commit puts them in.
    Research agents work only in the scratch directory. This already went wrong once: an agent
