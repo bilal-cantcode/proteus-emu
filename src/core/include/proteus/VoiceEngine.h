@@ -86,9 +86,11 @@ public:
     /// and finish normally; no new note finds anything to play.
     void clearPreset() noexcept;
 
-    /// The envelope every voice starts with. Per-layer E5Am envelope data is not
-    /// parsed yet (another engineer's chunk), so until it is, one shape is used for
-    /// every zone — which is why this is a single shape and not a per-zone lookup.
+    /// The envelope a voice starts with WHEN ITS LAYER HAS NO COMPILED PROGRAM — a bank whose
+    /// parameter chunks did not read, or a test that publishes a synthetic bank. Every layer that
+    /// did parse brings its own six-stage volume envelope through `Bank::layerProgram`, so this
+    /// is now the fallback and the player's own envelope page rather than the only envelope in
+    /// the instrument.
     ///
     /// NOT SAFE TO CHANGE WHILE RENDERING. It is a 48-byte struct read by noteOn()
     /// on the audio thread, so writing it concurrently is a data race. Set it during
@@ -158,9 +160,13 @@ private:
     /// A note waiting for the voice it stole to finish fading.
     struct Pending {
         const SampleRef* sample{nullptr};
+        /// The layer's compiled parameters, or null to play it with `defaultEnv_`. A pointer
+        /// into the Bank, like `sample`, and covered by the same retire-don't-free handshake.
+        const LayerProgram* program{nullptr};
         EnvShape env{};
         std::uint8_t rootKey{60};
         std::uint8_t note{0};
+        std::uint8_t velocity{0};
         float gain{0.0f};
         bool valid{false};
     };
@@ -168,7 +174,8 @@ private:
     int  allocateVoice() noexcept;            ///< free slot, else -1
     int  chooseVictim() const noexcept;       ///< oldest-quietest-released first
     void startVoice(int voice, const SampleRef* sample, std::uint8_t rootKey,
-                    std::uint8_t note, float gain) noexcept;
+                    std::uint8_t note, std::uint8_t velocity, float gain,
+                    const LayerProgram* program) noexcept;
     void launchPending() noexcept;
 
     VoiceGroup<kLanes>& group(int voice) noexcept { return groups_[voice / kLanes]; }

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <utility>
 
+#include "proteus/PresetParams.h"
+
 namespace proteus {
 namespace {
 
@@ -117,6 +119,9 @@ std::string Bank::poolDirFor(const std::string& exbPath) {
 void Bank::clear() noexcept {
     presets_.clear();
     layers_.clear();
+    layerPrograms_.clear();
+    unresolvedCords_ = 0;
+    routedCords_ = 0;
     zones_.clear();
     sampleIds_.clear();
     dangling_.clear();
@@ -313,6 +318,46 @@ bool Bank::parsePreset(const ByteView& view, const Chunk& chunk, const TocEntry&
     if (!ok) return false;
 
     preset.layerCount = static_cast<std::uint32_t>(layers_.size()) - preset.firstLayer;
+
+    // ---- the parameter payloads, compiled -------------------------------------------------
+    //
+    // `Bank` deliberately walked past these until now: it resolves structure (presets, layers,
+    // zones, samples) and `PresetParams` reads the DSP values inside. The voice engine needs
+    // both, and it must not do the reading itself — eighteen `pow()` calls per layer for the
+    // envelope stages alone, on the audio thread, is not a thing docs/11 allows. So the compile
+    // happens here, once, at load.
+    //
+    // THIS IS NOT A LOAD FAILURE PATH. A preset whose parameter chunks are short, missing or odd
+    // yields default-constructed programs and a diagnostic, and the engine then plays its zones
+    // with the default envelope. The same rule `readPresetParams` follows: "a preset that is odd
+    // in one corner must still play on stage."
+    {
+        PresetParams params;
+        std::string paramError;
+        const std::size_t first = preset.firstLayer;
+        const std::size_t count = preset.layerCount;
+        layerPrograms_.resize(layers_.size());
+
+        if (readPresetParams(view, chunk, params, paramError)) {
+            const std::size_t n = params.layers.size() < count ? params.layers.size() : count;
+            for (std::size_t i = 0; i < n; ++i) {
+                LayerProgram& prog = layerPrograms_[first + i];
+                compileLayerProgram(params.layers[i], prog);
+                unresolvedCords_ += prog.cords.unresolved;
+                for (std::size_t c = 0; c < prog.cords.count; ++c)
+                    if (prog.cords.cord[c].source != ModSource::Off) ++routedCords_;
+            }
+            if (params.layers.size() != count)
+                diagnostics_.push_back(what + ": parameter reader found "
+                                       + decimal(params.layers.size())
+                                       + " layers, the chunk walk found " + decimal(count));
+            for (const auto& d : params.diagnostics) diagnostics_.push_back(what + ": " + d);
+        } else {
+            diagnostics_.push_back(what + ": parameters not read (" + paramError
+                                   + "); layers play with the default envelope");
+        }
+    }
+
     presets_.push_back(std::move(preset));
     return true;
 }

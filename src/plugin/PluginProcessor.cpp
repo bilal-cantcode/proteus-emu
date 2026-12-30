@@ -698,6 +698,54 @@ void ProteusEmuProcessor::loaderThreadMain()
 // ---------------------------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------------------------
+
+// Version 1 -> 2, per ADR 0003. Three things moved and all three would otherwise load as a wrong
+// number rather than as a failure, which is the worse outcome: a set that reloads looking fine
+// and sounding wrong is harder to diagnose than one that refuses.
+//
+//   * envelope rates were Int 0..127 and are now normalised floats in [0,1]. Read raw, a stored
+//     32 becomes "clamped to 1.0", i.e. the slowest rate there is, so every attack in the session
+//     becomes a 160-second ramp -- silent on stage.
+//   * cord amounts were -128..+127 and are now +-100, so the two unreachable ends need clamping.
+//   * the cord source and destination choice lists were replaced with the manual's own, so a
+//     stored index means something different and has to be translated by name.
+//
+// Walks the APVTS tree in place, matching on the id suffix. An id this does not recognise is left
+// exactly as it is: an unknown field must never abort a load (docs/11).
+void ProteusEmuProcessor::migrateStateToV2(juce::ValueTree& params)
+{
+    namespace pid = proteus::params;
+
+    for (int i = 0; i < params.getNumChildren(); ++i) {
+        juce::ValueTree node = params.getChild(i);
+        if (!node.hasProperty("id") || !node.hasProperty("value")) continue;
+
+        const juce::String id = node.getProperty("id").toString();
+        const float stored = static_cast<float>(node.getProperty("value"));
+
+        const auto endsWith = [&id](const char* suffix) { return id.endsWith(suffix); };
+
+        if (endsWith("_attack") || endsWith("_hold") || endsWith("_decay")
+            || endsWith("_release")) {
+            // Only the three envelopes' rate parameters changed type. "sustain" is a LEVEL and
+            // stayed an integer, which is why it is not in this list.
+            if (id.contains("volenv_") || id.contains("filtenv_") || id.contains("auxenv_"))
+                node.setProperty("value", pid::migrateEnvRateFromV1(stored), nullptr);
+        } else if (endsWith("_amount")) {
+            node.setProperty("value", pid::migrateCordAmountFromV1(stored), nullptr);
+        } else if (endsWith("_source") && id.contains("_cord")) {
+            node.setProperty("value",
+                             static_cast<float>(pid::migrateModSourceFromV1(
+                                 juce::roundToInt(stored))),
+                             nullptr);
+        } else if (endsWith("_dest") && id.contains("_cord")) {
+            node.setProperty("value",
+                             static_cast<float>(pid::migrateModDestFromV1(
+                                 juce::roundToInt(stored))),
+                             nullptr);
+        }
+    }
+}
 void ProteusEmuProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
     juce::ValueTree root{ kStateRoot };
@@ -736,13 +784,15 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
     }
     if (!root.hasType(kStateRoot)) return;
 
-    // The version is read but not enforced. A newer file opened in an older build should load
-    // what it understands rather than refuse: refusing is the failure mode that ends a set.
+    // The version is read but not enforced as a floor. A newer file opened in an older build
+    // should load what it understands rather than refuse: refusing is the failure mode that ends
+    // a set. An OLDER file, though, has to be converted, because ADR 0003 moved three things.
     const int version = root.getProperty(kVersionKey, 0);
-    juce::ignoreUnused(version);
 
-    if (auto params = root.getChildWithName("params"); params.isValid())
+    if (auto params = root.getChildWithName("params"); params.isValid()) {
+        if (version < proteus::params::kStateVersionEnvRateFloat) migrateStateToV2(params);
         apvts.replaceState(params);
+    }
 
     if (auto view = root.getChildWithName("view"); view.isValid())
         viewState.copyPropertiesFrom(view, nullptr);

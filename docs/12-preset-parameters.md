@@ -437,6 +437,15 @@ preset sound like itself *structurally*; the cords are what make it sound like i
 *specifically*. Closing this needs a unit: set one cord at a time on a layer, dump, and the
 codes fall out in an afternoon.
 
+**Partly closed since this was written.** `docs/13-modulation-matrix.md` establishes five of the
+mappings — destination `168+k` is "Cord (k+1) Amount" (99.94% of 255,969 cords), source `32+n` is
+real-time controller knob *n* (5,245 of 5,249 presets), source 12 is Velocity, destination 64 is
+Amp Volume and destination 56 is Filter Frequency — which comes to 28.6% of the corpus's patched
+cords. It also settles what the 36 slots are: 24 cords and twelve EMPTY spares, since slots 30..35
+are `{0,0,0}` in 104,329 of 104,329 layers and 24..29 are patched in 3,812 of 1,251,948. They are
+not twelve hardwired routings. The envelope and LFO sources are still open, and §4 of that document
+is the priority-ordered procedure for a unit.
+
 ---
 
 ## 10. Layer header and windows
@@ -529,8 +538,10 @@ the second.
 
 ## 13. Still unknown, in the order it matters
 
-1. **Patchcord source and destination numbering.** 75 and 77 codes in use, no names. This
-   is the one that stops a preset from sounding specifically right.
+1. **Patchcord source and destination numbering.** 75 and 77 codes in use. Five are now
+   established and route — see `docs/13-modulation-matrix.md` — and 70 sources and 73
+   destinations are not, including all three envelopes and both LFOs. This is still the one that
+   stops a preset from sounding specifically right.
 2. **The envelope rate-to-time curve and segment shape.** Not in the data at all. Needs a
    reference render; see `docs/02-dsp-spec.md`.
 3. **Filter type code to filter name.** 54 codes, 50 names, strong structural hints

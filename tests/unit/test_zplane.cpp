@@ -61,6 +61,13 @@ void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 
+/// The counter, for the other unit tests in this binary.
+///
+/// There can be only one global `operator new` per link, so a second test file cannot define its
+/// own counter — it has to read this one. Exposed as a plain function rather than by making
+/// `g_allocs` external so that nothing outside this file can write to it.
+long long proteusQaAllocationCount() { return g_allocs.load(std::memory_order_relaxed); }
+
 // ---------------------------------------------------------------------------
 namespace {
 

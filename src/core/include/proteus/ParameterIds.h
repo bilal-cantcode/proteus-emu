@@ -22,14 +22,23 @@
 // Value-space rule
 // ---------------------------------------------------------------------------------------------
 // Where the hardware has a field, the parameter uses the HARDWARE's own value space: Freq 0-255,
-// Q 0-127, Pan -64..+63, envelope rates 0-127, cord amounts -128..+127. Where the parameter is
-// ours and has no hardware counterpart (master volume, the 16-part mixer, the effects) it uses
-// musical units: dB, %, ms, BPM.
+// Q 0-127, Pan -64..+63, cord amounts -100..+100. Where the parameter is ours and has no hardware
+// counterpart (master volume, the 16-part mixer, the effects) it uses musical units: dB, %, ms,
+// BPM.
 //
 // This is deliberate. `docs/02-dsp-spec.md` says the envelope rate tables come from the manual
 // and they have not been transcribed yet. If envelope times were parameters in seconds, every
-// saved session would shift the day the real table lands. In the hardware's own 0-127 space the
-// contract cannot move: only the engine's mapping from index to seconds changes.
+// saved session would shift the day the real table lands. Pinned to the hardware's own space the
+// contract cannot move: only the engine's mapping from the stored value to seconds changes.
+//
+// ENVELOPE RATES ARE THE ONE EXCEPTION, AND THEY ARE MEASURED (ADR 0003 part 2). The front panel
+// shows 0..127 and the record stores 0..254 -- but over 282,758 non-zero stage rates in the
+// factory banks only 41.8% land on the 1/127 grid and 63.2% on the 1/254 grid, so **36.8% of
+// factory envelope timings cannot be represented by ANY integer range**. These are Proteus X
+// banks, edited finer than the panel ever exposed, and the record stores a float. The rate
+// parameters are therefore normalised floats in [0,1] -- which is exactly what the file holds --
+// and the 0..127 integer is a DISPLAY convention, `envRateDisplay()` below. Display may round;
+// storage must not. `kStateVersion` 2 migrates the old integers.
 //
 // ---------------------------------------------------------------------------------------------
 // Note-on latching
@@ -138,35 +147,59 @@ inline constexpr int kFilterTypeCount = 50;
 // Choice option lists. APPEND-ONLY — see the header note.
 // ---------------------------------------------------------------------------------------------
 
-/// Modulation sources. Append-only, and INCOMPLETE: this is the subset that our own documents
-/// name (`docs/03-midi-spec.md` for the MIDI sources, `docs/00-spec.md` for the envelopes and
-/// LFOs, `docs/05-zplane-research.md` for the filter destinations). The hardware's full source
-/// table is in the XL-7 manual and has not been transcribed. Nothing here is invented; the gap is
-/// that there are more, not that these are wrong.
+/// Modulation sources: the manual's complete list, in the manual's order, and the SAME ORDER AS
+/// `proteus::ModSource` so that a choice index IS the enumerator. `test_mod_matrix.cpp` asserts
+/// that entry *i* equals `modSourceName(static_cast<ModSource>(i))`, because the two tables being
+/// one edit apart is the only way this file can hold a choice list the engine also understands.
+///
+/// REPLACED, NOT APPENDED (ADR 0003 amendment). The previous list was a nineteen-entry generic
+/// set with invented names ("RT Knob 1".."RT Knob 6") which no cord could ever route, because the
+/// engine had no matrix to route it into. Appending the real list behind the invented one would
+/// have left the invented entries selectable forever and put the hardware's own sources at
+/// indices that match nothing. Nothing has shipped and there are no saved sessions, so this is
+/// the last cheap moment; `kStateVersion` is 2 and a version 1 cord selection is migrated.
+///
+/// Where the manual writes one line for several polarities ("Velocity (+, +-, <)") or a range
+/// ("MIDI A-L", and the XL-7's sixteen knobs "shown in the PatchCord menu as MIDI A through
+/// MIDI P"), that line is expanded, because a cord selects exactly one.
 inline constexpr const char* kModSources[] = {
-    "Off", "Velocity", "Key Number", "Mod Wheel", "Pitch Wheel", "Channel Pressure",
-    "Poly Pressure", "RT Knob 1", "RT Knob 2", "RT Knob 3", "RT Knob 4", "RT Knob 5", "RT Knob 6",
-    "LFO 1", "LFO 2", "Volume Env", "Filter Env", "Aux Env", "Note-On Random",
+    "Off", "Key +", "Key ±", "Vel +", "Vel ±", "Vel <", "RlsVel", "Gate", "Pressure", "PitchWhl",
+    "ModWhl", "Pedal", "MIDI A", "MIDI B", "MIDI C", "MIDI D", "MIDI E", "MIDI F", "MIDI G",
+    "MIDI H", "MIDI I", "MIDI J", "MIDI K", "MIDI L", "MIDI M", "MIDI N", "MIDI O", "MIDI P",
+    "PLagOut", "PRampOut", "FootSw1", "FootSw2", "FootSw3", "FootFF1", "FootFF2", "FootFF3",
+    "MIDI Vol", "MIDI Pan", "KeyGlide", "VolEnv +", "VolEnv ±", "VolEnv <", "FilEnv +",
+    "FilEnv ±", "FilEnv <", "AuxEnv +", "AuxEnv ±", "AuxEnv <", "LFO 1 +", "LFO 1 ±", "LFO 2 +",
+    "LFO 2 ±", "White", "Pink", "XfdRnd", "KeyRand1", "KeyRand2", "Lag0sum", "Lag1sum", "Lag0",
+    "Lag1", "Clk Octal", "Clk Quad", "Clk Dbl Whole", "Clk Whole", "Clk Half", "Clk Qtr",
+    "Clk 8th", "Clk 16th", "DC", "Sum Amp", "Switch", "Abs", "Diode", "FlipFlop", "Quantizer",
+    "Gain 4x",
 };
 inline constexpr std::size_t kNumModSources = sizeof(kModSources) / sizeof(kModSources[0]);
 
-/// Modulation destinations. Append-only, and incomplete for the same reason as the sources.
+/// Modulation destinations: the manual's complete list, in the manual's order, and the same order
+/// as `proteus::ModDest`. Replaced rather than appended, for the reason given above.
 ///
-/// `Filter Res` is the one destination the manual marks note-on, which is the same fact that
-/// makes `..._filter_q` latched. A cord pointing at it modulates Q at note-on only, and the UI
-/// is expected to say so on that row.
+/// The list ends with twenty-four "Cord nn Amt" entries because the hardware's own destination
+/// list ends with "Cord 1-24 Amount" — a cord can modulate another cord's amount, which is what
+/// makes a preset's front-panel knob able to scale a routing rather than only add to it.
 inline constexpr const char* kModDests[] = {
-    "Off", "Pitch", "Volume", "Pan", "Filter Freq", "Filter Res (note-on)",
-    "Vol Env Attack", "Vol Env Decay", "Vol Env Release",
-    "Filt Env Attack", "Filt Env Decay", "Filt Env Release",
-    "Aux Env Attack", "Aux Env Decay", "Aux Env Release",
-    "LFO 1 Rate", "LFO 2 Rate", "Sample Start", "FX Send",
+    "Off", "KeySust", "FinePtch", "Pitch", "Glide", "ChrsAmt", "SStart", "SLoop", "SRetrig",
+    "FiltFreq", "FiltRes", "AmpVol", "AmpPan", "RTXfade", "VEnvRts", "VEnvAtk", "VEnvDcy",
+    "VEnvRls", "FEnvRts", "FEnvAtk", "FEnvDcy", "FEnvRls", "FEnvTrig", "AEnvRts", "AEnvAtk",
+    "AEnvDcy", "AEnvRls", "AEnvTrig", "LFO 1 Rate", "LFO 2 Rate", "LFO 1 Trig", "LFO 2 Trig",
+    "Lag In 0", "Lag In 1", "Sum", "Switch", "Abs", "Diode", "Quantize", "FlipFlop", "Gain 4x",
+    "Cord 01 Amt", "Cord 02 Amt", "Cord 03 Amt", "Cord 04 Amt", "Cord 05 Amt", "Cord 06 Amt",
+    "Cord 07 Amt", "Cord 08 Amt", "Cord 09 Amt", "Cord 10 Amt", "Cord 11 Amt", "Cord 12 Amt",
+    "Cord 13 Amt", "Cord 14 Amt", "Cord 15 Amt", "Cord 16 Amt", "Cord 17 Amt", "Cord 18 Amt",
+    "Cord 19 Amt", "Cord 20 Amt", "Cord 21 Amt", "Cord 22 Amt", "Cord 23 Amt", "Cord 24 Amt",
 };
 inline constexpr std::size_t kNumModDests = sizeof(kModDests) / sizeof(kModDests[0]);
 
 /// Index of the destination that is latched at note-on, so the UI can mark those cord rows
-/// without string-matching the label.
-inline constexpr int kModDestFilterRes = 5;
+/// without string-matching the label. `proteus::isLatchedDest` is the engine's own answer and
+/// covers the other note-on destinations too (Sample Start, the envelope triggers); this constant
+/// stays because Filter Resonance is the one the parameter contract itself is built around.
+inline constexpr int kModDestFilterRes = 10;
 
 /// LFO shapes. Append-only, and a GENERIC set: the manual's own shape table has not been
 /// transcribed, so these names are ours. Replacing them with the hardware's list means appending
@@ -303,25 +336,25 @@ inline constexpr Spec kLayerSpecs[] = {
     { "filter", "freq",   "Filter Freq",  Scope::Layer, Type::Float,    0.0f,  255.0f,255.0f, kLinear, Unit::Raw,       Latch::Smooth, "Filter",    "THE MORPH AXIS. The hardware has no separate morph control: Freq drives both the morph position and the frequency shift, differently per type. Verified in both manuals; see docs/05-zplane-research.md." },
     { "filter", "q",      "Filter Q (note-on)", Scope::Layer, Type::Float, 0.0f, 127.0f, 0.0f, kLinear, Unit::Raw,     Latch::NoteOn, "Filter",    "LATCHED AT NOTE-ON, as the hardware does. Stated twice in both manuals and confirmed by the modulation destination list. Automate it freely between notes; it takes effect at the next note-on and is never smoothed. The label carries the warning because a generic host UI shows nothing else." },
 
-    { "volenv",  "attack",  "Vol Attack",  Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "Hardware rate index. The index-to-seconds table comes from the manual and is not transcribed yet; see docs/02-dsp-spec.md." },
-    { "volenv",  "hold",    "Vol Hold",    Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "" },
-    { "volenv",  "decay",   "Vol Decay",   Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "" },
+    { "volenv",  "attack",  "Vol Attack",  Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "Normalised stage rate, as the record stores it; shown as 0..127. ADR 0003: no integer range holds 36.8% of factory rates. The rate-to-seconds curve comes from the manual and is not transcribed yet; see docs/02-dsp-spec.md." },
+    { "volenv",  "hold",    "Vol Hold",    Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "" },
+    { "volenv",  "decay",   "Vol Decay",   Scope::Layer, Type::Float, 0.0f, 1.0f, 0.503937f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "" },
     { "volenv",  "sustain", "Vol Sustain", Scope::Layer, Type::Int, 0.0f, 127.0f, 127.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env AHDS",  "A level, not a rate." },
-    { "volenv",  "release", "Vol Release", Scope::Layer, Type::Int, 0.0f, 127.0f,  32.0f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env R",     "" },
+    { "volenv",  "release", "Vol Release", Scope::Layer, Type::Float, 0.0f, 1.0f, 0.251969f, kLinear, Unit::Raw, Latch::NoteOn, "Volume Env R",     "" },
 
-    { "filtenv", "attack",  "Filt Attack", Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
-    { "filtenv", "hold",    "Filt Hold",   Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
-    { "filtenv", "decay",   "Filt Decay",  Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
+    { "filtenv", "attack",  "Filt Attack", Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
+    { "filtenv", "hold",    "Filt Hold",   Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
+    { "filtenv", "decay",   "Filt Decay",  Scope::Layer, Type::Float, 0.0f, 1.0f, 0.503937f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
     { "filtenv", "sustain", "Filt Sustain",Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS",  "" },
-    { "filtenv", "release", "Filt Release",Scope::Layer, Type::Int, 0.0f, 127.0f,  32.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env R",     "" },
-    { "filtenv", "amount",  "Filt Env Amt",Scope::Layer, Type::Int,-128.0f,127.0f,  0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env R",     "Hardware cord amount range. Drives Filter Freq, which is the morph axis, so a large amount sweeps the morph." },
+    { "filtenv", "release", "Filt Release",Scope::Layer, Type::Float, 0.0f, 1.0f, 0.251969f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env R",     "" },
+    { "filtenv", "amount",  "Filt Env Amt",Scope::Layer, Type::Int,-100.0f,100.0f,  0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env R",     "Cord amount, +-100 (ADR 0003 part 3: measured max |amount| is exactly 100.0000 over 3,864,764 corpus cords, and the manual's PatchCord screen shows +-100). Drives Filter Freq, which is the morph axis, so a large amount sweeps the morph." },
 
-    { "auxenv",  "attack",  "Aux Attack",  Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
-    { "auxenv",  "hold",    "Aux Hold",    Scope::Layer, Type::Int, 0.0f, 127.0f,   0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
-    { "auxenv",  "decay",   "Aux Decay",   Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
+    { "auxenv",  "attack",  "Aux Attack",  Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
+    { "auxenv",  "hold",    "Aux Hold",    Scope::Layer, Type::Float, 0.0f, 1.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
+    { "auxenv",  "decay",   "Aux Decay",   Scope::Layer, Type::Float, 0.0f, 1.0f, 0.503937f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
     { "auxenv",  "sustain", "Aux Sustain", Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
-    { "auxenv",  "release", "Aux Release", Scope::Layer, Type::Int, 0.0f, 127.0f,  32.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "" },
-    { "auxenv",  "amount",  "Aux Env Amt", Scope::Layer, Type::Int,-128.0f,127.0f,  0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "Routed through the matrix, not hard-wired." },
+    { "auxenv",  "release", "Aux Release", Scope::Layer, Type::Float, 0.0f, 1.0f, 0.251969f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "" },
+    { "auxenv",  "amount",  "Aux Env Amt", Scope::Layer, Type::Int,-100.0f,100.0f,  0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "Cord amount, +-100 (ADR 0003 part 3). Routed through the matrix, not hard-wired." },
 
     { "lfo1", "rate",      "LFO 1 Rate",      Scope::Layer, Type::Int,    0.0f, 127.0f, 64.0f, kLinear, Unit::Raw,   Latch::Block,  "LFO 1", "" },
     { "lfo1", "shape",     "LFO 1 Shape",     Scope::Layer, Type::Choice, 0.0f,   7.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "LFO 1", "kLfoShapes. Latched because a shape change mid-cycle steps the output. Our decision." },
@@ -338,9 +371,9 @@ inline constexpr std::size_t kNumLayerSpecs = sizeof(kLayerSpecs) / sizeof(kLaye
 // One patch cord. Repeated kNumCords times per layer. Three parameters, so one cord is one page
 // of encoders with a spare.
 inline constexpr Spec kCordSpecs[] = {
-    { "cord", "source", "Source", Scope::Cord, Type::Choice,  0.0f,  18.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "Cord", "kModSources. Latched: re-routing under a sounding voice jumps." },
-    { "cord", "dest",   "Dest",   Scope::Cord, Type::Choice,  0.0f,  18.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "Cord", "kModDests. A cord whose destination is Filter Res only takes effect at note-on, whatever the source does." },
-    { "cord", "amount", "Amount", Scope::Cord, Type::Int,  -128.0f, 127.0f,  0.0f, kLinear, Unit::Raw,   Latch::Smooth, "Cord", "Hardware amount range." },
+    { "cord", "source", "Source", Scope::Cord, Type::Choice,  0.0f,  76.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "Cord", "kModSources, which is proteus::ModSource. Latched: re-routing under a sounding voice jumps." },
+    { "cord", "dest",   "Dest",   Scope::Cord, Type::Choice,  0.0f,  64.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "Cord", "kModDests, which is proteus::ModDest. A cord whose destination is Filter Res only takes effect at note-on, whatever the source does." },
+    { "cord", "amount", "Amount", Scope::Cord, Type::Int,  -100.0f, 100.0f,  0.0f, kLinear, Unit::Raw,   Latch::Smooth, "Cord", "Hardware amount range, +-100 (ADR 0003 part 3). Every one of 3,755,844 layer cords and 108,920 preset cords in the corpus is inside it; the annotated -128..+127 was unreachable and cost knob resolution." },
 };
 inline constexpr std::size_t kNumCordSpecs = sizeof(kCordSpecs) / sizeof(kCordSpecs[0]);
 
@@ -483,6 +516,113 @@ inline constexpr int kMacroDefaultCc[kNumMacros] = { 21, 22, 23, 24, 0, 0 };
 /// Plugin state schema version, written into `getStateInformation`. Bump on any schema change;
 /// `setStateInformation` must keep loading every older value (docs/11-live-performance.md: a
 /// session that will not reload is a set that does not happen).
-inline constexpr int kStateVersion = 1;
+inline constexpr int kStateVersion = 2;
+
+/// State schema history, so a migration can be written against something other than memory.
+///   1  the original frozen contract (PR #2).
+///   2  ADR 0003: envelope rate parameters became normalised floats in [0,1] (were Int 0..127),
+///      and every cord-amount parameter became +-100 (was -128..+127). The cord source and
+///      destination choice lists were also replaced with the manual's own (19 generic entries
+///      became 77 and 65), because the previous lists named sources the engine had no way to
+///      route and there was no matrix to route them into. Version 1 values are converted on
+///      load; see `migrateEnvRateFromV1`, `migrateCordAmountFromV1`, `migrateModSourceFromV1`
+///      and `migrateModDestFromV1`.
+inline constexpr int kStateVersionEnvRateFloat = 2;
+
+/// The envelope-rate display convention: the integer the hardware's front panel shows for a
+/// normalised stage rate. The panel shows 0..127, the record stores twice that resolution, and
+/// a third of factory values sit between even those steps -- so this ROUNDS and is for display
+/// only. Never store what this returns. (ADR 0003 part 2.)
+[[nodiscard]] inline constexpr int envRateDisplay(float rate01)
+{
+    const float clamped = rate01 < 0.0f ? 0.0f : (rate01 > 1.0f ? 1.0f : rate01);
+    return static_cast<int>(clamped * 127.0f + 0.5f);
+}
+
+/// Inverse of `envRateDisplay`, for a UI that edits the panel integer.
+[[nodiscard]] inline constexpr float envRateFromDisplay(int rate0to127)
+{
+    const int clamped = rate0to127 < 0 ? 0 : (rate0to127 > 127 ? 127 : rate0to127);
+    return static_cast<float>(clamped) / 127.0f;
+}
+
+/// Version 1 stored envelope rates as the panel integer 0..127. Reading one as a [0,1] float
+/// would clamp every value above 1 to "slowest", turning every saved attack into a 160-second
+/// ramp -- silent on stage, which is why this conversion exists rather than a tolerated
+/// mismatch. Values already inside [0,1] are passed through, so a v1 file whose rate happened
+/// to be 0 or 1 survives either reading.
+[[nodiscard]] inline constexpr float migrateEnvRateFromV1(float stored)
+{
+    if (stored <= 1.0f) return stored < 0.0f ? 0.0f : stored;
+    return envRateFromDisplay(static_cast<int>(stored + 0.5f));
+}
+
+/// Version 1 allowed cord amounts in -128..+127. Nothing in the corpus ever used the extra
+/// travel, but a player could have dialled it by hand, so it is clamped rather than rescaled:
+/// rescaling would move every amount they ever set, clamping moves only the unreachable ends.
+[[nodiscard]] inline constexpr float migrateCordAmountFromV1(float stored)
+{
+    return stored < -100.0f ? -100.0f : (stored > 100.0f ? 100.0f : stored);
+}
+
+/// Version 1's nineteen modulation sources, mapped onto the manual's list by NAME, not by index.
+///
+/// A choice parameter stores an index, so replacing a list silently rewrites every saved cord
+/// unless the indices are translated. The v1 list was
+/// `Off, Velocity, Key Number, Mod Wheel, Pitch Wheel, Channel Pressure, Poly Pressure,
+///  RT Knob 1..6, LFO 1, LFO 2, Volume Env, Filter Env, Aux Env, Note-On Random`
+/// and each entry maps to the nearest thing the hardware actually has. Two cases are not
+/// one-to-one and both are resolved towards the hardware:
+///   * `Channel Pressure` and `Poly Pressure` both become `Pressure`, because the manual's source
+///     list has exactly one pressure source;
+///   * a bare `Velocity` becomes `Vel +`, the manual's "(Normal)" polarity, since the v1 name
+///     carried no polarity marker.
+[[nodiscard]] inline constexpr int migrateModSourceFromV1(int storedIndex)
+{
+    constexpr int kMap[] = {
+        0,   // Off              -> Off
+        3,   // Velocity         -> Vel +
+        1,   // Key Number       -> Key +
+        10,  // Mod Wheel        -> ModWhl
+        9,   // Pitch Wheel      -> PitchWhl
+        8,   // Channel Pressure -> Pressure
+        8,   // Poly Pressure    -> Pressure
+        12, 13, 14, 15, 16, 17,   // RT Knob 1..6 -> MIDI A..F
+        48,  // LFO 1            -> LFO 1 +
+        50,  // LFO 2            -> LFO 2 +
+        39,  // Volume Env       -> VolEnv +
+        42,  // Filter Env       -> FilEnv +
+        45,  // Aux Env          -> AuxEnv +
+        55,  // Note-On Random   -> KeyRand1
+    };
+    constexpr int kCount = static_cast<int>(sizeof(kMap) / sizeof(kMap[0]));
+    if (storedIndex < 0 || storedIndex >= kCount) return 0;   // unknown -> Off, never a crash
+    return kMap[storedIndex];
+}
+
+/// The same for version 1's nineteen destinations. One entry has no counterpart: `FX Send` is not
+/// a modulation destination on this hardware at all — the send is the layer's Mix Output page —
+/// so a cord that pointed at it becomes `Off` rather than being aimed at something else.
+[[nodiscard]] inline constexpr int migrateModDestFromV1(int storedIndex)
+{
+    constexpr int kMap[] = {
+        0,   // Off               -> Off
+        3,   // Pitch             -> Pitch
+        11,  // Volume            -> AmpVol
+        12,  // Pan               -> AmpPan
+        9,   // Filter Freq       -> FiltFreq
+        10,  // Filter Res        -> FiltRes
+        15, 16, 17,   // Vol Env Attack / Decay / Release
+        19, 20, 21,   // Filt Env Attack / Decay / Release
+        24, 25, 26,   // Aux Env Attack / Decay / Release
+        28,  // LFO 1 Rate        -> LFO 1 Rate
+        29,  // LFO 2 Rate        -> LFO 2 Rate
+        6,   // Sample Start      -> SStart
+        0,   // FX Send           -> Off (no such destination; see above)
+    };
+    constexpr int kCount = static_cast<int>(sizeof(kMap) / sizeof(kMap[0]));
+    if (storedIndex < 0 || storedIndex >= kCount) return 0;
+    return kMap[storedIndex];
+}
 
 }  // namespace proteus::params

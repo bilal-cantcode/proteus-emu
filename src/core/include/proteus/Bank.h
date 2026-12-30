@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "proteus/Chunk.h"
+#include "proteus/LayerProgram.h"
 #include "proteus/SamplePool.h"
 
 namespace proteus {
@@ -113,6 +114,25 @@ public:
 
     const std::vector<Preset>& presets() const noexcept { return presets_; }
     const std::vector<Layer>& layers() const noexcept { return layers_; }
+
+    /// One compiled `LayerProgram` per entry of `layers()`, same index. Built at LOAD TIME from
+    /// the layer's `E5Ev`/`E5LF`/`E5Fl`/`E5Am`/`E5Oc`/`E5Cd` chunks, so the audio thread copies a
+    /// POD and never reads the file's own shape. Empty when the preset's parameter chunks could
+    /// not be read, in which case the engine falls back to playing the zone with its default
+    /// envelope — a bank that parses structurally but not parametrically still plays.
+    const std::vector<LayerProgram>& layerPrograms() const noexcept { return layerPrograms_; }
+
+    /// The program for `layers()[i]`, or null when there is none. Bounds-checked: the audio
+    /// thread calls this.
+    const LayerProgram* layerProgram(std::size_t i) const noexcept {
+        return i < layerPrograms_.size() ? &layerPrograms_[i] : nullptr;
+    }
+
+    /// Stored cords whose source or destination byte has no established meaning and which are
+    /// therefore not routed (see `CordMap.h`). Reported so the plugin can say how much of a bank
+    /// is not yet modulating instead of implying that flat is how it sounds.
+    std::size_t unresolvedCordCount() const noexcept { return unresolvedCords_; }
+    std::size_t routedCordCount() const noexcept { return routedCords_; }
     const std::vector<Zone>& zones() const noexcept { return zones_; }
     const SamplePool& pool() const noexcept { return pool_; }
 
@@ -160,6 +180,9 @@ private:
 
     std::vector<Preset> presets_;
     std::vector<Layer> layers_;
+    std::vector<LayerProgram> layerPrograms_;   ///< parallel to layers_
+    std::size_t unresolvedCords_{0};
+    std::size_t routedCords_{0};
     std::vector<Zone> zones_;
     std::vector<std::uint16_t> sampleIds_;  ///< sorted
     std::vector<DanglingReference> dangling_;

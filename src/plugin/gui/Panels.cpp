@@ -3,6 +3,8 @@
 #include "../FilterTypeNames.h"
 #include "../ParameterLayout.h"
 
+#include "proteus/ModMatrix.h"
+
 namespace proteus::ui {
 
 namespace t = theme;
@@ -562,13 +564,19 @@ public:
         amountAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
             s, cordParamId(part, layer, cord, "amount"), *amount);
 
-        // A cord pointing at Filter Res takes effect at note-on whatever its source does, because
-        // the hardware latches Q. The row says so rather than leaving the player to wonder why a
-        // live LFO on Q does nothing.
+        // A cord pointing at a note-on destination takes effect when the voice starts and never
+        // again, whatever its source does — Filter Res because the hardware latches Q, and Sample
+        // Start and the envelope triggers because they are events. The row says so rather than
+        // leaving the player to wonder why a live LFO on Q does nothing. `isLatchedDest` is the
+        // engine's own answer, so the UI and the matrix can never disagree about which rows these
+        // are.
         destWatch = std::make_unique<juce::ParameterAttachment>(
             *s.getParameter(cordParamId(part, layer, cord, "dest")),
             [this](float v) {
-                const bool latched = juce::roundToInt(v) == p::kModDestFilterRes;
+                const int index = juce::roundToInt(v);
+                const bool latched =
+                    index >= 0 && index < static_cast<int>(proteus::kNumModDests)
+                    && proteus::isLatchedDest(static_cast<proteus::ModDest>(index));
                 if (latched != showsLatched) { showsLatched = latched; repaint(); }
             },
             nullptr);

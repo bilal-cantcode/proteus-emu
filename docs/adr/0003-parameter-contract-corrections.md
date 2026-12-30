@@ -79,3 +79,82 @@ not wrong so much as unreachable, and it costs knob resolution for range that ne
   which keeps host automation lanes attached.
 - The freeze still stands. This ADR is the mechanism working as intended, not an exception to it:
   a change with a measurement behind it and a migration attached. The next one needs the same.
+
+---
+
+# Amendment 1 — implementing parts 1 to 3 (2026-12-29)
+
+Added when the three corrections were implemented alongside the modulation matrix. Four things:
+one correction to a figure above, one decision this ADR left to the implementation, one place where
+the implementation deliberately reads part 1 narrowly, and one contract change part 3 did not
+anticipate. `docs/13-modulation-matrix.md` carries the measurements.
+
+## A. §1's group counts are 11, 10 and 33, not 11, 9 and 33
+
+Re-measured: splitting the 54 filter type codes on their top two bits gives groups of **11, 10 and
+33**. `docs/12-preset-parameters.md` §6 already says 10 and the figure of 9 above is a slip. It
+weakens §1's own argument slightly rather than strengthening it — group 1 holds ten codes where
+two-pole plus four-pole accounts for six — and it changes nothing about the decision, which was to
+close the mapping against ground truth rather than against structure.
+
+## B. Part 1 is implemented in the preset path, not in the player's filter parameter
+
+§1 says "the parameter carries the raw code". Implemented literally, that means
+`part1_l1_filter_type` stops being a 50-name choice and becomes an integer 0..255 — which would
+take away the player's ability to select a filter by name, and give nothing back, because no code
+resolves to a model yet.
+
+So the raw code is carried where loading and round-tripping actually happen:
+`LayerProgram::filterTypeCode`, per layer, straight from `E5Fl+4` and never reinterpreted. The
+player-facing `filter_type` parameter stays a choice over the 50 names, which is their own control
+and is unaffected by preset loading. `FilterTypeCode.h` is the lookup that is allowed to answer
+"unknown", and for 53 of the 54 codes it does.
+
+**Behaviour for an unresolved code.** The first implementation forced bypass, on the reasoning that
+playing unfiltered is the conservative failure. That was wrong in practice: it took the filter away
+from half the library *and* made the player's own filter page do nothing on a loaded preset. So:
+the bypass code bypasses (settled, 51,648 layers), a code whose model is known selects it (none
+yet), and an unresolved code leaves the player's selection alone. The preset's Freq and Q apply in
+all three cases, and both of those are PROVEN.
+
+## C. Part 2: the display convention is 0..127 and it rounds
+
+§2 said the hardware integer is "shown in the UI as a *display* convention". Implemented as
+`params::envRateDisplay` / `envRateFromDisplay`, which round. Storage does not: the parameter is a
+float in [0,1], which is what the record holds.
+
+Re-measuring §2's table over the same 282,758 non-zero stage rates gives 46.6% on the 1/127 grid
+and 68.0% on the 1/254 grid, against this document's 41.8% and 63.2%. The difference is the
+tolerance each measurement used for "on the grid"; the conclusion is identical and is what the
+decision rests on. Both are recorded in `docs/13-modulation-matrix.md` §1.8 rather than one being
+quietly replaced.
+
+## D. A fourth change: the cord source and destination choice lists
+
+Not anticipated by part 3, and it is a breaking change to a frozen contract, so it is recorded here
+under the same rule.
+
+The contract's `kModSources` and `kModDests` were nineteen generic entries each, with invented names
+("RT Knob 1".."RT Knob 6", "FX Send"), marked "append-only, incomplete". They are now the manual's
+complete lists — 77 sources and 65 destinations — transcribed from the Edit-menu PatchCord pages and
+in the same order as `proteus::ModSource` and `proteus::ModDest`, so that a choice index **is** the
+enumerator.
+
+**Replaced rather than appended, which the append-only rule otherwise forbids.** Appending would
+have left the invented entries selectable forever, at indices that match nothing in the engine, with
+the hardware's own sources starting at index 19. The entries were not merely incomplete; six of the
+nineteen name controls the hardware does not have, and `FX Send` is not a modulation destination at
+all — the send is the layer's Mix Output page. Nothing has shipped and there are no saved sessions,
+so this is the same "last cheap moment" argument the three corrections above rest on.
+
+A version 1 cord selection is translated by name, not by index: `migrateModSourceFromV1` and
+`migrateModDestFromV1`, with the two entries that are not one-to-one resolved towards the hardware
+(both pressure sources become the manual's single `Pressure`; a cord that pointed at `FX Send`
+becomes `Off`). `kStateVersion` is 2, as part 2 and part 3 already required.
+
+## E. What still needs ground truth
+
+Unchanged, and now with a work list attached. The filter type mapping (§1) and the patchcord source
+and destination numbering are both open, both need a unit or Proteus VX, and
+`docs/13-modulation-matrix.md` §4 gives the procedure and the priority order for each. The 54-code
+filter census in `FilterTypeCode.cpp` is sorted commonest-first for the same reason.

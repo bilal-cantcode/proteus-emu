@@ -1,0 +1,126 @@
+// LayerProgram.h — one layer's parameters, compiled once at load into the form a voice copies.
+//
+// WHY A SEPARATE STRUCT RATHER THAN READING LayerParams ON THE AUDIO THREAD.
+// `LayerParams` is the file's shape: normalised rates, percentages, raw cord bytes, 36 slots,
+// three six-stage envelope records. Turning that into what a voice needs costs a `pow()` per
+// envelope stage (eighteen per layer), a cord-map lookup per cord and a clamp per field. None of
+// that may happen on the audio thread (docs/11), and none of it has to: a layer's parameters do
+// not change while it is sounding. So `compileLayerProgram` runs on the loader thread and the
+// audio thread copies a POD, exactly as it already copies a `SampleRef`.
+//
+// LIFETIME is the Bank's, like `SampleRef`. A voice holds `const LayerProgram*` into the bank it
+// started from, and `VoiceEngine`'s existing retire-don't-free handshake already covers that: the
+// caller keeps the outgoing Bank alive until no voice can still reference it.
+//
+// Real-time contract: trivially copyable, no pointers out except into the bank, nothing to free.
+#pragma once
+
+#include <cstdint>
+
+#include "proteus/Envelope.h"
+#include "proteus/Lfo.h"
+#include "proteus/ModMatrix.h"
+
+namespace proteus {
+
+struct LayerParams;  // PresetParams.h
+
+/// Envelope slots, in the order `PresetParams` proves they are stored.
+enum class ProgramEnv : int { Volume = 0, Filter = 1, Auxiliary = 2, Count = 3 };
+
+struct LayerProgram {
+    // --- the three six-stage envelopes ------------------------------------------------------
+    // Indexed by ProgramEnv. The volume envelope drives the DCA; the other two exist only as
+    // modulation sources and their levels may be negative, which is how a filter envelope sweeps
+    // downwards.
+    EnvShape env[static_cast<int>(ProgramEnv::Count)]{};
+
+    /// True when the envelope's Attack and Decay stages repeat while the key is held (the
+    /// record's Envelope Repeat flag). Never set on the volume envelope in the corpus.
+    bool envRepeat[static_cast<int>(ProgramEnv::Count)]{};
+
+    // --- the two LFOs -------------------------------------------------------------------------
+    LfoSettings lfo[2]{};
+
+    // --- the filter ---------------------------------------------------------------------------
+    /// THE RAW STORED CODE, carried unchanged (ADR 0003 part 1). `filterTypeForCode` resolves a
+    /// name and is allowed to answer "unknown"; `modelIndex` is 0 for every code but bypass, so a
+    /// layer currently plays unfiltered unless the player selects a filter themselves. Carrying
+    /// the code rather than an index is what makes a preset round-trip losslessly today and what
+    /// makes closing the mapping a one-table change tomorrow.
+    std::uint8_t filterTypeCode{127};
+    float        filterFreq01{1.0f};
+    /// Latched into the voice filter at note-on and never moved. See ModMatrix.h.
+    float        filterQ01{0.0f};
+
+    // --- the amplifier ------------------------------------------------------------------------
+    float       volumeDb{0.0f};   ///< [-96, +10], the manual's range to the decibel
+    std::int8_t pan{0};           ///< [-64, +63], negative is left
+
+    // --- pitch ----------------------------------------------------------------------------------
+    std::int8_t transposeSemis{0};    ///< shifts the keyboard assignment; does not resample
+    std::int8_t coarseTuneSemis{0};   ///< resamples
+    float       fineTuneCents{0.0f};
+    float       pitchBendSemis{2.0f}; ///< -1 means "Master", i.e. defer to the global setting
+
+    // --- modulation ------------------------------------------------------------------------------
+    LayerCords cords{};
+
+    /// True when at least one of this layer's cords reaches Amp Volume.
+    ///
+    /// WHY THE ENGINE NEEDS TO KNOW. Velocity reaching the amplifier is a CORD on this hardware,
+    /// not a permanent routing — the manual names only three permanent ones (volume envelope to
+    /// amplifier, pitch wheel to pitch, key to pitch) and velocity is not among them. The engine
+    /// has always scaled a new voice's gain by `velocity / 127` as a stand-in for that cord. Now
+    /// that the cord itself plays, applying both would square the velocity term and a mezzo-forte
+    /// note would come out at 62% of where it belongs.
+    ///
+    /// So: a layer that routes its own Amp Volume gets velocity through the matrix and the engine
+    /// contributes headroom only; a layer that does not keeps the stand-in, which is what makes a
+    /// bank whose cords did not resolve still respond to how hard the player hits the keys.
+    bool modulatesAmpVolume{false};
+
+    /// False when the layer carries no usable amplitude envelope, in which case the voice uses
+    /// the engine's fallback envelope instead of this one.
+    ///
+    /// WHY THIS IS NOT PARANOIA. `EnvelopeParams` default-constructs with every stage level at
+    /// zero, which is the correct neutral for a parser but is a SILENT voice for a player: the
+    /// amplitude envelope never leaves zero, so the note takes a voice, runs, retires and makes
+    /// no sound. A layer whose `E5Ev` chunk is missing or unreadable would therefore play
+    /// silence, and silence is indistinguishable from a broken load.
+    ///
+    /// Measured: **0 of the 104,329 layers in the corpus** have an all-zero-level volume
+    /// envelope, and 0 are missing the record. So an all-zero volume envelope never means "this
+    /// preset is silent"; it only ever means "this layer's envelope did not read", and falling
+    /// back is the right answer rather than a guess.
+    bool hasVolumeEnvelope{false};
+
+    /// False for a default-constructed program. A voice given one of these behaves exactly as a
+    /// voice with no program at all, which is what keeps an unparsed bank playable.
+    bool valid{false};
+
+    // --- what the compile had to correct, for the inspector and the gate report ----------------
+    /// The volume envelope's final release level was not zero and has been forced to zero.
+    ///
+    /// THIS IS A STUCK-NOTE GUARD, NOT TIDINESS. An amplitude envelope that never reaches zero
+    /// never finishes, so its voice never retires and the pool leaks one voice per note until the
+    /// instrument goes silent. `docs/11-live-performance.md` grades a stuck note with a crash.
+    /// Measured: **20 of the 104,329 layers in the corpus** store a non-zero Release 2 level on
+    /// the volume envelope, fourteen of them at a full 100%. Rare, real, and fatal if trusted.
+    bool clampedVolumeRelease{false};
+    /// Stage levels outside [-100, +100] that were clamped. The parser clamps too; this counts
+    /// what still arrived out of range.
+    std::uint8_t clampedLevels{0};
+};
+
+/// Compiles one layer. Never fails: every field has a playable default and anything unreadable
+/// leaves that default in place, because "a preset that is odd in one corner must still play on
+/// stage" is the same rule the parser follows.
+void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept;
+
+/// The envelope-stage rate curve, continuous. `envTimeFromRate` takes the panel's 0..127 integer;
+/// this takes the normalised rate the record actually stores, which ADR 0003 part 2 showed no
+/// integer range can hold. Same curve, not quantised.
+[[nodiscard]] float envTimeFromRate01(float rate01) noexcept;
+
+}  // namespace proteus
