@@ -100,6 +100,17 @@ PatternBrowser::PatternBrowser(ProteusEmuProcessor& proc) : processor(proc)
     summary.setJustificationType(juce::Justification::centredLeft);
     addAndMakeVisible(summary);
 
+    // Selecting a pattern here replaces the preset's own. This puts it back without making the
+    // player reselect the patch, which is the only other way back.
+    stockButton.setTooltip("Load this preset's own arp pattern and settings again, discarding "
+                           "the pattern picked here.");
+    stockButton.onClick = [this] {
+        processor.reapplyStockArp();
+        applyFilters();   // redraws the summary, which names the pattern now in play
+    };
+    stockButton.setEnabled(false);
+    addAndMakeVisible(stockButton);
+
     refreshIndex();
 }
 
@@ -199,6 +210,12 @@ void PatternBrowser::applyFilters()
                   + juce::String(static_cast<int>(stock.settings.pattern))
                   + ", not in this folder";
         summary.setText(text, juce::dontSendNotification);
+    }
+
+    // Only offer it when there is something to go back to.
+    {
+        const auto stock = processor.getStockArp();
+        stockButton.setEnabled(stock.patternLoaded);
     }
 
     list.updateContent();
@@ -338,7 +355,12 @@ void PatternBrowser::resized()
         placeFacet(romLabel, romFacet, bottom.removeFromLeft(cellW * 2 + gap));
     }
 
-    summary.setBounds(r.removeFromBottom(labelH));
+    {
+        auto footer = r.removeFromBottom(labelH);
+        stockButton.setBounds(footer.removeFromRight(juce::jmax(72, footer.getWidth() / 4)));
+        footer.removeFromRight(gap);
+        summary.setBounds(footer);
+    }
     r.removeFromBottom(gap);
     list.setBounds(r);
 }
