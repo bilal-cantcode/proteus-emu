@@ -225,6 +225,11 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      # The gate decides what counts as verified in this repository, so its own logic is tested,
+      # and the tests run here rather than nowhere. Nine cases, no network, under a second.
+      - name: The gate's own tests
+        shell: bash
+        run: ./scripts/ci/test-check-jobs.sh
       - name: Configure (core only, for the Release flags)
         run: cmake -B build -DPROTEUS_BUILD_PLUGIN=OFF -DCMAKE_BUILD_TYPE=Release
       - name: Audit
@@ -267,30 +272,17 @@ jobs:
     if: always()
     needs: [harness, audit]
     runs-on: ubuntu-22.04
+    # Reading the run's own jobs is what lets this tell "GitHub never gave us a machine" apart
+    # from "this platform's label does not resolve". `needs.<job>.result` reports both as
+    # `cancelled` and cannot distinguish them.
+    permissions:
+      actions: read
     steps:
+      - uses: actions/checkout@v4
       - name: Check every job's result
         env:
-          HARNESS_RESULT: ${{ needs.harness.result }}
-          AUDIT_RESULT: ${{ needs.audit.result }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -u
-          status=0
-          for pair in "harness:$HARNESS_RESULT" "audit:$AUDIT_RESULT"; do
-            job="${pair%%:*}"; result="${pair#*:}"
-            case "$result" in
-              success) echo "ok       $job: success" ;;
-              skipped|cancelled)
-                echo "FAIL     $job: '$result' — this job never ran. That is not a pass."
-                status=1 ;;
-              *) echo "FAIL     $job: '$result'"; status=1 ;;
-            esac
-          done
-          {
-            echo "### Host-harness gate"
-            echo
-            echo "| job | result |"
-            echo "| --- | --- |"
-            echo "| harness | \`$HARNESS_RESULT\` |"
-            echo "| audit | \`$AUDIT_RESULT\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit "$status"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
+            > jobs.json
+          ./scripts/ci/check-jobs.sh jobs.json "${GITHUB_EVENT_NAME}"

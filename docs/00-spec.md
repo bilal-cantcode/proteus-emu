@@ -57,9 +57,15 @@ Native JUCE vector drawing. No WebView.
 - Proteus 2000 operation manual (SysEx appendix) ✅
 
 ## Open questions
-1. **Sample audio for the ROMs that matter.** We have presets for XL-7, Techno, Mo'Phatt,
-   Composer et al, but not their waveform data. A preset is a set of pointers into a ROM;
-   without that ROM's `.exb` + `SamplePool` it plays silence. This is the #1 blocker.
+1. ~~**Sample audio for the ROMs that matter.**~~ **SOLVED, and this line was stale for a
+   while.** `banks/exb/` holds **17 ROMs, 656 MB**, one `.exb` each: AstroTones, Beat Garden,
+   Mo'Phatt, Orbit 8080, Orbit-3, PROcussion, PX-7, Planet Earth, Planet Phatt, Proteus 3,
+   Proteus X Composer, SP-1200, Synth Mania, Techno Synth Construction Yard, Vintage Keys,
+   Vintage Pro and Xtreme Lead-1. `tests/golden/bank-census.json` shows
+   `declaredSamples == resolvedSamples` for **all 17**, with no dangling pointers, and the
+   corpus tests pass 1,582,515 assertions against them. Nothing here plays silence for want of
+   waveform data. The real blocker is the one in `docs/12` §4 and `docs/07`: a reference render
+   to settle the envelope rate ladder and the filter Freq axis.
 2. ~~Riffs absent~~ — resolved. Riffs are unmodifiable demo phrases for the Audition
    button, not sequencer patterns; the arps are the editable patterns and we have all of them.
    See `04-sysex-format.md`.

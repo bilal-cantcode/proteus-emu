@@ -167,7 +167,10 @@ private:
 
     /// The envelope rates last pushed into the engine, so the shape is rebuilt only when a value
     /// moves. Audio thread only.
-    std::array<int, 5> lastEnvRates{ { -1, -1, -1, -1, -1 } };
+    /// The last AHDSR values latched, so the shape is only rebuilt when one moves. Four
+    /// normalised rates plus sustain, which is a level in 0..127 -- floats, because ADR 0003
+    /// made the rates `Type::Float` and an int here silently truncated them.
+    std::array<float, 5> lastEnvRates{ { -1.0f, -1.0f, -1.0f, -1.0f, -1.0f } };
 
     /// The filter-type choice index last pushed into the engine, so a type that has not moved
     /// does not walk all 16 voice groups on every block. Audio thread only. -1 forces the first

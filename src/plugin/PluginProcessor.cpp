@@ -50,6 +50,8 @@
 #include <cstdlib>
 #include <utility>
 
+#include "proteus/LayerProgram.h"   // envTimeFromRate01
+
 #include "ParameterLayout.h"
 #include "PluginEditor.h"
 #include "gui/Widgets.h"
@@ -249,7 +251,7 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     // behind at the old rate.
     engine.allNotesOff();
     for (auto& part : sounding) part.fill(kNotSounding);
-    lastEnvRates.fill(-1);   // forces the envelope to be rebuilt on the first block
+    lastEnvRates.fill(-1.0f);   // forces the envelope to be rebuilt on the first block
     lastFilterType = -1;     // ...and the filter type to be pushed again at the new rate
 
     // The second channel a mono host does not give us. Sized here, on the message thread, and
@@ -330,24 +332,32 @@ void ProteusEmuProcessor::latchParameters() noexcept
         engine.setPart(part, ps);
     }
 
-    // Rebuilt only when a rate actually moves: `envTimeFromRate` is a pow() per stage, and there
-    // is no reason to pay for five of them on every block of a set that never touches them.
-    const std::array<int, 5> rates{ { readInt(engineParams.volAttack, 0),
-                                      readInt(engineParams.volHold, 0),
-                                      readInt(engineParams.volDecay, 64),
-                                      readInt(engineParams.volSustain, 127),
-                                      readInt(engineParams.volRelease, 32) } };
+    // Rebuilt only when a rate actually moves: `envTimeFromRate01` is a pow() per stage, and there
+    // is no reason to pay for four of them on every block of a set that never touches them.
+    //
+    // THESE FOUR RATES ARE NORMALISED FLOATS, NOT INTEGERS. ADR 0003 moved `volenv`
+    // attack/hold/decay/release to `Type::Float` 0..1 because no integer range holds 36.8% of the
+    // factory rates (`ParameterIds.h`, and `docs/adr/0003`). Reading them with `readInt` -- which
+    // is `std::lround` -- collapsed every one of them to 0 or 1 out of an effective 0..127, so the
+    // stock envelope had a zero-second release: every note ended on a hard edge and clicked. The
+    // 0..1 overload has existed in `LayerProgram.h` the whole time and is pinned by
+    // `test_mod_matrix.cpp` against the integer table at rate 64. Sustain is the exception: it is
+    // a LEVEL and `Type::Int` 0..127, so it still reads as an integer, below.
+    const std::array<float, 5> rates{ { readFloat(engineParams.volAttack, 0.0f),
+                                       readFloat(engineParams.volHold, 0.0f),
+                                       readFloat(engineParams.volDecay, 0.503937f),
+                                       static_cast<float>(readInt(engineParams.volSustain, 127)),
+                                       readFloat(engineParams.volRelease, 0.251969f) } };
     if (rates != lastEnvRates) {
         lastEnvRates = rates;
-        // Sustain is a LEVEL in the hardware's 0-127 space, not a rate; the other four are rate
-        // indices and go through the manual's rate table. Safe to write here and nowhere else:
-        // the engine reads this shape in noteOn(), on this same thread, so the write below is
-        // ordered against every read of it. Writing it from the message thread would be a race,
-        // which is what `setDefaultEnvelope`'s own comment warns about.
+        // Safe to write here and nowhere else: the engine reads this shape in noteOn(), on this
+        // same thread, so the write below is ordered against every read of it. Writing it from the
+        // message thread would be a race, which is what `setDefaultEnvelope`'s own comment warns
+        // about.
         engine.setDefaultEnvelope(proteus::EnvShape::ahdsr(
-            proteus::envTimeFromRate(rates[0]), proteus::envTimeFromRate(rates[1]),
-            proteus::envTimeFromRate(rates[2]), static_cast<float>(rates[3]) / 127.0f,
-            proteus::envTimeFromRate(rates[4])));
+            proteus::envTimeFromRate01(rates[0]), proteus::envTimeFromRate01(rates[1]),
+            proteus::envTimeFromRate01(rates[2]), rates[3] / 127.0f,
+            proteus::envTimeFromRate01(rates[4])));
     }
 
     // --- the filter -------------------------------------------------------------------------
@@ -622,13 +632,15 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
 double ProteusEmuProcessor::getTailLengthSeconds() const
 {
-    const int rate = engineParams.volRelease != nullptr
-                         ? static_cast<int>(std::lround(
-                               engineParams.volRelease->load(std::memory_order_relaxed)))
-                         : 32;
+    // Normalised 0..1, not a 0..127 index -- see the note on the rate reads in latchParameters.
+    // Rounding it to an int reported a tail of zero for every release below half, which is most
+    // of them.
+    const float rate01 = engineParams.volRelease != nullptr
+                             ? engineParams.volRelease->load(std::memory_order_relaxed)
+                             : 0.251969f;
     // The release time plus a margin, floored at the 0.25 s the previous wiring reported. A host
     // that trusts a shorter figure would cut the tail of a long release off.
-    return juce::jmax(0.25, static_cast<double>(proteus::envTimeFromRate(rate)) + 0.05);
+    return juce::jmax(0.25, static_cast<double>(proteus::envTimeFromRate01(rate01)) + 0.05);
 }
 
 juce::AudioProcessorEditor* ProteusEmuProcessor::createEditor()

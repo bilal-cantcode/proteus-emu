@@ -193,6 +193,63 @@ place where the preset data genuinely does not answer the question, and it needs
 reference render or a hardware measurement. Do not invent it: a wrong envelope curve is
 audible on every single note.
 
+#### Three official sources checked, none of them has a table
+
+Searched end to end, 2026-12-30:
+
+| Source | Pages | What it says about rate units |
+|---|---|---|
+| Proteus 2000 Operation Manual rev D | 210 | Endpoints only: *"Defines the Volume Envelope rates from 0 to 127 (approximately 1 ms to 160 seconds)"*, repeated verbatim for the Filter Envelope. No table. |
+| XL-7 Operation Manual rev F | 364 | The same two sentences, same wording. No table. |
+| Proteus Family MIDI SysEx Specification v2.2 | — | Every rate parameter — `LAYER_VENV_ATK1_RATE` id 1794, `…DCY1…` 1796, `…RLS1…` 1798, and the Filter and Aux equivalents from id 1807 and 1820 — is listed as `min = 0; max = 127` with **no unit at all**, in tables that give `%`, `ms` and `dB` freely elsewhere. |
+
+The only numeric table anywhere near the envelope pages is the 25-entry *tempo-based* note
+division list (8/1 down to 1/32), which is a note value, not a time. The grep that looks like
+it should find a rate table — any line carrying two or more `ms`/`sec` figures — returns
+nothing in either manual.
+
+So the curve is not recoverable from documentation, and `docs/02-dsp-spec.md`'s former claim
+that "rate tables come from the manual" was simply wrong. That line is what let a placeholder
+curve into `envTimeFromRate` / `envTimeFromRate01` looking like a decoded fact.
+
+#### The placeholder curve is measurably wrong
+
+The placeholder is geometric between the two endpoints: `t = 0.001 × 160000^(rate/127)`.
+Inverting it over every compiled layer program and bucketing by panel value shows why that
+cannot be the hardware's curve. Of the **non-zero** volume-envelope release stages:
+
+| Bank | Non-zero R1 stages | Under 44 ms | Under 93 ms |
+|---|---|---|---|
+| Xtreme Lead-1 | 660 | 619 (93.8%) | 638 (96.7%) |
+| Planet Earth | 1,281 | 1,034 (80.7%) | 1,125 (87.8%) |
+| Vintage Pro | 1,188 | 1,144 (96.3%) | 1,188 (**100%**) |
+
+Vintage Pro is pianos, strings, brass and organs. A curve under which every single one of its
+1,188 programmed releases finishes inside 93 ms is not the curve E-MU shipped — that is a
+click on note-off, on every preset, across the whole library. The factory data clusters at
+panel 8–70, and the placeholder spends almost all of its useful travel above 70: it puts
+panel 48 at 93 ms and only reaches 0.42 s at panel 64.
+
+Whatever the true curve is, this is the constraint it has to satisfy: **the panel 8–70 band
+has to land roughly in 10 ms – 3 s**, because that is where the factory library lives.
+
+#### Two leads for recovering it
+
+1. **Tempo-based envelopes in the corpus.** 1,091 of the 312,987 `E5Ev` records are mode 2.
+   In that mode the hardware displays note divisions, and the tempo table has exactly 25
+   entries — so if `rate01` on those records encodes a division index, the pairs give a real
+   rate-to-index ladder, which is how the LFO rate curve in §5 was recovered (max error
+   0.00063 Hz from 72 pairs). Not yet checked.
+2. **A reference render.** `tests/reference/` is still empty. Measuring one layer's release at
+   a handful of known panel values — hardware, or Proteus VX, which wrote these `.exb` files
+   and therefore knows the mapping — fixes the curve directly. Proteus VX is not installed on
+   this machine.
+
+Note also, from the SysEx spec: `LAYER_VOL_ENV_MODE` is `min = 0; max = 2` with **0 = factory**,
+1 = abs time-based, 2 = tempo-based. That confirms as documented what `PresetParams.h` had only
+inferred from the manual's three modes — and the absence of mode 0 from all 312,987 `.exb`
+records confirms that a Proteus X conversion resolves "factory" into explicit stage values.
+
 ---
 
 ## 5. LFOs — `E5LF`, two per layer
