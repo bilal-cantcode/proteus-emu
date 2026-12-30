@@ -722,3 +722,91 @@ In the order they are worth doing.
 And standing above all of it: **step 4 of the seven, the reference render.** The filter codes, the
 Freq axis, the envelope curve and the level structure are four unknowns that one afternoon with a
 real machine would collapse into measurements.
+
+## L. The preset sweep, and what it found
+
+`proteus_hostrig sweep`, with `PROTEUS_RIG_BANK` pointing at a folder holding `exb/`. **7,331
+presets across 17 ROMs, seven keys each, in 81 seconds.** Per-preset results land in
+`preset-sweep.csv` beside the build.
+
+Seven keys (C2–C6 plus two drum-map keys), not one, because a kit maps one sample per key and a
+bass maps only the bottom octave — judging either on middle C alone reports it silent when it is
+merely empty there. A preset counts as silent only when every key tried is. The stuck-note pass
+deliberately does **not** send a panic first: a panic hides a held note rather than revealing it.
+
+Master volume sits at its default, not `bringUp`'s maximum, so these are the levels a player
+hears.
+
+### First run
+
+```
+silent                     54    0.7%
+clipping                2,423   33.1%
+non-finite                  0
+still sounding at 3.2 s    67    0.9%
+mean peak               1.069          <- the AVERAGE preset is over full scale
+loudest                13.557          Vintage Keys "drm:Poly 2/3", +22.6 dB over
+```
+
+Clipping by ROM — it is most of the library, not a handful of presets:
+
+```
+Orbit 8080     253/256   98.8%      SP-1200        334/346   96.5%
+Vintage Keys   250/253   98.8%      Planet Phatt   195/203   96.1%
+Proteus 3      124/128   96.9%      Synth Mania    240/254   94.5%
+PROcussion     165/181   91.2%      Beat Garden    287/528   54.4%
+```
+
+The check PASSES today: only a non-finite sample fails it. Clipping is a known open bug and a
+check that goes red on every run is one everyone learns to ignore. When levels are fixed, that
+33% becomes the threshold.
+
+### L.1 The five envelope knobs have never done anything to a patch
+
+**Verified, not inferred: all 104,329 layer programs in all 17 ROMs have
+`hasVolumeEnvelope == true`.** `Voice.cpp:310` selects the program's own envelope whenever it has
+one and the engine's `defaultEnv_` otherwise — so the fallback is never reached for any preset in
+any bank. `Vol Attack`, `Vol Hold`, `Vol Decay`, `Vol Sustain` and `Vol Release` drive only that
+fallback.
+
+Filter Type, Freq and Q are the opposite: 98.9% of filter codes do not resolve, so the engine's
+value stands and those three knobs do reach a loaded preset — globally, across every voice.
+
+### L.2 Level varies 380x by category, and in the wrong direction
+
+Median peak per category, categories with 40+ presets:
+
+```
+led (leads)        3.454          Electric Piano     0.064
+Orchestra Hit      1.977          Percussion         0.054
+Uncategorised      1.517          Combination        0.038
+Bass               1.271          Wind               0.037
+Kit                1.262          Tuned Percussion   0.023
+Synth              1.222          Plucked Strings    0.009
+```
+
+The split is not random: the quiet categories are the **acoustic, sampled** ones and the loud ones
+are **synth** material. That is the fingerprint of §I.2 — the filter near-muting layers whose code
+we could not resolve. On the hardware a player does not reach for the volume knob moving between a
+Rhodes and a lead.
+
+**And this is the open question.** The rule in §I.2 was changed so Freq and Q are no longer applied
+to an unresolved layer, and the measured levels did not move at all. Until that is understood,
+nothing downstream of it can be fixed with confidence. It is the next thing.
+
+### L.3 Fifty-four presets make no sound on any key
+
+Some are not presets: `v1.0`, `E-MU Systems 2005`, and AstroTones' `(C) 2005` /
+`Keith R. Crosley` / `krc@gehenna.com` are strings stored in preset slots. The rest are real and
+silent: `Doppler FX 1`–`4`, `prc:Finger snap`, `prc:Vintage Metal`, `sfx:Huh of Jon`,
+`syn:Ting Shells`, `sfx:GardenChimes`. Several appear in two ROMs under both names, which suggests
+one shared cause rather than six.
+
+### L.4 Sixty-seven presets ring on 3.2 seconds after key-up
+
+`key:Faithfull EP`, `key:VirtualWurli`, `arp:Squareorama`, `kit:Overloaded 2`, `sfx:a cold wind`,
+`bts:Indonese` and others. `docs/11-live-performance.md` grades a stuck note as severely as a
+crash, because on stage neither can be undone. Whether these are genuinely stuck or merely have
+releases longer than the window is not yet established — the sweep measures 3.2 s and the rate
+ladder reaches 160 s, so a very long release would look identical. Distinguishing the two is part
+of fixing it.
