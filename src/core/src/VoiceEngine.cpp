@@ -263,6 +263,7 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
         const Bank::Layer& layer = layers[sel->firstLayer + li];
         if (layer.firstZone + layer.zoneCount > zones.size()) continue;
 
+
         for (std::uint32_t zi = 0; zi < layer.zoneCount && started < kMaxZonesPerNote; ++zi) {
             const Bank::Zone& zone = zones[layer.firstZone + zi];
             if (!zone.keys.contains(note) || !zone.velocity.contains(velocity)) continue;

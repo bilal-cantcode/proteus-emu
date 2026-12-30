@@ -167,6 +167,15 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
     out.filterFreq01   = clampf(in.filter.frequency01, 0.0f, 1.0f);
     out.filterQ01      = clampf(in.filter.q01, 0.0f, 1.0f);
 
+    out.keyLow  = in.keyWindow.low;
+    out.keyHigh = in.keyWindow.high;
+    out.velLow  = in.velocityWindow.low;
+    out.velHigh = in.velocityWindow.high;
+    // A window read as low > high would silence the layer for ever; treat it as wide open, since
+    // "this layer never sounds" is the one answer that cannot be recovered from by ear.
+    if (out.keyLow > out.keyHigh) { out.keyLow = 0; out.keyHigh = 127; }
+    if (out.velLow > out.velHigh) { out.velLow = 0; out.velHigh = 127; }
+
     out.volumeDb = clampf(in.amp.volumeDb, -96.0f, 10.0f);
     out.pan      = in.amp.pan;
 

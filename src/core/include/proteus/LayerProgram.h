@@ -56,6 +56,28 @@ struct LayerProgram {
     /// layer currently plays unfiltered unless the player selects a filter themselves. Carrying
     /// the code rather than an index is what makes a preset round-trip losslessly today and what
     /// makes closing the mapping a one-table change tomorrow.
+    // --- the layer's own windows ---------------------------------------------------------------
+    /// THE KEY AND VELOCITY RANGES THE LAYER SOUNDS IN. `PresetParams` has read these since the
+    /// parser was written -- all three are marked PROVEN -- and the engine applied NONE of them:
+    /// it gated on the ZONE's key and velocity only, which is a different, narrower thing. A
+    /// preset's layers are therefore all sounding at once, whatever they were programmed to do.
+    ///
+    /// That is audible and was reported as such: `TSCY` preset 293 "Dokter SH101", filed under
+    /// Bass, has two layers of SH-101 bass and a THIRD layer of 41 one-key zones -- a drum map.
+    /// With no layer window applied, playing the bass triggers the drums too, which is what
+    /// "it's hitting drum sounds but I've not selected drums" is.
+    ///
+    /// NOT APPLIED, AND NOT YET TRUSTWORTHY. Carried so the decode can be checked, and gating on
+    /// it was written and REVERTED: for TSCY preset 293 these come out as keys 0..0 on the two
+    /// bass layers -- which would silence them -- and keys 141..194 on the drum layer, which is
+    /// not a key range at all since keys stop at 127. So `decodeWindow`'s field offsets, or the
+    /// assignment of the three `ETW` slots to key/velocity/real-time, is wrong somewhere. The
+    /// finding stands: layer windows ARE parsed and the engine applies none of them. The decode
+    /// has to be settled against the `.syx` before anything gates on it, because the failure mode
+    /// of getting it wrong is a silent library.
+    std::uint8_t keyLow{0}, keyHigh{127};
+    std::uint8_t velLow{0}, velHigh{127};
+
     std::uint8_t filterTypeCode{127};
     float        filterFreq01{1.0f};
     /// Latched into the voice filter at note-on and never moved. See ModMatrix.h.
