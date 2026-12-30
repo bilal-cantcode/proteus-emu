@@ -140,3 +140,71 @@ underneath it was not ready".
   many, with class 8 the likely culprit (three codes where VOW has two non-12-pole members).
 - Nothing above resolves the 33 twelve-pole codes individually, which is where most of the
   *types* are even though the eight above cover most of the *layers*.
+
+---
+
+## How much of the library the codes actually cover
+
+Measured over all 104,329 layers, from `kCensus` in `FilterTypeCode.cpp`. This is the number
+that should decide how much more work the filter codes deserve, and it had not been written
+down before.
+
+| what | layers | share | running |
+|---|---|---|---|
+| **bypass** (code 127) — no filter at all | 51,648 | 49.5% | 49.5% |
+| **low-pass** (codes 0, 1, 2) | 42,940 | 41.2% | **90.7%** |
+| **band-pass** (codes 16, 17, 18) | 2,092 | 2.0% | 92.7% |
+| **high-pass** (codes 8, 9) | 1,411 | 1.4% | **94.0%** |
+| everything else — 45 distinct codes | 6,238 | 6.0% | 100% |
+| *of which the 33 twelve-pole filters (131–163)* | *2,872* | *2.8%* | |
+
+**Half the library is bypass and almost all the rest is a plain low-pass filter.** Nine codes
+cover 94% of every layer in all seventeen banks, and all nine already have frames: models 1–3,
+9–10 and 11–13 are implemented.
+
+So "the remaining 34 filter types" is **6% of the library**, and 2.8% of it is the twelve-pole
+tail. That item is no longer gated on a measurement and waiting — it is **dropped**. The work
+that matters is the Freq axis plus eight rows of `kKnownNames`, which is a far smaller job than
+the roadmap implied, and nothing downstream of it needs the other 34.
+
+### Why "assign the closest matching filter" cannot be done yet
+
+The obvious way to cover that 6% is to give an unresolved code the nearest implemented member of
+its own class — a different EQ+ rather than no filter at all. The structure looks like it
+supports that, since `(class << 3) | index` predicts which codes are absent and every prediction
+holds. **It does not support it, because the class blocks do not line up with this table.**
+
+```
+class block   codes      present in the corpus   layers
+     0        0 –  7     0, 1, 2                 42,940
+     1        8 – 15     8, 9                     1,411
+     2       16 – 23     16, 17, 18               2,092
+     3       24 – 31     (none)                       0
+     4       32 – 39     32, 33, 34               1,335
+     5       40 – 47     (none)                       0
+     8       64 – 71     64, 65, 66               1,359
+     9       72 – 79     72                         361
+    10       80 – 87     80, 81                     299
+    12       96 –103     96, 97                       6
+    13      104 –111     104                          6
+```
+
+`FilterClass` puts EQ+ at index 3 with three non-twelve-pole members and EQ− at index 4 with
+none. The corpus has **nothing** in block 3 and **three populated codes** in block 4. That is
+backwards, so either the hardware's class order differs from this table's or the class index is
+shifted by one somewhere after BPF — and until that is settled, blocks 8, 9, 10, 12 and 13
+(2,031 layers between them) cannot be named at all.
+
+Substituting "the closest filter" on top of an unresolved class means substituting the wrong
+family: a band-pass where a vowel filter belongs. That is the same failure this document already
+warns about one section above — *a filter that is one row out is heard as "the emulation is off",
+not seen as a bug* — reached from a different direction. The idea is sound and worth keeping for
+the 6%; it needs the class order settled first, which is the same Proteus VX session as the Freq
+axis.
+
+### And all of it sits behind the Freq axis
+
+Whatever filter a code selects, exact or substituted, it goes nearly silent on a layer whose
+stored `frequency01` is low — the median for code 0 is **0.000** and 86.9% of its 23,160 layers
+are under 0.25, because that field is the morph position and not a cutoff. Fixing what Freq means
+comes first and is not optional for any version of this work.
