@@ -39,6 +39,16 @@ class Bank;
 /// The label shown for a category whose presets carry none.
 inline constexpr const char* kUncategorised = "Uncategorised";
 
+/// One ROM that can be loaded: an `.exb` found under the banks folder. Listing these is what
+/// makes the picker a MACHINE picker rather than a preset picker -- `banks/exb/` holds seventeen
+/// of them and the plugin loads exactly one at a time, so without this the tree can only ever
+/// show whichever one a folder walk happened to pick first. It picked AstroTones: eight presets,
+/// three of which are the bank author's copyright line.
+struct RomEntry {
+    std::string name;  ///< the ROM's own name, from the folder or the .exb stem
+    std::string path;  ///< absolute path to the .exb
+};
+
 struct PresetTree {
     struct Entry {
         std::string   name;    ///< the preset's own name, as the ROM spells it

@@ -83,6 +83,8 @@ private:
     /// Bank name plus preset count: enough to tell one load from another without rebuilding the
     /// tree on every timer tick.
     juce::String loadedTreeStamp;
+    /// Loaded ROM plus how many were found: enough to notice a scan or a switch.
+    juce::String loadedRomStamp;
     juce::ComboBox partSelector;
     juce::Label patternName, statusLine, voiceReadout;
     LevelMeter meter;

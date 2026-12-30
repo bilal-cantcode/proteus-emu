@@ -103,6 +103,13 @@ public:
     /// presets is a tree worth building once. Empty until a bank is loaded.
     [[nodiscard]] proteus::PresetTree getPresetTree() const;
 
+    /// Every ROM under the banks folder that could be loaded, and which one is loaded now.
+    /// Scanned on the loader thread when a banks folder becomes known, not per repaint.
+    [[nodiscard]] std::vector<proteus::RomEntry> getRoms() const;
+    [[nodiscard]] juce::String getLoadedRomPath() const;
+    /// Loads one of them. Message thread; returns immediately, the loader does the work.
+    void chooseRom(const juce::String& exbPath);
+
     /// Editor-local view state that must survive the editor being closed and reopened: the
     /// selected page, layer, step and browser facets. Not parameters — automating "which tab is
     /// open" would change nothing audible, and a host would rightly show it as noise.
@@ -239,6 +246,12 @@ private:
     /// Guarded by `pathLock`, like the messages beside it: written by the loader thread, read by
     /// the message thread, never touched on the audio thread.
     proteus::PresetTree uiTree;
+    /// Guarded by `pathLock` with the rest of the UI-facing state.
+    std::vector<proteus::RomEntry> uiRoms;
+    juce::String                   loadedRomPath;
+    /// Finds every `.exb` under a banks folder. Loader thread; a directory walk is file IO and
+    /// docs/11 keeps that off the message thread.
+    void scanRoms(const juce::File& banksFolder);
 
     void publishPattern();
     static ArpPattern makeDefaultPattern();

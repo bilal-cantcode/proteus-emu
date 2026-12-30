@@ -24,6 +24,14 @@ public:
     /// Replaces the whole tree. Called when a bank finishes loading, not per repaint.
     void setTree(const proteus::PresetTree& tree);
 
+    /// The ROMs that can be loaded, and which one is loaded now. The top level of the tree:
+    /// `banks/exb/` holds seventeen and the plugin loads one at a time, so without this the
+    /// picker can only ever show whichever one a folder walk picked.
+    void setRoms(const std::vector<proteus::RomEntry>& roms, const juce::String& loadedPath);
+
+    /// Called with a ROM's .exb path when the player picks one that is not loaded.
+    std::function<void(juce::String)> onRomChosen;
+
     /// Called with a preset's index into `Bank::presets()` when the player picks one.
     std::function<void(int)> onPresetChosen;
 
@@ -40,7 +48,9 @@ public:
 private:
     void rebuild();
 
-    proteus::PresetTree model;
+    proteus::PresetTree            model;
+    std::vector<proteus::RomEntry> roms;
+    juce::String                   loadedRom;
     juce::String        filter;
     float               uiScale{ 1.0f };
 

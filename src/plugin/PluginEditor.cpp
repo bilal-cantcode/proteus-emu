@@ -51,6 +51,12 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
                 }
     };
 
+    presetPanel.onRomChosen = [this](juce::String exbPath) {
+        // Loading is the loader thread's work and takes a moment; the tree refreshes itself when
+        // the new bank's stamp changes, so there is nothing to do here but ask.
+        proteus.chooseRom(exbPath);
+    };
+
     addAndMakeVisible(keyboard);
     // PLAYABLE FROM THE LAPTOP KEYBOARD. JUCE maps a QWERTY row to notes -- A W S E D F T G Y H
     // U J K for an octave, with the base octave moved by the two buttons below -- but ONLY while
@@ -257,6 +263,14 @@ void ProteusEmuEditor::timerCallback()
         if (stamp != loadedTreeStamp) {
             loadedTreeStamp = stamp;
             presetPanel.setTree(tree);
+        }
+        // The ROM list changes only when a banks folder is scanned, which is once per load.
+        const auto romList = proteus.getRoms();
+        const juce::String romStamp = proteus.getLoadedRomPath()
+                                    + "#" + juce::String(static_cast<int>(romList.size()));
+        if (romStamp != loadedRomStamp) {
+            loadedRomStamp = romStamp;
+            presetPanel.setRoms(romList, proteus.getLoadedRomPath());
         }
     }
 

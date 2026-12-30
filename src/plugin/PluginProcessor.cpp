@@ -786,6 +786,58 @@ void ProteusEmuProcessor::setBanksRoot(const juce::File& dir)
     arpLibrary.beginScan(dir);
 }
 
+void ProteusEmuProcessor::scanRoms(const juce::File& banksFolder)
+{
+    // `exb/` if it is there, otherwise the folder itself -- a player who points at the folder
+    // they can see is not wrong, which is the same rule the arp library follows.
+    juce::File root = banksFolder.getChildFile("exb");
+    if (!root.isDirectory()) root = banksFolder;
+    if (!root.isDirectory()) return;
+
+    juce::Array<juce::File> found;
+    root.findChildFiles(found, juce::File::findFiles, true, "*.exb");
+
+    std::vector<proteus::RomEntry> roms;
+    roms.reserve(static_cast<std::size_t>(found.size()));
+    for (const auto& f : found) {
+        // The ROM's name is its folder's where there is one -- "Xtreme Lead-1" reads better than
+        // a repeated stem -- and the stem for a loose .exb.
+        const juce::File parent = f.getParentDirectory();
+        const juce::String name = (parent != root && parent.isDirectory())
+                                      ? parent.getFileName() : f.getFileNameWithoutExtension();
+        roms.push_back(proteus::RomEntry{ name.toStdString(),
+                                          f.getFullPathName().toStdString() });
+    }
+    std::sort(roms.begin(), roms.end(),
+              [](const proteus::RomEntry& a, const proteus::RomEntry& b) {
+                  return juce::String(a.name).compareIgnoreCase(juce::String(b.name)) < 0;
+              });
+
+    const juce::ScopedLock sl(pathLock);
+    uiRoms = std::move(roms);
+}
+
+std::vector<proteus::RomEntry> ProteusEmuProcessor::getRoms() const
+{
+    const juce::ScopedLock sl(pathLock);
+    return uiRoms;
+}
+
+juce::String ProteusEmuProcessor::getLoadedRomPath() const
+{
+    const juce::ScopedLock sl(pathLock);
+    return loadedRomPath;
+}
+
+void ProteusEmuProcessor::chooseRom(const juce::String& exbPath)
+{
+    const juce::File f{ exbPath };
+    if (!f.existsAsFile()) return;
+    // Preset 0 of the new ROM: nothing else would be meaningful, since preset indices do not
+    // carry across ROMs.
+    requestBankLoad(f, 0);
+}
+
 proteus::PresetTree ProteusEmuProcessor::getPresetTree() const
 {
     const juce::ScopedLock sl(pathLock);
@@ -895,8 +947,34 @@ void ProteusEmuProcessor::loaderThreadMain()
         // thousand presets is file-load work, not paint work.
         {
             proteus::PresetTree tree = proteus::buildPresetTree(*liveBank);
+            const juce::String livePath = juce::String::fromUTF8(liveBank->path().c_str());
             const juce::ScopedLock sl(pathLock);
             uiTree = std::move(tree);
+            loadedRomPath = livePath;
+        }
+
+        // And the ROMs beside it, so the picker can offer the other sixteen. Cheap: a directory
+        // walk, on the loader thread, once per load.
+        {
+            juce::File folder;
+            { const juce::ScopedLock sl(pathLock); folder = banksRoot; }
+            if (folder == juce::File{}) {
+                // Started from a .exb with no folder set: walk up to whatever holds `exb/`.
+                juce::File up = juce::File{ juce::String::fromUTF8(liveBank->path().c_str()) }
+                                    .getParentDirectory();
+                for (int i = 0; i < 4 && up.exists(); ++i) {
+                    if (up.getChildFile("exb").isDirectory() || up.getFileName() == "exb") {
+                        folder = up.getFileName() == "exb" ? up.getParentDirectory() : up;
+                        break;
+                    }
+                    up = up.getParentDirectory();
+                }
+                if (folder != juce::File{}) {
+                    const juce::ScopedLock sl(pathLock);
+                    banksRoot = folder;
+                }
+            }
+            if (folder != juce::File{}) scanRoms(folder);
         }
 
         // Release store inside the engine: the audio thread sees a fully-built bank or no bank.

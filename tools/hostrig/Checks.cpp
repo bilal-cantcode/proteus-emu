@@ -774,6 +774,88 @@ void checkPanic(Report& report, const Options& opt)
 // =============================================================================================
 // §2  Denormals flushed per block
 // =============================================================================================
+void checkRomPicker(Report& report, const Options& opt)
+{
+    // The plugin loads ONE ROM at a time and `banks/exb/` holds seventeen, so "load a bank from
+    // this folder" picked whichever sorted first -- AstroTones, eight presets, three of them the
+    // bank author's copyright line. Every bug reported from a live session was measured against
+    // it. The picker exists so a ROM is chosen rather than stumbled into; this check is here so
+    // that choice cannot quietly stop working.
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("rom-picker", "no audible synthetic bank: " + message.toStdString());
+        return;
+    }
+
+    auto& proc = rig.processor();
+    const auto roms = proc.getRoms();
+    if (roms.size() < 2) {
+        report.pending("rom-picker",
+                       std::to_string(roms.size()) + " ROM(s) found -- point PROTEUS_RIG_BANK at a"
+                       " folder holding several to measure this");
+        return;
+    }
+
+    const juce::String first = proc.getLoadedRomPath();
+    if (first.isEmpty()) {
+        report.fail("rom-picker", "a bank is loaded but no ROM path is reported, so the picker "
+                                  "cannot show which one is live");
+        return;
+    }
+
+    // Switch to a ROM that is not the one loaded, and require the bank actually to change.
+    std::string target;
+    for (const auto& r : roms)
+        if (juce::String(r.path) != first) { target = r.path; break; }
+    if (target.empty()) {
+        report.fail("rom-picker", "every ROM reports the same path as the loaded one");
+        return;
+    }
+
+    const std::size_t before = proc.getPresetTree().presetCount();
+    proc.chooseRom(juce::String(target));
+
+    bool switched = false;
+    for (int waited = 0; waited < 150 && !switched; ++waited) {
+        if (auto* mm = juce::MessageManager::getInstanceWithoutCreating())
+            mm->runDispatchLoopUntil(100);
+        else
+            juce::Thread::sleep(100);
+        switched = proc.getLoadedRomPath() == juce::String(target);
+    }
+
+    if (!switched) {
+        report.fail("rom-picker",
+                    "asked for a different ROM and the loaded one never changed. Was: "
+                    + first.toStdString() + "  asked for: " + target);
+        return;
+    }
+
+    const auto tree = proc.getPresetTree();
+    if (tree.presetCount() == 0) {
+        report.fail("rom-picker", "the ROM switched but its preset tree is empty");
+        return;
+    }
+
+    // And it still makes sound afterwards: a switch that leaves the engine pointing at a retired
+    // bank is worse than one that fails outright.
+    rig.chordOn(60, 3);
+    const RenderStats st = rig.renderBlocks(300);
+    rig.cc(123, 0);
+    rig.renderBlocks(100);
+    if (!(st.peak > 0.0f)) {
+        report.fail("rom-picker", "the ROM switched and the instrument went silent");
+        return;
+    }
+
+    report.pass("rom-picker",
+                std::to_string(roms.size()) + " ROMs listed; switched from a bank of "
+                + std::to_string(before) + " presets to one of "
+                + std::to_string(tree.presetCount()) + " (" + tree.bank
+                + ") and it still sounds, peak " + std::to_string(st.peak));
+}
+
 void checkArp(Report& report, const Options& opt)
 {
     // THE CHECK THAT SHOULD HAVE EXISTED BEFORE THE ARP WAS SHIPPED. It was wired in and handed
