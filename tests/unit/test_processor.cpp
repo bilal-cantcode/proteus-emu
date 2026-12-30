@@ -17,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "proteus/Envelope.h"
+#include "proteus/LayerProgram.h"   // envTimeFromRate01
 #include "proteus/FilterModel.h"
 #include "proteus/ParameterIds.h"
 
@@ -38,12 +39,24 @@ int layerDefault(const char* section, const char* control)
     return static_cast<int>(std::lround(spec->defaultValue));
 }
 
-/// Exactly what `PluginProcessor::latchParameters` does with the five volume-envelope values:
-/// four rate indices through the manual's rate table, and sustain as a LEVEL in 0..127.
-EnvShape shapeFrom(int attack, int hold, int decay, int sustain, int release)
+/// The contract's raw default, NOT rounded. The four `volenv` rates are `Type::Float` 0..1
+/// (ADR 0003), so rounding them -- which this helper used to do, mirroring the same mistake the
+/// processor made -- turns every one of them into 0 or 1 and makes this test agree with a bug.
+float layerDefaultRaw(const char* section, const char* control)
 {
-    return EnvShape::ahdsr(envTimeFromRate(attack), envTimeFromRate(hold), envTimeFromRate(decay),
-                           static_cast<float>(sustain) / 127.0f, envTimeFromRate(release));
+    const params::Spec* spec = params::findSpec(params::kLayerSpecs, params::kNumLayerSpecs,
+                                                section, control);
+    REQUIRE(spec != nullptr);
+    return spec->defaultValue;
+}
+
+/// Exactly what `PluginProcessor::latchParameters` does with the five volume-envelope values:
+/// four NORMALISED rates through the manual's rate curve, and sustain as a LEVEL in 0..127.
+EnvShape shapeFrom(float attack01, float hold01, float decay01, int sustain, float release01)
+{
+    return EnvShape::ahdsr(envTimeFromRate01(attack01), envTimeFromRate01(hold01),
+                           envTimeFromRate01(decay01), static_cast<float>(sustain) / 127.0f,
+                           envTimeFromRate01(release01));
 }
 
 /// Runs one envelope and reports the level at a time, in seconds, after note-on.
@@ -98,16 +111,18 @@ TEST_CASE("the contract's volume-envelope defaults make an audible, sustaining n
     // If these defaults ever map onto an envelope that never opens, the whole plugin goes silent
     // and every other test still passes, because every other test supplies its own envelope. This
     // is the test that notices.
-    const int attack  = layerDefault("volenv", "attack");
-    const int hold    = layerDefault("volenv", "hold");
-    const int decay   = layerDefault("volenv", "decay");
-    const int sustain = layerDefault("volenv", "sustain");
-    const int release = layerDefault("volenv", "release");
+    const float attack  = layerDefaultRaw("volenv", "attack");
+    const float hold    = layerDefaultRaw("volenv", "hold");
+    const float decay   = layerDefaultRaw("volenv", "decay");
+    const int   sustain = layerDefault("volenv", "sustain");   // a level, and Type::Int
+    const float release = layerDefaultRaw("volenv", "release");
 
     const auto shape = shapeFrom(attack, hold, decay, sustain, release);
-    std::printf("\n[processor] contract defaults A%d H%d D%d S%d R%d -> "
+    std::printf("\n[processor] contract defaults A%.4f H%.4f D%.4f S%d R%.4f -> "
                 "%.4f s / %.4f s / %.4f s / level %.3f / %.4f s\n",
-                attack, hold, decay, sustain, release, static_cast<double>(shape.seconds[0]),
+                static_cast<double>(attack), static_cast<double>(hold),
+                static_cast<double>(decay), sustain, static_cast<double>(release),
+                static_cast<double>(shape.seconds[0]),
                 static_cast<double>(shape.seconds[1]), static_cast<double>(shape.seconds[2]),
                 static_cast<double>(shape.level[2]), static_cast<double>(shape.seconds[4]));
 
@@ -128,6 +143,18 @@ TEST_CASE("the contract's volume-envelope defaults make an audible, sustaining n
     // decays away under the player's fingers.
     CHECK(shape.level[2] == Catch::Approx(1.0f));
     CHECK(shape.level[3] == Catch::Approx(1.0f));
+
+    // THE REGRESSION THIS TEST EXISTS FOR. Reading these four as integers collapsed the default
+    // decay (0.503937) and release (0.251969) to 1 and 0 of an effective 0..127, which is a
+    // release of no time at all: the note stopped on a hard edge and clicked. Assert the release
+    // is a real ramp, and that the top of the range is the manual's 160 s rather than 1 ms.
+    CHECK(shape.seconds[4] > 0.01f);
+    CHECK(envTimeFromRate01(1.0f) == Catch::Approx(160.0f));
+    // And the curve really is geometric between the manual's 1 ms and 160 s, not a straight line:
+    // doubling the rate squares the time over the 1 ms base. An integer read broke exactly this,
+    // by only ever landing on the two ends.
+    CHECK(envTimeFromRate01(2.0f * release)
+          == Catch::Approx(envTimeFromRate01(release) * envTimeFromRate01(release) / 0.001f));
 }
 
 TEST_CASE("every volume-envelope value in the contract's range ends the note on key-up",
@@ -143,8 +170,13 @@ TEST_CASE("every volume-envelope value in the contract's range ends the note on 
         for (const int decay : { 0, 64, 127 })
             for (const int sustain : { 0, 64, 127 })
                 for (const int release : { 0, 32, 64 }) {
-                    const auto shape = shapeFrom(attack, 0, decay, sustain, release);
-                    const double tail = static_cast<double>(envTimeFromRate(release)) * 1.5 + 0.05;
+                    // The panel's 0..127 positions, as the player sees them, normalised the way
+                    // the parameter actually stores them.
+                    const float release01 = static_cast<float>(release) / 127.0f;
+                    const auto shape = shapeFrom(static_cast<float>(attack) / 127.0f, 0.0f,
+                                                 static_cast<float>(decay) / 127.0f, sustain,
+                                                 release01);
+                    const double tail = static_cast<double>(envTimeFromRate01(release01)) * 1.5 + 0.05;
                     const auto run = runEnvelope(shape, fs, 0.05, tail);
                     INFO("A" << attack << " D" << decay << " S" << sustain << " R" << release);
                     CHECK(run.finite);
