@@ -19,6 +19,8 @@ struct Options {
     double     maxRssGrowthMb{ 24.0 };
     double     maxCpuDriftPct{ 15.0 };
     bool       quick{ false };
+    unsigned   fuzzSeed{ 20261230u };  ///< printed with every verdict, so a failure can be replayed
+    int        fuzzRounds{ 250 };
 };
 
 /// §3 "Sample-rate and buffer-size changes mid-session, without restart."
@@ -34,9 +36,17 @@ void checkStateRoundTrip(Report&, const Options&);
 ///
 /// There was no coverage for this and it cost a crash: with Main, Sub 1 and Sub 2 all enabled,
 /// `processBlock` trusted the LAYOUT for its channel offsets, so a host handing it a two-channel
-/// buffer walked off the end. pluginval does precisely that after its own bus tests, and the VST3
-/// segfaulted there.
+/// buffer walked off the end. pluginval does precisely that after its own bus tests. Whether it
+/// is also the crash the VST3 took on linux-x86_64 is NOT established -- see the note in
+/// `processBlock` -- but the out-of-bounds write itself was reproduced locally and is fixed.
 void checkBusLayouts(Report&, const Options&);
+
+/// pluginval's "Fuzz parameters", in-process: every parameter driven to random values, including
+/// both ends of every range, while notes sound into a buffer and bus layout that change under it.
+///
+/// The VST3 died at pluginval's fuzz stage and nothing here could reproduce it, because every
+/// other check runs with DEFAULT parameter values. This is the product of the two hostile axes.
+void checkParameterFuzz(Report&, const Options&);
 
 /// §3 "MIDI panic: all-notes-off clears every voice ... immediately."
 void checkPanic(Report&, const Options&);

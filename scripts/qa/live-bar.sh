@@ -286,6 +286,8 @@ rig_row state-older-versions  "...including older state versions"
 rig_row state-unknown-fields  "...and a newer version with unknown fields"
 rig_row state-damaged         "...and state that is damaged rather than old"
 rig_row ui-non-blocking       "no modal dialogs, nothing blocking the UI thread on IO"
+rig_row bus-layouts           "three output pairs, including a host that short-changes the buffer"
+rig_row param-fuzz            "every parameter driven to random values while notes sound"
 
 # --------------------------------------------------------------------------------------------
 heading '4. It must be predictable'

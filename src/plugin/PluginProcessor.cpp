@@ -522,8 +522,18 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     // than the enabled bus layout implies -- pluginval does exactly that after its bus tests --
     // and the first version of this trusted `isEnabled()` plus `getBusBuffer`, which computes
     // channel offsets from the LAYOUT. With three buses enabled and a two-channel buffer that
-    // walked off the end: reproduced as a hard SIGSEGV, and it is what made the VST3 crash under
-    // pluginval immediately after "Fuzz parameters".
+    // walked off the end: REPRODUCED LOCALLY as a hard SIGSEGV by a probe that enables all three
+    // buses and hands processBlock a two-channel buffer. That part is measured and settled.
+    //
+    // What this comment used to claim, and should not have, is that the same bug is what crashed
+    // the VST3 under pluginval. It was attributed to pluginval's "Fuzz parameters" test because
+    // that was the last test named in the log -- but pluginval's Fuzz parameters test
+    // (source/tests/ParameterFuzzTests.cpp, read since) only sets parameter values and asks for
+    // their text, on a background thread, and calls processBlock nowhere at all. A segfault also
+    // discards whatever stdout had buffered, so the last test NAMED in the log is the last one
+    // that flushed, not the one that died. Both of those are now fixed in
+    // scripts/qa/run-pluginval.sh: it line-buffers the run and prints a stack when it crashes.
+    // Until a stack says otherwise, the pluginval crash is open and unattributed.
     //
     // So the offsets are walked here against `numChannels` and the loop stops at the last bus
     // that genuinely fits. A bus the buffer cannot hold is not rendered, and everything routed to
