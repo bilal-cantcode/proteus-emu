@@ -2245,9 +2245,12 @@ struct StockArpCorpus {
     static constexpr const char* kRightPattern = "QA ZULU";   // slot 7: what the preset names
     static constexpr int         kStockPatternSlot = 7;
     static constexpr int         kStockNoteValue   = 16;      // the manual's 16th note
-    /// Deliberately neither the parameter's default nor a value anybody would choose: Pattern
-    /// mode ignores Gate on the hardware, and this fixture pins that it is ignored here too.
-    static constexpr int         kStockGatePercent = 17;
+    /// Deliberately neither the parameter's default (50) nor a round number: the preset's own
+    /// Gate has to reach the master control EXACTLY, in Pattern mode, and a value nobody would
+    /// pick by accident is the only way to prove the number travelled rather than coincided.
+    static constexpr int         kStockGatePercent = 73;
+    /// What the dump stores when nobody ever set Gate. Not a 1% gate -- see `PresetArp.h`.
+    static constexpr int         kUnwrittenGate    = 1;
 
     explicit StockArpCorpus(const juce::File& dir) : root(dir)
     {
@@ -2307,7 +2310,7 @@ struct StockArpCorpus {
         stock.arpMode        = 7;                                     // Pattern
         stock.arpPattern     = static_cast<std::uint16_t>(kStockPatternSlot);
         stock.arpNoteValue   = static_cast<std::uint8_t>(kStockNoteValue);
-        stock.arpGatePercent = static_cast<std::uint8_t>(kStockGatePercent);  // must be IGNORED
+        stock.arpGatePercent = static_cast<std::uint8_t>(kStockGatePercent);  // must be APPLIED
         stock.arpLatch       = 0;                                     // so an override is visible
         const auto stockBytes = qa::buildSyxPresetWithArp(stock);
         presets.getChildFile("00-0000-arpQAStock_PRES.syx")
@@ -2409,17 +2412,22 @@ void checkPresetArp(Report& report, const Options& opt)
                     + std::to_string(juce::roundToInt(res)));
         return;
     }
-    // GATE MUST NOT MOVE IN PATTERN MODE. See the long note in `writeArpSettingsToParameters`:
-    // the factory presets' stored gate is an unwritten 1 in 288 of the 472 pattern-mode presets,
-    // and the hardware ignores Gate in Pattern mode because it is a percentage of the Note Value,
-    // which Pattern mode also ignores. The fixture stores a gate the player did not choose, and
-    // this pins that it stays the player's.
-    const float wantGate = params::findSpec(params::kSeqSpecs, params::kNumSeqSpecs,
-                                            "feel", "gate")->defaultValue;
-    if (std::abs(gate - wantGate) > 0.5f) {
-        report.fail("preset-arp", "a pattern-mode preset moved seq_feel_gate to "
-                    + std::to_string(gate) + "; it should have been left at "
-                    + std::to_string(wantGate));
+    // GATE MUST REACH THE MASTER CONTROL, IN PATTERN MODE. The XL-7 manual's Tie rule (p239,
+    // "The Gate function in the arpeggiator MUST be set to 100% when using the tie function,
+    // otherwise the tied note is retriggered instead of extended") is about a command that only
+    // exists inside a pattern, so Gate cannot be inert in Pattern mode; what it scales there is
+    // the step's own DUR. The fixture stores 73 and the parameter must read 73 -- not the
+    // parameter's default of 50, which is what the previous version of this check demanded.
+    const float defaultGate = params::findSpec(params::kSeqSpecs, params::kNumSeqSpecs,
+                                               "feel", "gate")->defaultValue;
+    if (std::abs(gate - static_cast<float>(StockArpCorpus::kStockGatePercent)) > 0.5f) {
+        report.fail("preset-arp", "the preset stores gate "
+                    + std::to_string(StockArpCorpus::kStockGatePercent)
+                    + "% and seq_feel_gate reads " + std::to_string(gate)
+                    + (std::abs(gate - defaultGate) <= 0.5f
+                           ? " -- which is the parameter's own default, i.e. the preset's gate "
+                             "never arrived"
+                           : ""));
         return;
     }
 
@@ -2436,6 +2444,7 @@ void checkPresetArp(Report& report, const Options& opt)
     rig.setParam(volumeId(), 1.0f);
     rig.setParam(attackId(), 0.0f);
     rig.setParam(sustainId(), 1.0f);
+    rig.setParam(releaseId(), 0.0f);   // see the note in the real-bank half: gate measures length
 
     const auto settle = [&] {
         proc.setArpEnabled(false);
@@ -2478,6 +2487,67 @@ void checkPresetArp(Report& report, const Options& opt)
                     + ") while the same key sounds with the arp off at " + std::to_string(dry.peak));
         return;
     }
+
+    // ------------------------------------------------------------------------------------
+    // 2b. GATE ACTUALLY SHORTENS THE PATTERN'S NOTES. Peak alone cannot show this: a 1 ms click
+    //     and a 100 ms note reach the same peak, and the first version of this feature shipped
+    //     exactly that difference as a pass. So measure RMS, which is the fraction of the time
+    //     anything was sounding, at three gates on the SAME preset and the SAME pattern.
+    //
+    //     If Gate were inert in Pattern mode -- the reading this patch overturns -- all three
+    //     would come back identical. They do not, and that is the measurement that settles it.
+    // ------------------------------------------------------------------------------------
+    const auto gateId = ui::scopeParamId(params::Scope::Seq, "feel", "gate");
+    // `Rig::setParam` takes a NORMALISED 0..1 value and gate runs 1..200, so passing 1.0f here
+    // would ask for 200%, not 1%. This cost a build: the three passes came back bit-identical
+    // because every one of them was clamped to the top of the range.
+    const auto setGatePercent = [&proc](float percent) {
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*>(
+                proc.getState().getParameter(ui::scopeParamId(params::Scope::Seq, "feel", "gate"))))
+            p->setValueNotifyingHost(p->convertTo0to1(percent));
+    };
+    const auto playAtGate = [&](float percent) {
+        settle();
+        setGatePercent(percent);
+        rig.playHead().playing = true;
+        proc.setArpEnabled(true);
+        rig.renderBlocks(4);
+        rig.noteOn(60, 100);
+        const RenderStats s = rig.renderBlocks(400);
+        rig.noteOff(60);
+        proc.setArpEnabled(false);
+        return s;
+    };
+    const RenderStats atOne     = playAtGate(static_cast<float>(StockArpCorpus::kUnwrittenGate));
+    const RenderStats atStock   = playAtGate(static_cast<float>(StockArpCorpus::kStockGatePercent));
+    const RenderStats atLegato  = playAtGate(static_cast<float>(proteus::kPresetArpGateDefault));
+    setGatePercent(static_cast<float>(StockArpCorpus::kStockGatePercent));
+    juce::ignoreUnused(gateId);
+
+    if (!(atOne.rms() * 4.0 < atLegato.rms())) {
+        report.fail("preset-arp",
+                    "seq_feel_gate did not change how long the pattern's notes sound: at 1% the "
+                    "RMS was " + std::to_string(atOne.rms()) + " and at 100% it was "
+                    + std::to_string(atLegato.rms())
+                    + ", which are within 4x of each other. In Pattern mode Gate has to scale "
+                      "the step's own DUR, so these must differ by much more than that.");
+        return;
+    }
+    if (!(atStock.rms() > atOne.rms()) || !(atStock.rms() < atLegato.rms())) {
+        report.fail("preset-arp",
+                    "the preset's own gate of " + std::to_string(StockArpCorpus::kStockGatePercent)
+                    + "% did not land between 1% and 100% (RMS " + std::to_string(atOne.rms())
+                    + " / " + std::to_string(atStock.rms()) + " / "
+                    + std::to_string(atLegato.rms()) + ")");
+        return;
+    }
+    // NOTE WHAT IS *NOT* ASSERTED HERE, because it is the whole lesson of this check: the 1%
+    // pass still reaches a high PEAK on this fixture. Its sample is a looping saw and the check
+    // sets attack to 0, so a 1 ms note arrives at full amplitude and then stops. Measured on this
+    // machine: dry peak 6.74 and the 1% pass peaks at 2.74 -- 40% of it, from notes lasting about
+    // a millisecond each. A peak threshold would call that healthy. The RMS above does not.
+    // On a real preset with a real attack the peak collapses as well, and the real-bank half of
+    // this check asserts exactly that.
 
     // ------------------------------------------------------------------------------------
     // 3. A MASTER CONTROL STILL OVERRIDES. The fixture preset stores Latch off, so with the
@@ -2557,11 +2627,16 @@ void checkPresetArp(Report& report, const Options& opt)
                 + std::to_string(static_cast<int>(stock.settings.pattern))
                 + ") rather than slot 0's \"" + StockArpCorpus::kWrongPattern
                 + "\"; resolution " + std::to_string(wantRes)
-                + " came from the preset and its stored gate of "
-                + std::to_string(StockArpCorpus::kStockGatePercent)
-                + "% was correctly ignored in Pattern mode; dry peak "
+                + " and gate " + std::to_string(StockArpCorpus::kStockGatePercent)
+                + "% both came from the preset, in Pattern mode; dry peak "
                 + std::to_string(dry.peak) + ", parked " + std::to_string(parked)
                 + ", rolling " + std::to_string(rolling)
+                + "; the gate reaches the step length -- RMS 1%/"
+                + std::to_string(StockArpCorpus::kStockGatePercent) + "%/100% = "
+                + std::to_string(atOne.rms()) + " / " + std::to_string(atStock.rms()) + " / "
+                + std::to_string(atLegato.rms()) + " and a 1% gate peaks at "
+                + std::to_string(atOne.peak) + " against the dry note's "
+                + std::to_string(dry.peak)
                 + "; released key fell silent in " + std::to_string(blocksToSilenceUnlatched)
                 + " blocks with the preset's Latch off and kept playing (peak "
                 + std::to_string(latched.peak) + ") with seq_feel_hold forced on; a preset with "
@@ -2633,6 +2708,15 @@ void checkPresetArp(Report& report, const Options& opt)
     real.setParam(volumeId(), 1.0f);
     real.setParam(attackId(), 0.0f);
     real.setParam(sustainId(), 1.0f);
+    // EVERY LAYER, not just layer 1: `releaseId()` and friends name part1_l1 alone and these are
+    // four-layer patches, so three quarters of the voice would otherwise keep its own envelope.
+    // Gate decides how LONG a note sounds, and a long release fills in the gaps it opens.
+    for (int layer = 1; layer <= params::kNumLayers; ++layer) {
+        const auto env = "part1_l" + juce::String(layer) + "_volenv_";
+        real.setParam(env + "release", 0.0f);
+        real.setParam(env + "attack", 0.0f);
+        real.setParam(env + "sustain", 1.0f);
+    }
     const auto realStock = realProc.getStockArp();
     if (!realStock.patternLoaded
         || realProc.getEditPattern().slot != realStock.settings.pattern) {
@@ -2675,6 +2759,134 @@ void checkPresetArp(Report& report, const Options& opt)
         return;
     }
 
+    // ------------------------------------------------------------------------------------
+    // AUDIBLE, NOT MERELY NON-ZERO. The gate this preset brought with it has to produce notes,
+    // not clicks. Compare the patch's own pass against the same pattern gated to 1% -- the value
+    // 296 of the 493 factory arps store, and the one that made this feature inaudible the first
+    // time it was wired up. RMS, not peak: a click and a note reach the same peak.
+    // ------------------------------------------------------------------------------------
+    const auto realGateId = ui::scopeParamId(params::Scope::Seq, "feel", "gate");
+    const float realGateUsed = [&] {
+        const auto* v = realProc.getState().getRawParameterValue(realGateId);
+        return v != nullptr ? v->load() : -1.0f;
+    }();
+    const auto setRealGatePercent = [&realProc, &realGateId](float percent) {
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*>(
+                realProc.getState().getParameter(realGateId)))
+            p->setValueNotifyingHost(p->convertTo0to1(percent));
+    };
+    realSettle();
+    setRealGatePercent(1.0f);
+    real.playHead().playing = true;
+    realProc.setArpEnabled(true);
+    real.renderBlocks(4);
+    real.noteOn(60, 100);
+    const RenderStats realClicky = real.renderBlocks(400);
+    real.noteOff(60);
+    realProc.setArpEnabled(false);
+    setRealGatePercent(realGateUsed);
+
+    if (!(realWet.rms() > 0.0)) {
+        report.fail("preset-arp-real", "the real preset's arp pass had a peak but no energy at all");
+        return;
+    }
+    // WHY 1.5x AND NOT MORE. On the fixture, where the signal is a saw with a known envelope, 1%
+    // against 100% is a 40x difference in RMS and the check demands 4x. On real patches the floor
+    // is set by the patch, not by the gate: Mo'Phatt's "arp:SupermanSaw" measures 0.004731 against
+    // 0.010540, a ratio of 2.2, and that number did not move when the volume envelope was forced
+    // to its shortest release on all four layers -- whatever is still ringing there is the sample
+    // and the filter, not the amp envelope. A threshold tuned to the fixture would fail that ROM
+    // for being a pad. What this assertion is for is the regression it would actually catch: a
+    // gate that does not reach the pattern at all gives a ratio of exactly 1.
+    if (!(realClicky.rms() * 1.5 < realWet.rms())) {
+        report.fail("preset-arp-real",
+                    "gating \"" + chosenName.toStdString() + "\" to 1% changed almost nothing "
+                    "(RMS " + std::to_string(realClicky.rms()) + " against "
+                    + std::to_string(realWet.rms()) + "), so the gate is not reaching the "
+                      "pattern's step length on real data");
+        return;
+    }
+    // The player must be able to hear it: a tenth of the dry note's peak is a conservative floor
+    // for "a note sounded", and the broken version of this managed 1/600th of it.
+    if (!(realWet.peak * 10.0f > realDry.peak)) {
+        report.fail("preset-arp-real",
+                    "\"" + chosenName.toStdString() + "\" played its own pattern at peak "
+                    + std::to_string(realWet.peak) + " against a dry note of "
+                    + std::to_string(realDry.peak)
+                    + " -- more than 20 dB down, which is the inaudible-arp defect returning");
+        return;
+    }
+
+    // ------------------------------------------------------------------------------------
+    // AND THE OTHER HALF OF THE RULE: a preset that DID write a gate must get its own value, not
+    // the substituted 100%. "arp:X-light" above stores the unwritten 1, so on its own it proves
+    // only the substitution. 184 of the 472 pattern-mode presets carry a hand-set gate and used
+    // to have it thrown away; this finds one of them in the loaded ROM and measures that it
+    // arrives, exactly, in Pattern mode.
+    // ------------------------------------------------------------------------------------
+    //
+    // PREFER A GATE THAT IS NEITHER 1 NOR 100. A written 100 is indistinguishable from the value
+    // substituted for an unwritten field, so it would prove nothing; XLEAD's "arp:JUNOsis" (60)
+    // and "arp:Pissto Hi" (87) are the kind of value that can only have arrived from the dump.
+    int written = -1;
+    juce::String writtenName;
+    int writtenGate = 0;
+    for (const bool strict : { true, false }) {
+        for (const auto& cat : realProc.getPresetTree().categories) {
+            for (const auto& e : cat.presets) {
+                const auto* pa = findPresetArp(*realIndex, juce::String(e.name));
+                if (pa == nullptr || !pa->settings.playsStoredPattern()
+                    || pa->patternEntry < 0 || !pa->settings.gateWritten)
+                    continue;
+                if (strict && pa->settings.gatePercent == proteus::kPresetArpGateDefault)
+                    continue;
+                written     = static_cast<int>(e.index);
+                writtenName = juce::String(e.name);
+                writtenGate = static_cast<int>(pa->settings.gatePercent);
+                break;
+            }
+            if (written >= 0) break;
+        }
+        if (written >= 0) break;
+    }
+    std::string writtenNote = "; no preset of this ROM writes a gate of its own, so the "
+                              "written-gate path was not measured here";
+    if (written >= 0) {
+        realSettle();
+        realProc.setPartPreset(0, written);
+        const auto* v = realProc.getState().getRawParameterValue(realGateId);
+        const float landed = v != nullptr ? v->load() : -1.0f;
+        if (std::abs(landed - static_cast<float>(writtenGate)) > 0.5f) {
+            report.fail("preset-arp-real",
+                        "\"" + writtenName.toStdString() + "\" stores gate "
+                        + std::to_string(writtenGate) + "% and seq_feel_gate reads "
+                        + std::to_string(landed)
+                        + " -- a pattern-mode preset's own gate is being discarded again");
+            return;
+        }
+        real.setParam(volumeId(), 1.0f);
+        real.setParam(attackId(), 0.0f);
+        real.setParam(sustainId(), 1.0f);
+        realSettle();
+        real.playHead().playing = true;
+        realProc.setArpEnabled(true);
+        real.renderBlocks(4);
+        real.noteOn(60, 100);
+        const RenderStats writtenWet = real.renderBlocks(400);
+        real.noteOff(60);
+        realProc.setArpEnabled(false);
+        if (!(writtenWet.rms() > 0.0)) {
+            report.fail("preset-arp-real",
+                        "\"" + writtenName.toStdString() + "\" took its stored gate of "
+                        + std::to_string(writtenGate) + "% and then made no sound at all");
+            return;
+        }
+        writtenNote = "; \"" + writtenName.toStdString() + "\" writes its own gate of "
+                    + std::to_string(writtenGate) + "% and seq_feel_gate took it, playing at peak "
+                    + std::to_string(writtenWet.peak) + ", RMS " + std::to_string(writtenWet.rms())
+                    + " -- that value used to be discarded in Pattern mode";
+    }
+
     report.pass("preset-arp-real",
                 std::to_string(realIndex->presetsScanned) + " real preset dumps decoded, "
                 + std::to_string(realIndex->presetsWithArpOn)
@@ -2682,9 +2894,16 @@ void checkPresetArp(Report& report, const Options& opt)
                 + chosenName.toStdString() + "\" loaded slot "
                 + std::to_string(static_cast<int>(realStock.settings.pattern)) + " \""
                 + realStock.patternName.toStdString() + "\" from ROM "
-                + realStock.rom.toStdString() + " and played it (dry peak "
+                + realStock.rom.toStdString() + " and played it. Dry peak "
                 + std::to_string(realDry.peak) + ", arp peak " + std::to_string(realWet.peak)
-                + ").");
+                + ", arp RMS " + std::to_string(realWet.rms()) + " at the gate the preset asked "
+                  "for (" + std::to_string(juce::roundToInt(realGateUsed)) + "%, stored "
+                + std::to_string(static_cast<int>(realStock.settings.gatePercent))
+                + (realStock.settings.gateWritten ? ", written" : ", unwritten") + "); the same "
+                  "pattern gated to 1% falls to peak " + std::to_string(realClicky.peak)
+                + ", RMS " + std::to_string(realClicky.rms())
+                + " -- which is what this feature sounded like before the gate was read "
+                  "correctly" + writtenNote + ".");
 }
 
 }  // namespace proteus::rig

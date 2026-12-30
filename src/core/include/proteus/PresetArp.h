@@ -48,7 +48,10 @@
 //                                     cross-check that fixes the direction of the table.
 //   w68  Velocity           INFERRED. 0, 1, then 36..127. The manual: 1..127, or "played".
 //                                     The range reaching 127 is what separates this from Gate.
-//   w69  Gate Time          INFERRED. 1..100 and never 101. A percentage, per the manual.
+//   w69  Gate Time          INFERRED name, MEASURED range: 1..100, never 0 and never 101, and
+//                                     densely populated across the whole span in the 11,904
+//                                     dumps. A percentage, per the manual. See the long note
+//                                     below on what the value 1 means, which is not 1%.
 //   w70  Extension Count    PROVEN range. 0..15 — the manual says "0 through 15".
 //   w71  Extension Interval PROVEN range. 1..16 — the manual says "1 through 16".
 //   w72  Sync               INFERRED. 0..1: key sync / quantized.
@@ -111,6 +114,81 @@ inline constexpr std::size_t kPresetArpWordCount = 16;
 inline constexpr std::uint8_t kPresetArpNoteValueMin = 1;
 inline constexpr std::uint8_t kPresetArpNoteValueMax = 19;
 
+// ---------------------------------------------------------------------------------------------
+// GATE TIME, AND WHY A STORED 1 IS NOT ONE PERCENT
+// ---------------------------------------------------------------------------------------------
+// An earlier version of this decode discarded the stored gate whenever the preset was in Pattern
+// mode, on the reading that Gate is "a percentage of the Note Value" (XL-7 manual p232) and that
+// Note Value "has no effect when the mode is set to pattern" (p231). That reading is wrong, and
+// the manual itself says so three pages later. From the Tie command, which exists ONLY inside an
+// arpeggiator pattern and therefore ONLY in Pattern mode (p239):
+//
+//     "IMPORTANT: The Gate function in the arpeggiator MUST be set to 100% when using the tie
+//      function, otherwise the tied note is retriggered instead of extended."
+//
+// A parameter that had no effect in Pattern mode could not retrigger a tie. So Gate DOES act in
+// Pattern mode, and what it scales there is the only thing that sets a note's length there: the
+// step's own DUR field. The p232 definition generalises to exactly that -- "With a Gate Time
+// setting of 100% the note is held on until the next note starts" is a statement about the note's
+// time slot, and in Pattern mode the step's DUR is the time slot. `ArpPlayer` already multiplies
+// `ArpEvent::durTicks` by the gate, and `params::kSeqSpecs`' own description of seq_feel_gate
+// already says "a percentage of the step", so the engine never needed changing. Only this decode
+// did.
+//
+// CORROBORATION IN THE CORPUS. Of the 471 pattern-mode presets whose pattern resolves in this
+// archive, 43 point at a pattern containing a Tie. 36 of those 43 carry a gate that differs from
+// their ROM's modal value -- i.e. somebody set the field by hand -- against 113 of the other 428.
+// People who used ties went and touched Gate, three times as often as everybody else, which is
+// what you would expect of a control that affects them and not of one the mode ignores.
+//
+// SO WHY DID APPLYING IT LITERALLY MAKE THINGS WORSE? Because of the value 1, which 296 of the
+// 493 enabled arps store, and which cannot mean one percent:
+//
+//   * ARITHMETIC. One percent of every entry in `kArpDurationTicks` is a click, at every tempo
+//     the hardware supports. At 120 BPM: 0.62 ms for a 1/32 step, 1.25 ms for a 1/16, 2.5 ms for
+//     a 1/8, 5 ms for a 1/4, 10 ms for a 1/2. At 200 BPM the shortest is 0.375 ms. Nothing in
+//     the table, anywhere, yields an audible note at 1%. A field whose minimum is unusable by
+//     construction is not being used as a percentage when it holds its minimum.
+//   * WHOLE ROMS AGREE WITH THEMSELVES. Seven ROMs (AORCH, B-3, GRAIL, ORCH1, PROT, TECNO_v1,
+//     ZR -- 2,880 presets) store 100 in EVERY preset, with not one exception. Eight more (DRUM,
+//     MP-7, MROM, P2500, PROM, XL-7, XLEAD, XROM) store 1 in 95-99% of theirs. The library's
+//     default is not one value, it is two, and they are the two ENDS of the range -- the
+//     signature of two exporters filling an untouched field with its floor and its ceiling.
+//   * THE SAME PRESET DISAGREES WITH ITSELF. `arp:JUNOsis` ships in three ROMs with all sixteen
+//     arp words identical EXCEPT this one: XLEAD says 60, XL-7 and XROM say 1. `arp:Pissto Hi`
+//     likewise: XLEAD 87, XL-7 and XROM 1. Same preset, same pattern, same note value, same
+//     extension -- and the two ROMs whose library-wide default is 1 both lost the designer's
+//     value. Those designers chose 60 and 87. Neither chose 1.
+//
+// THE RULE THIS FILE THEREFORE APPLIES: a stored 1 is reported as NOT WRITTEN, and callers use
+// `effectiveGatePercent()`, which substitutes 100 -- the hardware's documented behaviour, the
+// value the other half of the library carries for every preset, and the only setting the Tie rule
+// above permits. Everything from 2 upward is taken at face value, including the six BEAT presets
+// that store 2, 3, 6 and 9 (rhythm-guitar chops and gated stabs, where a 2-5 ms chop is the
+// point). `gatePercent` keeps the raw clamped value so nothing is hidden, and `raw[5]` keeps the
+// byte.
+//
+// WHAT THIS MEANS FOR TIE, which must not break. `flatten` in `ArpPattern.h` resolves a Tie by
+// merging it into the previous event's `durTicks`, so a gate below 100% here SHORTENS the tied
+// note. The hardware, by its own warning, RETRIGGERS it instead. Both lose the tie; ours loses it
+// quietly and the hardware loses it audibly, and only 43 of the 471 resolvable pattern-mode
+// presets point at a pattern with a tie in it, 36 of which carry a hand-set gate. Reproducing the
+// retrigger would mean teaching `flatten` about gate, which would put a master parameter into the
+// per-pattern record that `ArpPattern.h` deliberately keeps free of them. Left as it is, and
+// written down rather than discovered later.
+//
+// WHAT REMAINS INFERRED: that word 69 is Gate Time at all (its position is proven, its name comes
+// from the manual's parameter list), and that 1 specifically -- rather than some other sentinel --
+// is the unwritten marker. The arithmetic and the three-ROM disagreement above are the evidence;
+// a real XL-7 would settle it in a minute and nobody here has one.
+// ---------------------------------------------------------------------------------------------
+
+/// What word 69 reads as when the dump never wrote a Gate Time. Not a 1% gate: see above.
+inline constexpr std::uint8_t kPresetArpGateUnwritten = 1;
+
+/// Used in its place. The manual's own Gate screen shows 100%, and Tie requires it.
+inline constexpr std::uint8_t kPresetArpGateDefault = 100;
+
 struct PresetArpSettings {
     /// False when the record was too short to hold the block. Everything else is then default.
     bool valid{false};
@@ -132,8 +210,14 @@ struct PresetArpSettings {
     /// 0 means the manual's "played" — use the velocity of the key that triggered the step.
     std::uint8_t velocity{0};
 
-    /// 1..100 percent of the note value actually sounded.
+    /// 1..100 percent of the note's own time slot that is actually sounded -- the Note Value in
+    /// the chord modes, the step's own DUR in Pattern mode. Raw and clamped; read it through
+    /// `effectiveGatePercent()` unless you specifically want the byte.
     std::uint8_t gatePercent{100};
+
+    /// False when `gatePercent` came back as `kPresetArpGateUnwritten`, which the long note above
+    /// shows is a dump artefact and not a 1% gate. 296 of the 493 enabled factory arps are this.
+    bool gateWritten{true};
 
     std::uint8_t extensionCount{0};     ///< 0..15
     std::uint8_t extensionInterval{1};  ///< 1..16 semitones
@@ -151,6 +235,13 @@ struct PresetArpSettings {
     /// sixteen names above are INFERRED, and whoever checks them against a real XL-7 should be
     /// able to see the bytes rather than re-derive them.
     std::uint16_t raw[kPresetArpWordCount]{};
+
+    /// The gate a player should actually hear: the preset's own value, or 100% where the dump
+    /// never wrote one. Applies in every mode, Pattern included -- see the long note above.
+    [[nodiscard]] std::uint8_t effectiveGatePercent() const noexcept
+    {
+        return gateWritten ? gatePercent : kPresetArpGateDefault;
+    }
 
     /// True when this preset would play a stored pattern rather than a generated chord arpeggio.
     [[nodiscard]] bool playsStoredPattern() const noexcept

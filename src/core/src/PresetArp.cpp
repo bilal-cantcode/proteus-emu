@@ -32,6 +32,9 @@ void readPresetArp(const sysex::PresetRecord& record, PresetArpSettings& out) no
                                 clampTo(w(67), kPresetArpNoteValueMin, kPresetArpNoteValueMax));
     out.velocity          = static_cast<std::uint8_t>(clampTo(w(68), 0, 127));
     out.gatePercent       = static_cast<std::uint8_t>(clampTo(w(69), 1, 100));
+    // A stored 1 is what an untouched field reads as in half the ROMs, and one percent of every
+    // entry in the duration table is a click rather than a note. `PresetArp.h` shows the working.
+    out.gateWritten       = out.gatePercent != kPresetArpGateUnwritten;
     out.extensionCount    = static_cast<std::uint8_t>(clampTo(w(70), 0, 15));
     out.extensionInterval = static_cast<std::uint8_t>(clampTo(w(71), 1, 16));
     out.sync              = w(72) != 0 ? PresetArpSync::Quantized : PresetArpSync::KeySync;

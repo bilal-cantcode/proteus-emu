@@ -69,6 +69,8 @@ TEST_CASE("preset arp block round-trips every field", "[presetarp]")
     CHECK(a.noteValue == 13);
     CHECK(a.velocity == 96);
     CHECK(a.gatePercent == 73);
+    CHECK(a.gateWritten);
+    CHECK(a.effectiveGatePercent() == 73);
     CHECK(a.extensionCount == 4);
     CHECK(a.extensionInterval == 12);
     CHECK(a.sync == PresetArpSync::Quantized);
@@ -102,8 +104,34 @@ TEST_CASE("an out-of-range field is clamped, never handed on", "[presetarp]")
     CHECK(a.extensionCount <= 15);
     CHECK(a.extensionInterval >= 1);
     CHECK(a.gatePercent >= 1);
+    CHECK(a.effectiveGatePercent() >= 1);
     CHECK(a.keyRangeLow == 0);
     CHECK(a.keyRangeHigh == 127);
+}
+
+TEST_CASE("a stored gate of 1 is an unwritten field, not a one percent gate", "[presetarp]")
+{
+    // 296 of the 493 enabled factory arps store 1, whole ROMs store it for every preset, and the
+    // same preset stores 60 and 87 in the ROM that kept its designer's value. One percent of every
+    // entry in the duration table is 0.4 to 10 ms at any supported tempo, which is a click.
+    // `PresetArp.h` sets out the whole argument.
+    qa::SyxPresetSpec spec;
+    spec.name           = "arp:Unwritten   ";
+    spec.arpEnabled     = true;
+    spec.arpMode        = 7;
+    spec.arpGatePercent = kPresetArpGateUnwritten;
+    const auto a = decode(spec);
+    CHECK(a.gatePercent == kPresetArpGateUnwritten);   // the byte is not hidden
+    CHECK(a.raw[5] == kPresetArpGateUnwritten);
+    CHECK_FALSE(a.gateWritten);
+    CHECK(a.effectiveGatePercent() == kPresetArpGateDefault);
+
+    // And 2 is NOT the sentinel: the six BEAT presets that store 2, 3, 6 and 9 are rhythm-guitar
+    // chops, and a hand-set extreme staccato is taken at face value.
+    spec.arpGatePercent = 2;
+    const auto b = decode(spec);
+    CHECK(b.gateWritten);
+    CHECK(b.effectiveGatePercent() == 2);
 }
 
 TEST_CASE("a disabled block reads as disabled and leaves the rest readable", "[presetarp]")

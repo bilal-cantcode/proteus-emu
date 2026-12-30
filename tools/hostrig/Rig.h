@@ -82,12 +82,20 @@ struct RenderStats {
     double totalSeconds{ 0.0 };
     int    silentBlocks{ 0 };       ///< blocks whose peak was exactly zero
     int    lastNonZeroSample{ -1 }; ///< index, within this run, of the last non-zero sample
+    /// Sum of v*v over every sample of every channel, and how many were summed. A PEAK CANNOT
+    /// TELL A NOTE FROM A CLICK: a 1 ms transient and a 100 ms note can reach the same peak and
+    /// only one of them is music. RMS is the shortest honest measure of how much of the time
+    /// anything was sounding, and `rms() / peak` reads as a crude duty cycle.
+    double sumSquares{ 0.0 };
+    long long sumCount{ 0 };
 
     void merge(const RenderStats& other) noexcept;
     /// Render time as a fraction of real time: 1.0 means the block took exactly as long to
     /// compute as it takes to play, which is a dropout at the next interruption.
     [[nodiscard]] double worstLoad(double sampleRate, int blockSize) const noexcept;
     [[nodiscard]] double meanLoad(double sampleRate) const noexcept;
+    /// Root mean square over every sample rendered. 0 when nothing was rendered.
+    [[nodiscard]] double rms() const noexcept;
 };
 
 // ---------------------------------------------------------------------------------------------

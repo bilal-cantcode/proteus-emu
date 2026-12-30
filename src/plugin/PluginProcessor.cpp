@@ -1309,30 +1309,31 @@ void ProteusEmuProcessor::writeArpSettingsToParameters(const PresetArpSettings& 
     set(scopeParamId(params::Scope::Seq, "arp", "octave_range"),
         static_cast<float>(proteus::arpOctaveRangeFromPreset(a.extensionCount,
                                                              a.extensionInterval)));
-    // GATE IS DELIBERATELY NOT TAKEN IN PATTERN MODE, and this is the one place where applying
-    // the decode literally made the feature worse rather than better.
+    // GATE APPLIES IN EVERY MODE, PATTERN INCLUDED, and it scales the step's own length there.
     //
-    // 296 of the 493 factory presets that ship with the arpeggiator on store 1 in that field, and
-    // 288 of those are in Pattern mode. Applied as a gate percentage it sounds every note for 1%
-    // of its step: the first version of this patch loaded "arp:X-light" correctly and played it
-    // at a peak of 0.000007 against a dry note of 0.004290, which is inaudible -- the same
-    // complaint the whole feature exists to fix, arrived by a new route.
+    // This used to be skipped in Pattern mode. The reasoning was that Gate is "a percentage of the
+    // Note Value" (XL-7 manual p232) and that Note Value "has no effect when the mode is set to
+    // pattern" (p231), so a percentage of an ignored quantity is itself ignored. The manual
+    // refutes that seven pages later, in the description of Tie -- a command that exists only
+    // inside an arpeggiator pattern, and so only in Pattern mode (p239):
     //
-    // The hardware's own rule resolves it. The XL-7 manual defines Gate Time as a percentage of
-    // the NOTE VALUE ("Just as Note Value defines the length of a note, the Gate Time sets the
-    // percentage of the Note Value time played", p232), and says of Note Value that it "has no
-    // effect when the mode is set to pattern" (p231) -- because in Pattern mode the step's own
-    // DUR field is the length, which is exactly what `ArpPattern.h` says too. A parameter
-    // measured as a percentage of something the mode ignores is itself ignored.
+    //     "IMPORTANT: The Gate function in the arpeggiator MUST be set to 100% when using the
+    //      tie function, otherwise the tied note is retriggered instead of extended."
     //
-    // Note also that the 1s and the 100s split cleanly BY ROM rather than by preset -- eight ROMs
-    // store 1 in nearly every preset and three store 100 -- which is the signature of an
-    // unwritten default in the dump, not of a musical decision anybody made 296 times.
+    // A control the mode ignored could not retrigger a tie. What Gate scales in Pattern mode is
+    // the step's own DUR, which is the only thing that sets a note's length there -- and that is
+    // already what `ArpPlayer` does with `seq_feel_gate` and what `kSeqSpecs` says it means.
     //
-    // So in Pattern mode the master Gate is left exactly where the player put it, and in the
-    // chord modes, where the manual says it applies, the preset's value is used.
-    if (a.mode != PresetArpMode::Pattern)
-        set(scopeParamId(params::Scope::Seq, "feel", "gate"), static_cast<float>(a.gatePercent));
+    // What actually broke the first attempt was the VALUE, not the mode: 296 of the 493 enabled
+    // factory arps store 1, and taken as one percent that sounds every note for 0.4 to 10 ms --
+    // "arp:X-light" loaded correctly and played at a peak of 0.000007 against a dry note of
+    // 0.004290. `PresetArp.h` sets out why a stored 1 is an unwritten field rather than a 1%
+    // gate (whole ROMs carry it for every preset; the same preset carries 60 and 87 in the ROM
+    // that kept the designer's value), and `effectiveGatePercent()` substitutes the hardware's
+    // documented 100% there. The other 197 presets -- 184 of them in Pattern mode -- get the gate
+    // their designer chose, which until now was thrown away.
+    set(scopeParamId(params::Scope::Seq, "feel", "gate"),
+        static_cast<float>(a.effectiveGatePercent()));
     set(scopeParamId(params::Scope::Seq, "feel", "hold"), a.latch ? 1.0f : 0.0f);
 
     arpKeyStart.store(static_cast<std::uint8_t>(proteus::arpKeyStartFromPreset(a.sync)),

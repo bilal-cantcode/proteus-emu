@@ -104,6 +104,8 @@ void RenderStats::merge(const RenderStats& o) noexcept
     nonFinite    += o.nonFinite;
     subnormal    += o.subnormal;
     silentBlocks += o.silentBlocks;
+    sumSquares   += o.sumSquares;
+    sumCount     += o.sumCount;
     totalSeconds += o.totalSeconds;
     worstBlockSeconds = std::max(worstBlockSeconds, o.worstBlockSeconds);
 }
@@ -268,6 +270,11 @@ void Rig::chordOff(int lowest, int count)
     for (int i = 0; i < count; ++i) noteOff(juce::jlimit(0, 127, lowest + i));
 }
 
+double RenderStats::rms() const noexcept
+{
+    return sumCount > 0 ? std::sqrt(sumSquares / static_cast<double>(sumCount)) : 0.0;
+}
+
 RenderStats Rig::renderBlocks(int blocks)
 {
     RenderStats stats;
@@ -301,6 +308,8 @@ RenderStats Rig::renderBlocks(int blocks)
                 if (v != 0.0f && std::fpclassify(v) == FP_SUBNORMAL) ++stats.subnormal;
                 const float a = std::abs(v);
                 if (a > blockPeak) blockPeak = a;
+                stats.sumSquares += static_cast<double>(v) * static_cast<double>(v);
+                ++stats.sumCount;
                 if (v != 0.0f) stats.lastNonZeroSample = b * blockSize_ + s;
             }
         }
