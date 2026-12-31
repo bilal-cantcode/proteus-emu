@@ -43,6 +43,15 @@ private:
     void chooseBank();
     void applyScale();
 
+    /// Points the picker, the patch volume knob and the on-screen keyboard at one of the sixteen
+    /// parts. 1-based, as the selector and the parameter ids are. Message thread.
+    void setSelectedPart(int part1Based);
+    /// Rewrites the line that says which channel the selected part answers, and whether the
+    /// deep-edit pages belong to it. Cheap; called from the timer and on every part change.
+    void refreshPartChannelLabel();
+    /// "Category / Name" for a preset index of the live bank, or an empty string for -1.
+    [[nodiscard]] juce::String presetNameFor(int presetIndex) const;
+
     /// Works out which step the host transport is currently on, from the ppq position the audio
     /// thread stored and the pattern's own durations. Done here, on the UI thread, because it is a
     /// branchy walk over 32 steps that has no business anywhere near `processBlock`.
@@ -93,6 +102,13 @@ private:
     /// 2..7 so the mapped row always lands inside the keyboard's available range.
     int keyboardBaseOctave{ 4 };
     juce::ComboBox partSelector;
+    /// Which of the sixteen parts the window is working on, 0-based. The selector's own id is
+    /// this plus one.
+    int selectedPart{ 0 };
+    juce::Label partChannel;
+    /// The selected part's `setup/channel` parameter, resolved once per part change rather than
+    /// hashed out of the APVTS on every one of the timer's forty ticks a second.
+    std::atomic<float>* selectedPartChannel{ nullptr };
     juce::Label patternName, statusLine, voiceReadout;
     LevelMeter meter;
     std::unique_ptr<ParamKnob> patchVolume;

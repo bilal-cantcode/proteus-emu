@@ -1942,11 +1942,15 @@ void checkWorstCaseCpu(Report& report, const Options& opt)
                         worstGatedLine.c_str(), outlier, jitter));
     }
 
-    // The bar asks for 16 parts and a Pi. Neither exists here, and saying so is the point.
+    // The bar asks for 16 parts and a Pi. The Pi does not exist here; the 16 parts now do.
     report.pending("worst-case-cpu-16-parts",
-                   "the figure above is ONE part. proteus::VoiceEngine is mono-timbral on this "
-                   "branch (there is no per-part voice allocation to drive), so 16 parts with all "
-                   "layers cannot be rendered at all yet, let alone budgeted");
+                   "the figure above is ONE part, and this is still not the 16-part BUDGET -- "
+                   "the filter sweep and the percentile gating above have not been run across "
+                   "sixteen parts. What has: `multitimbral-16-part-load` plays a chord on each of "
+                   "the sixteen channels and reports the voices, the worst block and the "
+                   "finiteness. The old reason given here -- that the engine is mono-timbral and "
+                   "sixteen parts cannot be rendered at all -- stopped being true when the parts "
+                   "were wired to their parameters and to the channel map");
     report.pending("worst-case-cpu-pi",
                    fmt("measured on %s only. No Raspberry Pi is reachable from this machine, and "
                        "an ARM figure extrapolated from an M-series Mac would be a guess with a "
@@ -3221,6 +3225,541 @@ void checkPresetArp(Report& report, const Options& opt)
                 + ", RMS " + std::to_string(realClicky.rms())
                 + " -- which is what this feature sounded like before the gate was read "
                   "correctly" + writtenNote + ".");
+}
+
+
+// =============================================================================================
+// ADR 0004 — sixteen parts, one shared pool, one mixer strip each
+//
+// WHY THIS CHECK EXISTS AND WHAT IT CAUGHT. The multitimbral engine was built and unit-tested
+// months before anything could reach it: `VoiceEngine::setPart`, `partAudible`, `anySoloed` and
+// the per-part gates all had tests, the 192 `part<N>_*` parameters were in the frozen contract,
+// and in between the two there was nothing. The parameters were latched into `PartState` every
+// block but the MIDI input still read `part = channel` as a cast, so `part<N>_setup_channel` was
+// a control with no reader -- Off did not silence a part and two parts could not share a channel.
+// The editor's part selector listed sixteen entries and disabled fifteen of them.
+//
+// None of that could fail a check, because every other check in this file sends on channel 1 and
+// measures part 1. So this one sends on several channels and measures which part answered.
+//
+// EVERY PER-PART CONTROL IS NOTE-ON LATCHED, which decides the shape of the measurements below.
+// `VoiceEngine::noteOn` applies solo, mute, key range, velocity range and transpose, and
+// `startVoice` latches volume, pan and bus into the lane. So a fader moved under a held note does
+// not move that note -- by design, see the header -- and every measurement here therefore sets
+// the control, then plays a note, then measures. Measuring a held note would report every one of
+// these controls as dead.
+// =============================================================================================
+void checkMultitimbralParts(Report& report, const Options& opt)
+{
+    using proteus::ui::partParamId;
+
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("multitimbral-parts", "no audible bank: " + message.toStdString());
+        return;
+    }
+
+    auto& proc = rig.processor();
+
+    // Master back off the +6 dB `bringUp` leaves it at: two parts sounding at once at +6 dB is a
+    // clipped measurement, and the stacking case below deliberately plays two.
+    rig.setParamValue(volumeId(), -6.0f);
+
+    // Every part to a known strip: its own channel, unmuted, unsoloed, centred, 0 dB. These are
+    // the contract's own defaults, set explicitly so the check does not silently depend on them.
+    const auto resetParts = [&] {
+        for (int part = 1; part <= params::kNumParts; ++part) {
+            rig.setParamValue(partParamId(part, "setup", "channel"), static_cast<float>(part));
+            rig.setParamValue(partParamId(part, "mix",   "mute"),  0.0f);
+            rig.setParamValue(partParamId(part, "setup", "solo"),  0.0f);
+            rig.setParamValue(partParamId(part, "mix",   "pan"),   0.0f);
+            rig.setParamValue(partParamId(part, "mix",   "level"), 0.0f);
+        }
+        rig.renderBlocks(2);
+    };
+
+    // All sixteen channels panicked, then rendered out. `allNotesOff` is per part and immediate,
+    // so this leaves the pool genuinely empty rather than decaying.
+    const auto silence = [&] {
+        for (int ch = 1; ch <= 16; ++ch) rig.ccCh(ch, 123, 0);
+        rig.renderBlocks(4);
+    };
+
+    /// Plays one note on `channel` and measures what came out. Two blocks of settle first, so the
+    /// parameters set just above are latched before the note starts.
+    const auto playOn = [&](int channel, int note = 60, int blocks = 60) {
+        silence();
+        rig.renderBlocks(2);
+        rig.noteOnCh(channel, note, 100);
+        const RenderStats st = rig.renderBlocks(blocks);
+        rig.noteOffCh(channel, note);
+        return st;
+    };
+
+    constexpr double kAudible = 1.0e-4;   ///< RMS below this is silence for these purposes
+
+    resetParts();
+
+    // -----------------------------------------------------------------------------------------
+    // 1. A note on channel N reaches part N, AND NOTHING ELSE.
+    //
+    // Muting the target part is what makes this conclusive. "Channel 9 made a sound" would also
+    // be true if every channel landed on part 1; "channel 9 made a sound, and muting part 9 alone
+    // silenced it" can only be true if channel 9 is part 9.
+    // -----------------------------------------------------------------------------------------
+    const int probeChannels[] = { 1, 2, 5, 9, 16 };
+    std::string routing;
+    for (const int ch : probeChannels) {
+        resetParts();
+        const RenderStats open = playOn(ch);
+
+        rig.setParamValue(partParamId(ch, "mix", "mute"), 1.0f);
+        const RenderStats muted = playOn(ch);
+        rig.setParamValue(partParamId(ch, "mix", "mute"), 0.0f);
+
+        routing += fmt("ch%d %.5f/%.5f  ", ch, open.rms(), muted.rms());
+
+        if (!(open.rms() > kAudible)) {
+            report.fail("multitimbral-parts",
+                        fmt("a note on MIDI channel %d produced silence (RMS %.8f) with every "
+                            "part unmuted -- channel %d reaches no part at all. %s",
+                            ch, open.rms(), ch, routing.c_str()));
+            return;
+        }
+        if (muted.rms() > kAudible) {
+            report.fail("multitimbral-parts",
+                        fmt("muting part %d did not silence MIDI channel %d (RMS %.8f, was "
+                            "%.8f) -- either the mute is not reaching the engine or that channel "
+                            "is landing on a different part. %s",
+                            ch, ch, muted.rms(), open.rms(), routing.c_str()));
+            return;
+        }
+    }
+    resetParts();
+
+    // -----------------------------------------------------------------------------------------
+    // 2. MIDI Channel "Off" means Off.
+    //
+    // Choice index 0 of `part<N>_setup_channel`. Before the channel map existed this parameter
+    // had no reader at all, so a part set to Off went on answering its channel.
+    // -----------------------------------------------------------------------------------------
+    rig.setParamValue(partParamId(4, "setup", "channel"), 0.0f);
+    const RenderStats off = playOn(4);
+    rig.setParamValue(partParamId(4, "setup", "channel"), 4.0f);
+    const RenderStats back = playOn(4);
+    if (off.rms() > kAudible) {
+        report.fail("multitimbral-parts",
+                    fmt("part 4 set to MIDI Channel Off still answered channel 4 (RMS %.8f)",
+                        off.rms()));
+        return;
+    }
+    if (!(back.rms() > kAudible)) {
+        report.fail("multitimbral-parts",
+                    fmt("part 4 went silent and stayed silent after its channel was set back to "
+                        "4 (RMS %.8f)", back.rms()));
+        return;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 3. Two parts on one channel both sound: the stack ADR 0005 §2 asks for.
+    //
+    // Measured in VOICES as well as level, because two parts playing the same synthetic preset
+    // produce almost exactly twice the energy and almost exactly twice the voices, and the voice
+    // count cannot be explained by anything else.
+    // -----------------------------------------------------------------------------------------
+    resetParts();
+    silence();
+    rig.renderBlocks(2);
+    rig.noteOnCh(1, 60, 100);
+    const RenderStats single = rig.renderBlocks(20);
+    const int singleVoices = rig.activeVoices();
+    rig.noteOffCh(1, 60);
+
+    rig.setParamValue(partParamId(2, "setup", "channel"), 1.0f);   // part 2 joins channel 1
+    silence();
+    rig.renderBlocks(2);
+    rig.noteOnCh(1, 60, 100);
+    const RenderStats stacked = rig.renderBlocks(20);
+    const int stackedVoices = rig.activeVoices();
+    rig.noteOffCh(1, 60);
+    resetParts();
+
+    if (stackedVoices <= singleVoices) {
+        report.fail("multitimbral-parts",
+                    fmt("setting part 2 to MIDI channel 1 did not stack it onto part 1: one key "
+                        "started %d voices alone (RMS %.6f) and %d with both parts listening "
+                        "(RMS %.6f). Two patches on one key is the whole point of a per-part "
+                        "input channel.",
+                        singleVoices, single.rms(), stackedVoices, stacked.rms()));
+        return;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 4. Level. -60 dB is the contract's floor and it has to mean SILENT, not quiet: a fader at
+    //    the bottom of its travel that still passes 0.1% of the signal is a fader that cannot be
+    //    used to drop a part out of a mix.
+    // -----------------------------------------------------------------------------------------
+    rig.setParamValue(partParamId(1, "mix", "level"), 0.0f);
+    const RenderStats unity = playOn(1);
+    rig.setParamValue(partParamId(1, "mix", "level"), -12.0f);
+    const RenderStats quiet = playOn(1);
+    rig.setParamValue(partParamId(1, "mix", "level"), -60.0f);
+    const RenderStats floored = playOn(1);
+    rig.setParamValue(partParamId(1, "mix", "level"), 0.0f);
+
+    if (floored.rms() > kAudible) {
+        report.fail("multitimbral-parts",
+                    fmt("part 1 at the fader's -60 dB floor still sounded (RMS %.8f against %.8f "
+                        "at 0 dB) -- the bottom of the fader is not silence", floored.rms(),
+                        unity.rms()));
+        return;
+    }
+    // -12 dB is a quarter of the amplitude. Checked loosely, as a band rather than a figure: the
+    // preset's own trim and envelope ride on top and a tight assertion here would be measuring
+    // those instead.
+    const double quietRatio = unity.rms() > 0.0 ? quiet.rms() / unity.rms() : -1.0;
+    if (!(quietRatio > 0.12 && quietRatio < 0.45)) {
+        report.fail("multitimbral-parts",
+                    fmt("part 1 at -12 dB measured %.4f of its level at 0 dB (RMS %.6f against "
+                        "%.6f); -12 dB is 0.251, so the fader is not a dB fader",
+                        quietRatio, quiet.rms(), unity.rms()));
+        return;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 5. Solo. Any solo mutes every part that is not soloed (ADR 0004 §4), so soloing part 2 has
+    //    to silence channel 1 without anybody touching part 1's own mute.
+    // -----------------------------------------------------------------------------------------
+    resetParts();
+    rig.setParamValue(partParamId(2, "setup", "solo"), 1.0f);
+    const RenderStats soloedOther = playOn(1);   // part 1: not soloed, so muted by part 2's solo
+    const RenderStats soloedSelf  = playOn(2);   // part 2: the soloed one
+    rig.setParamValue(partParamId(2, "setup", "solo"), 0.0f);
+    const RenderStats afterSolo   = playOn(1);
+
+    if (soloedOther.rms() > kAudible) {
+        report.fail("multitimbral-parts",
+                    fmt("part 2 soloed and part 1 still sounded (RMS %.8f) -- a solo that does "
+                        "not mute anything is not a solo", soloedOther.rms()));
+        return;
+    }
+    if (!(soloedSelf.rms() > kAudible)) {
+        report.fail("multitimbral-parts",
+                    fmt("part 2 soloed and part 2 itself was silent (RMS %.8f)",
+                        soloedSelf.rms()));
+        return;
+    }
+    if (!(afterSolo.rms() > kAudible)) {
+        report.fail("multitimbral-parts",
+                    fmt("part 1 did not come back after the solo was cleared (RMS %.8f)",
+                        afterSolo.rms()));
+        return;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 6. Pan, measured as left-minus-right. A PAN CONTROL IS INVISIBLE TO TOTAL RMS -- equal
+    //    power takes exactly as much out of one channel as it puts into the other -- so a working
+    //    pan and a dead one measure identically unless the two channels are read apart. That is
+    //    what `RenderStats::balance()` is for. -64 is hard left, which is +1 here.
+    // -----------------------------------------------------------------------------------------
+    resetParts();
+    const RenderStats centred = playOn(1);
+    rig.setParamValue(partParamId(1, "mix", "pan"), -64.0f);
+    const RenderStats left = playOn(1);
+    rig.setParamValue(partParamId(1, "mix", "pan"), 63.0f);
+    const RenderStats right = playOn(1);
+    rig.setParamValue(partParamId(1, "mix", "pan"), 0.0f);
+
+    if (!(left.balance() > centred.balance() + 0.25
+          && right.balance() < centred.balance() - 0.25)) {
+        report.fail("multitimbral-parts",
+                    fmt("part 1's pan did not move the stereo image: balance %.4f at -64 (hard "
+                        "left), %.4f centred, %.4f at +63 (hard right). Total RMS was %.6f, "
+                        "%.6f and %.6f -- unchanged, which is exactly why this is measured as a "
+                        "balance and not as a level.",
+                        left.balance(), centred.balance(), right.balance(),
+                        left.rms(), centred.rms(), right.rms()));
+        return;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 7. A patch can be put on a part other than part 1, and the part remembers which.
+    //    Whether those patches SOUND different is `multitimbral-presets`, below, because it needs
+    //    real preset data to mean anything.
+    // -----------------------------------------------------------------------------------------
+    resetParts();
+    const int wanted[] = { 0, 1, 1, 0 };
+    const int onParts[] = { 0, 1, 6, 15 };   // 0-based: parts 1, 2, 7 and 16
+    int placed = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (!proc.setPartPreset(onParts[i], wanted[i])) continue;
+        if (proc.partPresetIndex(onParts[i]) != wanted[i]) {
+            report.fail("multitimbral-parts",
+                        fmt("part %d was pointed at preset %d and reports preset %d",
+                            onParts[i] + 1, wanted[i], proc.partPresetIndex(onParts[i])));
+            return;
+        }
+        ++placed;
+    }
+    if (placed < 2) {
+        report.fail("multitimbral-parts",
+                    fmt("only %d of 4 parts accepted a preset -- setPartPreset is refusing parts "
+                        "other than 0", placed));
+        return;
+    }
+
+    // Every part that was given a patch must still play it on its own channel.
+    for (int i = 0; i < 4; ++i) {
+        const int channel = onParts[i] + 1;
+        const RenderStats st = playOn(channel);
+        if (!(st.rms() > kAudible)) {
+            report.fail("multitimbral-parts",
+                        fmt("part %d was given preset %d and then played nothing on channel %d "
+                            "(RMS %.8f)", channel, wanted[i], channel, st.rms()));
+            return;
+        }
+    }
+
+    silence();
+
+    // Built in pieces because `fmt` truncates at 512 characters, and a verdict that loses its
+    // last three measurements to a buffer is the kind of thing this rig exists not to do.
+    const std::string detail =
+        std::string("sixteen parts are reachable and every control on the strip moves the audio. ")
+        + "Channel-to-part, as open/muted RMS: " + routing
+        + fmt("-- muting part N silences channel N and nothing else. Part 4 set to MIDI Channel "
+              "Off: RMS %.8f, and %.6f when set back. ", off.rms(), back.rms())
+        + fmt("Part 2 moved onto channel 1 took one key from %d voices (RMS %.6f) to %d (RMS "
+              "%.6f). ", singleVoices, single.rms(), stackedVoices, stacked.rms())
+        + fmt("Fader: %.6f at 0 dB, %.6f at -12 dB (%.3f of unity, -12 dB is 0.251), %.8f at the "
+              "-60 dB floor. ", unity.rms(), quiet.rms(), quietRatio, floored.rms())
+        + fmt("Solo on part 2: part 1 %.8f, part 2 %.6f, part 1 %.6f again once cleared. ",
+              soloedOther.rms(), soloedSelf.rms(), afterSolo.rms())
+        + fmt("Pan: balance %.4f hard left, %.4f centred, %.4f hard right at an essentially "
+              "unchanged RMS of %.6f/%.6f/%.6f -- which is why pan is measured as a balance. ",
+              left.balance(), centred.balance(), right.balance(),
+              left.rms(), centred.rms(), right.rms())
+        + fmt("%d of 4 parts took a patch of their own and played it on their own channel.",
+              placed);
+
+    report.pass("multitimbral-parts", detail);
+
+    // -----------------------------------------------------------------------------------------
+    // 8. All sixteen parts playing at once, which is what the shared pool of ADR 0004 decision 2
+    //    actually has to survive. `worst-case-cpu-16-parts` has stood PENDING saying the engine
+    //    is mono-timbral and sixteen parts "cannot be rendered at all yet"; that is no longer
+    //    true, so here is the measurement, taken in this check because it belongs with the parts.
+    //
+    //    NOT A BUDGET VERDICT. The budget is `worst-case-cpu`, which sweeps filter types and
+    //    percentiles on one part; this is the shape question that one cannot ask -- does the pool
+    //    stay finite, stay bounded and keep sounding with sixteen parts and a chord on each.
+    // -----------------------------------------------------------------------------------------
+    resetParts();
+    silence();
+    rig.renderBlocks(2);
+    for (int ch = 1; ch <= 16; ++ch) rig.chordOnCh(ch, 48 + ch, 4, 100);
+    const RenderStats sixteen = rig.renderBlocks(200);
+    const int sixteenVoices = rig.activeVoices();
+    const double load = sixteen.worstLoad(rig.sampleRate(), rig.blockSize());
+    for (int ch = 1; ch <= 16; ++ch) rig.chordOffCh(ch, 48 + ch, 4);
+    silence();
+
+    if (sixteen.nonFinite > 0) {
+        report.fail("multitimbral-16-part-load",
+                    fmt("sixteen parts playing at once produced %d non-finite samples",
+                        sixteen.nonFinite));
+        return;
+    }
+    if (sixteenVoices <= singleVoices) {
+        report.fail("multitimbral-16-part-load",
+                    fmt("a chord on each of sixteen channels left only %d voices sounding, no "
+                        "more than one part's %d -- the pool is not being shared across parts",
+                        sixteenVoices, singleVoices));
+        return;
+    }
+    report.pass("multitimbral-16-part-load",
+                fmt("sixteen parts, a four-note chord on each of the sixteen channels: %d voices "
+                    "sounding out of a pool of %d, peak %.4f, RMS %.6f, zero non-finite and zero "
+                    "subnormal samples over %d blocks. Worst block was %.1f%% of real time on ",
+                    sixteenVoices, proteus::VoiceEngine::kMaxVoices, static_cast<double>(sixteen.peak),
+                    sixteen.rms(), sixteen.blocks, load * 100.0)
+                + machineDescription().toStdString()
+                + fmt(" at %.0f kHz / %d samples. This is the SHAPE, not the budget: "
+                      "`worst-case-cpu` owns the budget and sweeps filter types to find it.",
+                      rig.sampleRate() / 1000.0, rig.blockSize()));
+
+    // -----------------------------------------------------------------------------------------
+    // 9. A reloaded session puts each part's patch back.
+    //
+    // A preset selection is an index into whichever bank is loaded, so it is NOT an automatable
+    // parameter and does not travel in the APVTS -- `state-roundtrip` above therefore cannot see
+    // it. It goes in the plugin's own state beside the banks folder and the arp pattern, and this
+    // is what proves it comes back: set a different patch on four parts, save, restore into a
+    // fresh instance, and ask each part what it is pointed at.
+    //
+    // The spread uses whatever the bank has. Two presets is enough -- the question is whether the
+    // per-part selection survives at all, not how many distinct patches there are.
+    // -----------------------------------------------------------------------------------------
+    {
+        // How many distinct indices this bank will take, asked rather than assumed, and capped
+        // at eight: the question is whether a per-part selection survives, and eight distinct
+        // patches answer it as well as five hundred would. Probed on part 15 rather than part 0
+        // so it does not drag the deep-edit parameter publish and the preset-arp lookup through
+        // eight iterations for nothing.
+        int top = 0;
+        for (int i = 1; i < 8; ++i) {
+            if (!proc.setPartPreset(15, i)) break;
+            top = i;
+        }
+
+        std::array<int, proteus::VoiceEngine::kNumParts> want{};
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
+            want[static_cast<std::size_t>(part)] = (part * 7) % (top + 1);
+            proc.setPartPreset(part, want[static_cast<std::size_t>(part)]);
+        }
+
+        juce::MemoryBlock saved;
+        proc.getStateInformation(saved);
+
+        Rig restored{ opt.bankDir };
+        juce::String restoreMessage;
+        if (!restored.waitForBank(15000, restoreMessage)) {
+            report.pending("multitimbral-state",
+                           "the second instance never published a bank: "
+                               + restoreMessage.toStdString());
+            return;
+        }
+        restored.processor().setStateInformation(saved.getData(),
+                                                 static_cast<int>(saved.getSize()));
+        Rig::pump(50);
+
+        std::string got;
+        int wrong = 0;
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
+            const int landed = restored.processor().partPresetIndex(part);
+            got += std::to_string(landed) + (part == proteus::VoiceEngine::kNumParts - 1 ? "" : ",");
+            if (landed != want[static_cast<std::size_t>(part)]) ++wrong;
+        }
+
+        std::string expected;
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+            expected += std::to_string(want[static_cast<std::size_t>(part)])
+                      + (part == proteus::VoiceEngine::kNumParts - 1 ? "" : ",");
+
+        if (wrong > 0) {
+            report.fail("multitimbral-state",
+                        fmt("%d of %d parts reloaded pointing at the wrong patch. Saved [%s], "
+                            "restored [%s]. A session with a bass on part 2 and a lead on part 3 "
+                            "is a session that has to come back that way.",
+                            wrong, proteus::VoiceEngine::kNumParts, expected.c_str(), got.c_str()));
+            return;
+        }
+        report.pass("multitimbral-state",
+                    fmt("all %d parts reloaded pointing at the patch they were saved with, over "
+                        "%d distinct presets: [%s]. The selection is not a parameter -- it is an "
+                        "index into whichever bank is loaded -- so `state-roundtrip` cannot see "
+                        "it and this is the only check that does.",
+                        proteus::VoiceEngine::kNumParts, top + 1, got.c_str()));
+    }
+}
+
+// =============================================================================================
+// Do two DIFFERENT patches on two different parts actually sound different?
+//
+// Separate from the check above because it is the one part of this that the synthetic fixture
+// cannot answer. Every preset the rig generates has the same four zones over the same four
+// samples -- deliberately, so the corpus stays free of anything derived from `banks/` -- so two
+// of them playing the same note produce the same audio and a difference measured here would mean
+// the fixture had changed, not the plugin. Point PROTEUS_RIG_BANK at a real ROM and it measures.
+// =============================================================================================
+void checkMultitimbralPresets(Report& report, const Options& opt)
+{
+    using proteus::ui::partParamId;
+
+    if (!opt.realBank) {
+        report.pending("multitimbral-presets",
+                       "every synthetic preset has the same zones over the same samples, so two "
+                       "of them on two parts cannot differ -- set PROTEUS_RIG_BANK to a real "
+                       ".exb to measure whether two patches on two parts sound different");
+        return;
+    }
+
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("multitimbral-presets", "no audible bank: " + message.toStdString());
+        return;
+    }
+
+    auto& proc = rig.processor();
+    rig.setParamValue(volumeId(), -6.0f);
+    for (int part = 1; part <= params::kNumParts; ++part) {
+        rig.setParamValue(partParamId(part, "setup", "channel"), static_cast<float>(part));
+        rig.setParamValue(partParamId(part, "mix", "mute"), 0.0f);
+        rig.setParamValue(partParamId(part, "mix", "level"), 0.0f);
+    }
+    rig.renderBlocks(2);
+
+    // Four parts, four presets spread across the ROM rather than adjacent, because neighbouring
+    // presets in a factory bank are often variations of one another.
+    struct Placed { int part; int preset; double rms; float peak; };
+    std::vector<Placed> placed;
+    const int spread[] = { 3, 47, 101, 160 };
+    for (int i = 0; i < 4; ++i) {
+        const int part = i;                       // parts 1-4, 0-based here
+        if (!proc.setPartPreset(part, spread[i])) continue;
+        placed.push_back(Placed{ part, spread[i], 0.0, 0.0f });
+    }
+    if (placed.size() < 3) {
+        report.pending("multitimbral-presets",
+                       "this ROM would not take three of the four preset indices probed");
+        return;
+    }
+
+    for (auto& p : placed) {
+        for (int ch = 1; ch <= 16; ++ch) rig.ccCh(ch, 123, 0);
+        rig.renderBlocks(4);
+        rig.noteOnCh(p.part + 1, 60, 100);
+        const RenderStats st = rig.renderBlocks(300);
+        rig.noteOffCh(p.part + 1, 60);
+        p.rms  = st.rms();
+        p.peak = st.peak;
+    }
+
+    std::string detail;
+    int silent = 0;
+    for (const auto& p : placed) {
+        detail += fmt("part %d preset %d RMS %.6f peak %.4f;  ", p.part + 1, p.preset, p.rms,
+                      static_cast<double>(p.peak));
+        if (!(p.rms > 1.0e-4)) ++silent;
+    }
+
+    if (silent > 0) {
+        report.fail("multitimbral-presets",
+                    fmt("%d of %d parts given a patch of their own rendered silence. ",
+                        silent, static_cast<int>(placed.size()))
+                    + detail);
+        return;
+    }
+
+    std::vector<double> levels;
+    for (const auto& p : placed) levels.push_back(p.rms);
+    std::sort(levels.begin(), levels.end());
+    const auto end = std::unique(levels.begin(), levels.end());
+    const auto distinct = static_cast<int>(std::distance(levels.begin(), end));
+    if (distinct <= 1) {
+        report.fail("multitimbral-presets",
+                    "every part produced an IDENTICAL level with a different patch on each -- "
+                    "setPartPreset is publishing to one part, or to none. " + detail);
+        return;
+    }
+
+    report.pass("multitimbral-presets",
+                fmt("%d parts, a different real patch on each, %d distinct levels and none "
+                    "silent -- a patch put on part N is what part N plays. ",
+                    static_cast<int>(placed.size()), distinct)
+                + detail);
 }
 
 }  // namespace proteus::rig

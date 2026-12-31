@@ -65,6 +65,16 @@ constexpr const char* kStateRoot    = "ProteusEmuState";
 constexpr const char* kBanksRootKey = "banksRoot";
 constexpr const char* kPatternKey   = "arpPattern";
 constexpr const char* kVersionKey   = "stateVersion";
+/// Which preset each of the sixteen parts is pointed at, as a comma-separated list of indices
+/// into the loaded bank, -1 for "nothing published".
+///
+/// NOT PARAMETERS, deliberately. A preset selection is an index into whichever bank happens to be
+/// loaded, so as an automatable parameter it would mean a different patch in every ROM and the
+/// host would record nonsense. It travels here, beside the banks folder and the arp pattern,
+/// which are the same kind of thing. A missing property leaves every part where the bank load
+/// put it, so an older session still loads (docs/11: a session that will not reload is a set that
+/// does not happen).
+constexpr const char* kPartPresetsKey = "partPresets";
 
 /// How long the master gain takes to reach a new value. Short enough to feel immediate on a
 /// fader, long enough that a jumped automation value is a ramp rather than an edge.
@@ -131,7 +141,6 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     // APVTS and the floats behind them are lock-free atomics.
     const auto raw = [this](const juce::String& id) { return apvts.getRawParameterValue(id); };
     engineParams.masterVolume    = raw(scopeParamId(params::Scope::Global, "master", "volume"));
-    engineParams.partLevel       = raw(partParamId(1, "mix", "level"));
     engineParams.masterTranspose = raw(scopeParamId(params::Scope::Global, "master", "transpose"));
     for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) {
         engineParams.macro[m]   = raw(scopeParamId(params::Scope::Macro, "knob", "value", m + 1));
@@ -175,7 +184,15 @@ ProteusEmuProcessor::ProteusEmuProcessor()
         pp.output    = raw(partParamId(n, "mix",   "output"));
         pp.sendA     = raw(partParamId(n, "mix",   "send"));
         pp.sendB     = raw(partParamId(n, "mix",   "send_b"));
+        pp.channel   = raw(partParamId(n, "setup", "channel"));
+        pendingPartPreset[static_cast<std::size_t>(part)].store(-1, std::memory_order_relaxed);
     }
+
+    // The channel map, before the first block rather than inside it: `handleMidi` reads it and a
+    // note arriving in block one must not be dropped because nothing had built it yet.
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+        channelParts[static_cast<std::size_t>(part)] =
+            static_cast<std::uint16_t>(1u << static_cast<unsigned>(part));
 
     // Read from the contract rather than written here as a literal, so the bottom of the fader is
     // silence even if the spec's minimum moves.
@@ -339,16 +356,24 @@ void ProteusEmuProcessor::releaseResources()
 
 float ProteusEmuProcessor::currentMasterGain() const noexcept
 {
-    // Two levels, multiplied: the patch's own and the instrument's output. Both are dB and both
-    // floor at the same silence point, so either one alone can close the gate.
-    float db = 0.0f;
-    if (engineParams.masterVolume != nullptr)
-        db += engineParams.masterVolume->load(std::memory_order_relaxed);
-    else
-        return 1.0f;
-    if (engineParams.partLevel != nullptr)
-        db += engineParams.partLevel->load(std::memory_order_relaxed);
-    return juce::Decibels::decibelsToGain(db, masterVolumeFloorDb);
+    // THE INSTRUMENT'S OUTPUT LEVEL, AND ONLY THAT. `part1_mix_level` used to be summed in here
+    // as well, back when nothing read `PartState` and a knob on the top bar was the only way the
+    // patch's own fader could reach anything. It is read now -- `latchParameters` pushes all
+    // sixteen strips into the engine and `VoiceEngine::noteOn` spends `PartState::volume` as a
+    // note-on gain -- so leaving it here applied it twice, and two things followed, both of them
+    // wrong on a sixteen-part instrument:
+    //
+    //   * part 1's fader moved in DOUBLE dB. Measured by `multitimbral-parts`: -12 dB on the
+    //     strip came out at 0.063 of unity, which is 0.251 squared, where every other part's
+    //     fader came out at 0.251 as the contract says.
+    //   * it attenuated THE WHOLE OUTPUT. Pulling part 1 down pulled parts 2-16 down with it,
+    //     so the mixer could not be used to balance anything -- the one thing a mixer is for.
+    //
+    // The engine is the right place and the only place. The top bar's knob is unchanged; it now
+    // moves part 1's strip and nothing else, which is what its own label claims.
+    if (engineParams.masterVolume == nullptr) return 1.0f;
+    return juce::Decibels::decibelsToGain(
+        engineParams.masterVolume->load(std::memory_order_relaxed), masterVolumeFloorDb);
 }
 
 int ProteusEmuProcessor::latchedVoiceLimit() const noexcept
@@ -387,8 +412,22 @@ void ProteusEmuProcessor::latchParameters() noexcept
     const auto readBool = [](std::atomic<float>* p) {
         return p != nullptr && p->load(std::memory_order_relaxed) >= 0.5f;
     };
+    // THE INPUT CHANNEL MAP, rebuilt here beside the mixer because it is read by `handleMidi`
+    // on this same thread and because `setup/channel` is `Latch::Block` -- once a block is
+    // exactly its contract. Sixteen reads and sixteen ors; there is nothing to cache.
+    channelParts.fill(0);
+
     for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
         const auto& pp = partParams[static_cast<std::size_t>(part)];
+
+        // 0 is Off and claims no channel at all; 1..16 is the channel, so the choice INDEX is
+        // the channel number. Defaults to the part number (see ParameterLayout.cpp), which is
+        // what makes the out-of-the-box map "part N answers channel N" with nothing configured.
+        const int channel = juce::jlimit(0, 16, readInt(pp.channel, part + 1));
+        if (channel > 0)
+            channelParts[static_cast<std::size_t>(channel - 1)] |=
+                static_cast<std::uint16_t>(1u << static_cast<unsigned>(part));
+
         proteus::VoiceEngine::PartState ps{};
         // Level is dB in the contract and a linear gain in the engine. -60 dB is the contract's
         // floor and it means silent, not 0.001: a fader at the bottom must actually be off.
@@ -484,13 +523,29 @@ void ProteusEmuProcessor::handleMidi(const std::uint8_t* data, int numBytes) noe
 {
     if (data == nullptr || numBytes < 1) return;
 
-    const std::uint8_t status = static_cast<std::uint8_t>(data[0] & 0xF0u);
+    // WHICH PARTS ANSWER THIS CHANNEL, which used to be a cast and is now a lookup.
+    //
+    // This read `part = data[0] & 0x0F` -- channel N is part N, unconditionally -- which left
+    // `part<N>_setup_channel` in the frozen contract with nothing reading it. Two consequences
+    // for a player, both of them "the control does nothing": a part set to Off still answered its
+    // channel, and two parts could never be stacked on one channel, so playing a drum kit and a
+    // lead from one keyboard was unreachable however the parameters were set (ADR 0005 §2).
+    //
+    // The DEFAULTS are unchanged. Every part defaults to its own number, so the map this builds
+    // on a fresh instance is exactly the identity the cast used to be.
+    const int channel = data[0] & 0x0Fu;
+    const std::uint16_t listeners = channelParts[static_cast<std::size_t>(channel)];
+    if (listeners == 0) return;   // a channel no part has claimed: Off means Off
 
-    // MIDI channel 1..16 IS part 0..15. ADR 0004 decision: sixteen parts, sixteen channels, and
-    // the hardware's second input (which would make it 32) declined deliberately. A channel maps
-    // straight to a part, so nothing here can silence the instrument by filtering -- every
-    // channel still reaches something.
-    const int part = data[0] & 0x0Fu;
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+        if ((listeners & static_cast<std::uint16_t>(1u << static_cast<unsigned>(part))) != 0)
+            handleMidiForPart(part, data, numBytes);
+}
+
+void ProteusEmuProcessor::handleMidiForPart(int part, const std::uint8_t* data,
+                                            int numBytes) noexcept
+{
+    const std::uint8_t status = static_cast<std::uint8_t>(data[0] & 0xF0u);
 
     switch (status) {
         case 0x90: {  // note on
@@ -1160,6 +1215,13 @@ void ProteusEmuProcessor::loaderThreadMain()
         for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
             partPreset[static_cast<std::size_t>(part)] = index;
 
+        // A RELOADED SESSION PUTS ITS OWN PATCHES BACK. The sixteen-everywhere publish above is
+        // what a fresh bank load should do; it is not what reopening a set should do, and until
+        // this line the two were the same thing -- a session saved with a bass on part 2 and a
+        // lead on part 3 reloaded with preset 0 on all sixteen. Drained here, immediately after
+        // the publish it has to beat, and consumed once.
+        applyPendingPartPresets();
+
         juce::String text = exb.getFileNameWithoutExtension() + ", preset " + juce::String(index)
                           + " \"" + juce::String(published->presets()[static_cast<std::size_t>(index)]
                                                      .name)
@@ -1234,6 +1296,15 @@ void ProteusEmuProcessor::getStateInformation(juce::MemoryBlock& destData)
 
     root.setProperty(kBanksRootKey, getBanksRoot().getFullPathName(), nullptr);
 
+    // The sixteen parts' patches. Saved as a list rather than sixteen properties so the shape is
+    // one thing to read and one thing to migrate.
+    {
+        juce::StringArray indices;
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+            indices.add(juce::String(partPreset[static_cast<std::size_t>(part)]));
+        root.setProperty(kPartPresetsKey, indices.joinIntoString(","), nullptr);
+    }
+
     // The pattern is saved as its original 285-byte SysEx record, which `encodeArp` round-trips
     // byte-for-byte across all 4,200 factory files. That is both the smallest and the most
     // durable representation available: if our struct ever changes shape, the bytes still parse.
@@ -1292,6 +1363,24 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
         // A pattern that will not decode leaves the default in place. The set still happens.
     }
 
+    // THE PARTS' PATCHES, PARKED BEFORE THE BANK IS ASKED FOR. The bank below loads on the loader
+    // thread and publishes one preset to all sixteen parts when it lands, so a selection applied
+    // here would be overwritten by it. Parked instead, and drained by the loader the moment after
+    // that publish; if no load follows, it is applied against the live bank a few lines down.
+    bool havePendingPartPresets = false;
+    if (root.hasProperty(kPartPresetsKey)) {
+        const auto list = juce::StringArray::fromTokens(
+            root.getProperty(kPartPresetsKey).toString(), ",", "");
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts && part < list.size(); ++part) {
+            const int index = list[part].trim().getIntValue();
+            if (index < 0) continue;   // never published: leave that part on whatever loads
+            pendingPartPreset[static_cast<std::size_t>(part)].store(index,
+                                                                    std::memory_order_release);
+            havePendingPartPresets = true;
+        }
+    }
+
+    bool bankLoadRequested = false;
     if (root.hasProperty(kBanksRootKey)) {
         const juce::File dir{ root.getProperty(kBanksRootKey).toString() };
         if (dir.isDirectory()) {
@@ -1306,9 +1395,15 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
                 banksRoot = dir;
             } else {
                 setBanksRoot(dir);
+                bankLoadRequested = true;
             }
         }
     }
+
+    // No load on the way -- the environment named the bank, or the session remembered no folder.
+    // Whatever is live now is what those indices were saved against, so apply them here. The
+    // exchange inside makes this safe against the loader reaching them first.
+    if (havePendingPartPresets && !bankLoadRequested) applyPendingPartPresets();
 
     if (onPatternChanged) onPatternChanged();
 }
@@ -1318,7 +1413,7 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
 // Per-part preset selection and mixer
 // ---------------------------------------------------------------------------------------------
 
-bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
+bool ProteusEmuProcessor::publishPartPreset(int part, int presetIndex)
 {
     if (part < 0 || part >= proteus::VoiceEngine::kNumParts) return false;
     if (liveBank == nullptr) return false;
@@ -1328,11 +1423,37 @@ bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
     if (!engine.publishPreset(part, liveBank.get(), static_cast<std::uint16_t>(presetIndex)))
         return false;
     partPreset[static_cast<std::size_t>(part)] = presetIndex;
+    return true;
+}
+
+bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
+{
+    if (!publishPartPreset(part, presetIndex)) return false;
+    // Part 0 alone, because `kDeepEditParts` is 1: it is the only part with layer parameters to
+    // write into, and the arp is one master set rather than sixteen (ADR 0004 decision 3 is still
+    // outstanding). Choosing a patch for part 7 therefore changes that part's sound and leaves
+    // the deep-edit page and the arpeggiator exactly where they were, which is the honest
+    // behaviour -- the alternative is a knob that claims to describe a patch it is not editing.
     if (part == 0) {
         publishPresetToParameters(presetIndex);
         applyPresetArp(presetIndex);
     }
     return true;
+}
+
+void ProteusEmuProcessor::applyPendingPartPresets()
+{
+    // Nothing to apply them against yet. Left parked rather than consumed, because the load that
+    // is still in flight will call this again the moment it has published -- consuming them here
+    // would silently drop the restored session.
+    if (liveBank == nullptr) return;
+
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
+        const int wanted =
+            pendingPartPreset[static_cast<std::size_t>(part)].exchange(-1,
+                                                                       std::memory_order_acq_rel);
+        if (wanted >= 0) publishPartPreset(part, wanted);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1829,13 +1950,27 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
 void ProteusEmuProcessor::drainKeyEvents(juce::MidiBuffer& buffer) noexcept
 {
     const auto scope = keyFifo.read(keyFifo.getNumReady());
+
+    // THE CHANNEL THE EDITOR'S PART SELECTOR ASKED FOR, not a hardcoded 1.
+    //
+    // The keys used to go out on channel 1 always, which under the default map is part 1 -- so
+    // putting a patch on part 7 and pressing a key played part 1's patch instead, and the feature
+    // was unusable from the plugin's own window. Routing them through the selected part's channel
+    // means the on-screen keys behave exactly like a controller on that channel, stacking
+    // included. Still drained when the channel is Off, so the queue cannot fill behind a part
+    // that is not listening.
+    const int channel = keyboardChannel.load(std::memory_order_relaxed);
+    if (channel < 1 || channel > 16) return;
+    const auto channelBits = static_cast<std::uint8_t>(channel - 1);
+
     const auto emit = [&](int start, int size) {
         for (int i = 0; i < size; ++i) {
             const KeyEvent& e = keyQueue[static_cast<std::size_t>(start + i)];
-            // Channel 1, matching what the front panel would send. `addEvent` copies three bytes
-            // into storage the buffer already owns, so there is no allocation here for any block
-            // the host has already sized -- and the queue is bounded, so the count is too.
-            buffer.addEvent(juce::MidiMessage(e.status, e.note, e.velocity), 0);
+            // `addEvent` copies three bytes into storage the buffer already owns, so there is no
+            // allocation here for any block the host has already sized -- and the queue is
+            // bounded, so the count is too.
+            const auto status = static_cast<std::uint8_t>((e.status & 0xF0u) | channelBits);
+            buffer.addEvent(juce::MidiMessage(status, e.note, e.velocity), 0);
         }
     };
     emit(scope.startIndex1, scope.blockSize1);

@@ -169,10 +169,6 @@ private:
     /// hash lookup on a string, which has no business on the audio thread.
     struct EngineParams {
         std::atomic<float>* masterVolume{ nullptr };
-        /// `part1_mix_level`. The patch's own level, multiplied into the output beside the
-        /// master. Existed as a parameter with nothing reading it until the top bar grew a
-        /// knob for it.
-        std::atomic<float>* partLevel{ nullptr };
         std::atomic<float>* masterTranspose{ nullptr };
         /// `rt_knob1..6_value`. The six macro knobs, read every block and pushed into the engine
         /// so they move a held note. Not patch cords: see `VoiceEngine::kMacroDest`.
@@ -207,6 +203,10 @@ private:
         std::atomic<float>* output{ nullptr };
         std::atomic<float>* sendA{ nullptr };
         std::atomic<float>* sendB{ nullptr };
+        /// `part<N>_setup_channel`. A CHOICE over "Off, 1..16", defaulting to N, so the index IS
+        /// the MIDI channel and 0 means the part listens to nothing. This is the parameter that
+        /// makes a stack or a split reachable: set part 2 to channel 1 and one key plays both.
+        std::atomic<float>* channel{ nullptr };
     };
     std::array<PartParams, proteus::VoiceEngine::kNumParts> partParams{};
 
@@ -221,6 +221,16 @@ private:
     /// one part's key-up release the other's voice. Sixteen channels of 128 bytes is 2 KiB,
     /// which is cheaper than the bug.
     std::array<std::array<std::uint8_t, 128>, proteus::VoiceEngine::kNumParts> sounding{};
+
+    /// Which parts listen on each MIDI channel, as a bitmask of part indices. Index 0 is MIDI
+    /// channel 1. Rebuilt once a block in `latchParameters` from `part<N>_setup_channel`, read by
+    /// `handleMidi`; both are the audio thread, so there is nothing to synchronise.
+    ///
+    /// A MASK AND NOT ONE PART, because that is the whole point of a per-part input channel: two
+    /// parts set to the same channel both answer one key, which is how two factory patches get
+    /// stacked without editing either of them (ADR 0005 §2, option (a)). A channel no part claims
+    /// receives nothing, which is what "Off" has to mean to be worth having.
+    std::array<std::uint16_t, 16> channelParts{};
 
     /// The envelope rates last pushed into the engine, so the shape is rebuilt only when a value
     /// moves. Audio thread only.
@@ -364,6 +374,8 @@ private:
     /// message longer than four bytes onto the heap, and a single SysEx arriving in the buffer
     /// would then allocate on the audio thread. docs/11 says zero allocation, "not nearly zero".
     void handleMidi(const std::uint8_t* data, int numBytes) noexcept;
+    /// The body of the above, for ONE part that has claimed the message's channel. Audio thread.
+    void handleMidiForPart(int part, const std::uint8_t* data, int numBytes) noexcept;
     /// Key-up for a played note number on one part, releasing whatever it is actually sounding.
     /// Audio thread.
     void releaseKey(int part, int playedNote) noexcept;
@@ -408,6 +420,24 @@ public:
     /// Queues one key event from the editor. Message thread. Never blocks; returns false if the
     /// queue was full, which the caller may ignore.
     bool pushKeyEvent(std::uint8_t status, int note, int velocity) noexcept;
+
+    /// The MIDI channel the on-screen keyboard plays on, 1..16, or 0 for "do not emit".
+    ///
+    /// THE KEYBOARD IS A CONTROLLER, NOT A BACK DOOR. It goes through exactly the same channel
+    /// routing a hardware keyboard does, so what the player hears from the on-screen keys is what
+    /// they would hear from a controller on that channel -- including the stack when two parts
+    /// share it. The editor points this at whichever part the part selector has chosen, which is
+    /// what makes auditioning a patch on part 7 possible at all.
+    ///
+    /// 0 is a real state: a part whose MIDI Channel is Off receives nothing, and the editor says
+    /// so rather than letting the keys look broken.
+    void setKeyboardChannel(int channel1to16) noexcept {
+        keyboardChannel.store(static_cast<std::uint8_t>(juce::jlimit(0, 16, channel1to16)),
+                              std::memory_order_relaxed);
+    }
+    [[nodiscard]] int getKeyboardChannel() const noexcept {
+        return keyboardChannel.load(std::memory_order_relaxed);
+    }
 
     // --- the arpeggiator -----------------------------------------------------------------------
     //
@@ -511,6 +541,27 @@ private:
 
     juce::AbstractFifo keyFifo{ kKeyQueueCapacity };
     std::array<KeyEvent, static_cast<std::size_t>(kKeyQueueCapacity)> keyQueue{};
+
+    /// See `setKeyboardChannel`. 1 by default, which is where the on-screen keys have always
+    /// gone and which is part 1 under the default channel map.
+    std::atomic<std::uint8_t> keyboardChannel{ 1 };
+
+    /// Per-part preset selections restored from a saved session and not yet applied, because the
+    /// bank they index into is still loading. -1 is "nothing waiting".
+    ///
+    /// WHY IT HAS TO WAIT. The loader publishes ONE preset index to all sixteen parts when a bank
+    /// comes up (see `loaderThreadMain`), so applying a restored selection before the load would
+    /// be overwritten by it and applying it during the load has nothing to index into. The
+    /// message thread fills this, the loader drains it immediately after it publishes, and it is
+    /// consumed once: a later ROM change is a deliberate reset to one preset everywhere, not a
+    /// second chance to restore a session.
+    std::array<std::atomic<int>, proteus::VoiceEngine::kNumParts> pendingPartPreset{};
+    /// Publishes a preset to one part and records it, WITHOUT the part-0 side effects
+    /// (`publishPresetToParameters`, `applyPresetArp`). Restoring a session must not do those:
+    /// the parameters and the pattern have just been loaded from the file and they win.
+    bool publishPartPreset(int part, int presetIndex);
+    /// Applies and clears anything `pendingPartPreset` is holding. Loader/message threads.
+    void applyPendingPartPresets();
 
     /// Which preset each part is pointed at. Message thread only; -1 means "nothing published".
     std::array<int, proteus::VoiceEngine::kNumParts> partPreset{};   ///< filled with -1 in the constructor
