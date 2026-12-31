@@ -173,6 +173,7 @@ int main(int argc, char** argv)
     if (want("presets"))   proteus::rig::checkPresetSelection(report, opt);
     if (want("arp"))       proteus::rig::checkArp(report, opt);
     if (want("presetarp")) proteus::rig::checkPresetArp(report, opt);
+    if (want("macros"))    proteus::rig::checkMacros(report, opt);
     if (want("arpenable")) proteus::rig::checkArpEnableFollowsPreset(report, opt);
     if (want("roms"))      proteus::rig::checkRomPicker(report, opt);
     if (want("presetparams")) proteus::rig::checkPresetParameters(report, opt);

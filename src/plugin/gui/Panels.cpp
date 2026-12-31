@@ -4,6 +4,7 @@
 #include "../ParameterLayout.h"
 
 #include "proteus/ModMatrix.h"
+#include "proteus/VoiceEngine.h"   // kMacroName: the knobs are named for what they drive
 
 namespace proteus::ui {
 
@@ -691,8 +692,10 @@ PerformanceStrip::PerformanceStrip(juce::AudioProcessorValueTreeState& s)
     : Panel("Performance"), state(s)
 {
     for (int m = 1; m <= p::kNumMacros; ++m) {
+        // Named for what the knob actually does, not for its number.
         auto k = std::make_unique<ParamKnob>(state, scopeParamId(p::Scope::Macro, "knob", "value", m),
-                                            "Macro " + juce::String(m), false);
+                                            juce::String(proteus::VoiceEngine::kMacroName[m - 1]),
+                                            true);   // bipolar: 64 is the centre and is neutral
         addAndMakeVisible(*k);
         knobs.push_back(std::move(k));
 

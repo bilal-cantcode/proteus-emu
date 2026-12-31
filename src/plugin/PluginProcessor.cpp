@@ -133,6 +133,11 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     engineParams.masterVolume    = raw(scopeParamId(params::Scope::Global, "master", "volume"));
     engineParams.partLevel       = raw(partParamId(1, "mix", "level"));
     engineParams.masterTranspose = raw(scopeParamId(params::Scope::Global, "master", "transpose"));
+    for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) {
+        engineParams.macro[m]   = raw(scopeParamId(params::Scope::Macro, "knob", "value", m + 1));
+        engineParams.macroCc[m] = raw(scopeParamId(params::Scope::Macro, "knob", "cc",    m + 1));
+        macroCcInbox[m].store(-1.0f, std::memory_order_relaxed);
+    }
     engineParams.voiceLimit      = raw(scopeParamId(params::Scope::Global, "engine", "voice_limit"));
     engineParams.volAttack       = raw(layerParamId(1, 1, "volenv", "attack"));
     engineParams.volHold         = raw(layerParamId(1, 1, "volenv", "hold"));
@@ -360,6 +365,16 @@ void ProteusEmuProcessor::latchParameters() noexcept
     };
 
     transposeSemitones = readInt(engineParams.masterTranspose, 0);
+
+    // THE MACRO KNOBS, once a block, on the audio thread. Pushed every block rather than on
+    // change: six floats is nothing beside rendering, and change detection is one more piece of
+    // state that can go stale -- the same reasoning as the part mixer below. Because they land in
+    // the modulation matrix's per-block update, turning one moves a note that is already
+    // sounding, which is what a macro has to do to be worth having.
+    for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m)
+        engine.setMacro(m, engineParams.macro[m] != nullptr
+                               ? engineParams.macro[m]->load(std::memory_order_relaxed)
+                               : 64.0f);
 
     // The per-part mixer and gates, pushed into the engine every block. Written here and not from
     // the message thread on purpose: `latchParameters` runs on the AUDIO thread, which is the only
@@ -668,6 +683,7 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             renderChunkAt(cursor, at - cursor);
             cursor = at;
         }
+        captureMacroCc(metadata.data, metadata.numBytes);
         handleMidi(metadata.data, metadata.numBytes);
     }
     if (cursor < numSamples)
@@ -758,6 +774,35 @@ void ProteusEmuProcessor::timerCallback()
     arpPlayer.collectRetired();
     if (patternPublishPending)
         patternPublishPending = !arpPlayer.setPattern(editPattern);
+
+    // A controller knob on the player's keyboard, moved into its macro parameter. Done here, on
+    // the message thread, because `setValueNotifyingHost` has no business in `processBlock`.
+    for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) {
+        const float v = macroCcInbox[m].exchange(-1.0f, std::memory_order_relaxed);
+        if (v < 0.0f) continue;
+        const auto id = scopeParamId(params::Scope::Macro, "knob", "value", m + 1);
+        if (auto* prm = dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(id)))
+            prm->setValueNotifyingHost(prm->convertTo0to1(v));
+    }
+}
+
+void ProteusEmuProcessor::captureMacroCc(const std::uint8_t* data, int numBytes) noexcept
+{
+    // A Control Change is 0xBn cc value. Nothing else is of interest here, and the message is
+    // left in the buffer untouched: a CC the player's keyboard sends is still a CC the rest of
+    // the instrument, and anything downstream of our MIDI out, is entitled to see.
+    if (data == nullptr || numBytes < 3) return;
+    if ((data[0] & 0xF0) != 0xB0) return;
+
+    const int cc = data[1] & 0x7F;
+    if (cc == 0) return;                    // 0 is the parameter's "unassigned" value
+
+    for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) {
+        const auto* p = engineParams.macroCc[m];
+        if (p == nullptr) continue;
+        if (static_cast<int>(std::lround(p->load(std::memory_order_relaxed))) != cc) continue;
+        macroCcInbox[m].store(static_cast<float>(data[2] & 0x7F), std::memory_order_relaxed);
+    }
 }
 
 void ProteusEmuProcessor::setEditPattern(const ArpPattern& p)

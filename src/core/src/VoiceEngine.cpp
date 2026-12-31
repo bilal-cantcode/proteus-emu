@@ -6,8 +6,36 @@ namespace proteus {
 
 void VoiceEngine::prepare(double sampleRate) noexcept {
     sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
-    for (int g = 0; g < kNumGroups; ++g) groups_[g].prepare(sampleRate_);
+    for (int g = 0; g < kNumGroups; ++g) {
+        groups_[g].prepare(sampleRate_);
+        // Pointed, not copied. The array lives here and is rewritten once a block.
+        groups_[g].setMacroOffsets(macroOffsets_);
+    }
     reset();
+}
+
+void VoiceEngine::setMacro(int index, float value0to127) noexcept {
+    if (index < 0 || index >= kNumMacros) return;
+    const float v = value0to127 < 0.0f ? 0.0f : (value0to127 > 127.0f ? 127.0f : value0to127);
+    macroValue_[index] = v;
+
+    // 64 is the middle of 0..127 and the parameter's own default, so a patch loads with every
+    // macro neutral. Either side of it is a full-scale swing, which is the unit the modulation
+    // matrix works in: `modscale::k*AtFullScale` turns 1.0 into the manual's own range.
+    //
+    // Recomputed from scratch rather than adjusted, so two macros sharing a destination sum
+    // exactly and clearing one cannot leave a residue behind.
+    for (std::size_t d = 0; d < kNumModDests; ++d) macroOffsets_[d] = 0.0f;
+    for (int m = 0; m < kNumMacros; ++m) {
+        const float c = (macroValue_[m] - 64.0f) / 63.0f;
+        if (c != 0.0f)
+            macroOffsets_[static_cast<std::size_t>(kMacroDest[m])] += c;
+    }
+}
+
+void VoiceEngine::clearMacros() noexcept {
+    for (int m = 0; m < kNumMacros; ++m) macroValue_[m] = 64.0f;
+    for (std::size_t d = 0; d < kNumModDests; ++d) macroOffsets_[d] = 0.0f;
 }
 
 void VoiceEngine::reset() noexcept {

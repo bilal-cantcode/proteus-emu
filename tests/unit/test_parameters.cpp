@@ -340,9 +340,21 @@ TEST_CASE("macro CC defaults are legal CC numbers", "[parameters]")
         REQUIRE(p::kMacroDefaultCc[i] >= 0);
         REQUIRE(p::kMacroDefaultCc[i] <= 127);
     }
-    // The hardware has four real-time controllers; 5 and 6 are ours and start unassigned.
-    REQUIRE(p::kMacroDefaultCc[4] == 0);
-    REQUIRE(p::kMacroDefaultCc[5] == 0);
+    // EVERY MACRO MUST BE REACHABLE FROM A KEYBOARD. 5 and 6 used to default to 0 -- unassigned
+    // -- because the hardware has no fifth or sixth real-time controller to copy. A macro no
+    // controller can reach is not a macro, and a player with six knobs expects six to work, so
+    // they now continue the same general-purpose block as 21-24.
+    for (int i = 0; i < p::kNumMacros; ++i) {
+        INFO("macro " << (i + 1) << " must be assigned to a controller");
+        REQUIRE(p::kMacroDefaultCc[i] != 0);
+    }
+
+    // And no two macros may share one, or moving one knob would move two.
+    for (int i = 0; i < p::kNumMacros; ++i)
+        for (int j = i + 1; j < p::kNumMacros; ++j) {
+            INFO("macros " << (i + 1) << " and " << (j + 1) << " share a CC");
+            REQUIRE(p::kMacroDefaultCc[i] != p::kMacroDefaultCc[j]);
+        }
 }
 
 TEST_CASE("every macro appears as a modulation source", "[parameters]")

@@ -174,6 +174,11 @@ private:
         /// knob for it.
         std::atomic<float>* partLevel{ nullptr };
         std::atomic<float>* masterTranspose{ nullptr };
+        /// `rt_knob1..6_value`. The six macro knobs, read every block and pushed into the engine
+        /// so they move a held note. Not patch cords: see `VoiceEngine::kMacroDest`.
+        std::atomic<float>* macro[proteus::VoiceEngine::kNumMacros]{};
+        /// `rt_knob1..6_cc`. Which incoming CC drives each macro; 0 means unassigned.
+        std::atomic<float>* macroCc[proteus::VoiceEngine::kNumMacros]{};
         std::atomic<float>* voiceLimit{ nullptr };
         std::atomic<float>* volAttack{ nullptr };
         std::atomic<float>* volHold{ nullptr };
@@ -315,6 +320,20 @@ private:
     /// publish that found none free. Both are message-thread work that used to be done on the
     /// audio thread.
     void timerCallback() override;
+
+    /// Reads one MIDI message and, if it is a Control Change a macro is assigned to,
+    /// leaves its value in `macroCcInbox`. Audio thread; stores only.
+    void captureMacroCc(const std::uint8_t* data, int numBytes) noexcept;
+
+    /// A MIDI controller's last value for each macro, 0..127, or -1 for "nothing since the last
+    /// time the timer looked".
+    ///
+    /// WHY IT IS NOT WRITTEN STRAIGHT INTO THE PARAMETER: `setValueNotifyingHost` is a message
+    /// -thread call -- it can allocate and it can take the host's lock -- and docs/11 rule 3 says
+    /// the audio thread does neither. So the audio thread leaves the value here, which is one
+    /// relaxed store, and the 20 Hz timer below moves it into the parameter. The knob on screen
+    /// follows, the host can record the move, and nothing blocks the render.
+    std::atomic<float> macroCcInbox[proteus::VoiceEngine::kNumMacros]{};
 
     juce::ValueTree viewState{ "view" };
 

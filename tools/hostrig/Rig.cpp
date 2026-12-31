@@ -105,6 +105,7 @@ void RenderStats::merge(const RenderStats& o) noexcept
     subnormal    += o.subnormal;
     silentBlocks += o.silentBlocks;
     sumSquares   += o.sumSquares;
+    for (int c = 0; c < 2; ++c) { sumSquaresCh[c] += o.sumSquaresCh[c]; sumCountCh[c] += o.sumCountCh[c]; }
     sumCount     += o.sumCount;
     totalSeconds += o.totalSeconds;
     worstBlockSeconds = std::max(worstBlockSeconds, o.worstBlockSeconds);
@@ -275,6 +276,14 @@ double RenderStats::rms() const noexcept
     return sumCount > 0 ? std::sqrt(sumSquares / static_cast<double>(sumCount)) : 0.0;
 }
 
+double RenderStats::balance() const noexcept
+{
+    const double l = sumCountCh[0] > 0 ? std::sqrt(sumSquaresCh[0] / static_cast<double>(sumCountCh[0])) : 0.0;
+    const double r = sumCountCh[1] > 0 ? std::sqrt(sumSquaresCh[1] / static_cast<double>(sumCountCh[1])) : 0.0;
+    const double sum = l + r;
+    return sum > 1.0e-12 ? (l - r) / sum : 0.0;
+}
+
 RenderStats Rig::renderBlocks(int blocks)
 {
     RenderStats stats;
@@ -310,6 +319,10 @@ RenderStats Rig::renderBlocks(int blocks)
                 if (a > blockPeak) blockPeak = a;
                 stats.sumSquares += static_cast<double>(v) * static_cast<double>(v);
                 ++stats.sumCount;
+                if (ch < 2) {
+                    stats.sumSquaresCh[ch] += static_cast<double>(v) * static_cast<double>(v);
+                    ++stats.sumCountCh[ch];
+                }
                 if (v != 0.0f) stats.lastNonZeroSample = b * blockSize_ + s;
             }
         }

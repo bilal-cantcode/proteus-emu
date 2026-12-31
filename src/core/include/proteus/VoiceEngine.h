@@ -117,6 +117,49 @@ public:
     /// and finish normally; no new note on that part finds anything to play.
     void clearPreset(int part) noexcept;
 
+    // --- the macro knobs ------------------------------------------------------------------
+    //
+    // Six knobs, each wired to one modulation destination for the WHOLE patch. They are not
+    // patch cords: a cord belongs to one layer and a preset can have all 24 of its cords in use,
+    // so routing a macro through one would reach a single layer and sometimes not even that.
+    // These are summed into the matrix's own value inside `VoiceGroup::updateModulation`, which
+    // runs once a control block, so a knob moves every sounding layer at once and does it under
+    // a held note.
+    //
+    // ONLY DESTINATIONS THE ENGINE APPLIES PER BLOCK ARE OFFERED. Filter RESONANCE is not among
+    // them and cannot be: the hardware latches it at note-on and `ZPlaneFilter` has no per-lane
+    // Q setter at all -- Q is baked into the coefficient set when the note starts. A "resonance"
+    // macro would be a knob that does nothing until the next note, which is the opposite of what
+    // a macro is for.
+    static constexpr int kNumMacros = 6;
+
+    /// What each macro drives, in knob order. Fixed for now; making it selectable means new
+    /// parameter ids and so an ADR (docs/01 rule 4).
+    static constexpr ModDest kMacroDest[kNumMacros] = {
+        ModDest::FilterFreq,   ///< 1 MORPH   -- the Z-plane axis, the most expressive one here
+        ModDest::Lfo1Rate,     ///< 2 LFO 1
+        ModDest::Lfo2Rate,     ///< 3 LFO 2
+        ModDest::FinePitch,    ///< 4 DETUNE  -- cents, so it thickens rather than transposes
+        ModDest::AmpPan,       ///< 5 PAN
+        ModDest::AmpVolume,    ///< 6 LEVEL
+    };
+
+    /// What each macro is CALLED, in the same order. The hardware prints no names on these --
+    /// its real-time knobs are bare modulation sources whose meaning each preset decides, and
+    /// the scribble strips are user text. Ours drive fixed destinations, so they get the
+    /// destination's name: a knob labelled "Macro 4" tells a player nothing.
+    static constexpr const char* kMacroName[kNumMacros] = {
+        "MORPH", "LFO 1 RATE", "LFO 2 RATE", "DETUNE", "PAN", "LEVEL",
+    };
+
+    /// Sets one macro from the knob's own 0..127. CENTRE IS 64 AND MEANS NO CHANGE -- that is
+    /// already the parameter's default, so a patch loads neutral and each knob moves the sound
+    /// both ways from the middle. Out-of-range values are clamped, never wrapped.
+    void setMacro(int index, float value0to127) noexcept;
+
+    /// Every macro back to neutral. Called when a macro should stop contributing at all.
+    void clearMacros() noexcept;
+
     /// True when any part's live selection still names `bank`, so a note-on could walk into it.
     /// THE QUESTION A RECLAIMER HAS TO ASK: "no voice is sounding" says nothing about the NEXT
     /// note-on, which reads the selection and dereferences the bank it names. Callable from any
@@ -314,6 +357,12 @@ private:
     double sampleRate_ = 48000.0;
 
     VoiceGroup<kLanes> groups_[kNumGroups]{};
+
+    /// One offset per modulation destination, the summed contribution of every macro routed
+    /// there. Written on the audio thread once a block and read by the groups through a pointer,
+    /// so there is no copy and no allocation anywhere on this path.
+    float macroOffsets_[kNumModDests]{};
+    float macroValue_[kNumMacros]{};
 
     std::uint8_t  note_[kMaxVoices]{};
     std::uint8_t  part_[kMaxVoices]{};      ///< which part owns the voice in this slot

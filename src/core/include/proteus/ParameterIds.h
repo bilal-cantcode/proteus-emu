@@ -426,8 +426,14 @@ inline constexpr std::size_t kNumMacroSpecs = sizeof(kMacroSpecs) / sizeof(kMacr
 /// Default CC numbers for the six macros. 1-4 are the hardware's four real-time controllers as
 /// they arrive over MIDI; `docs/03-midi-spec.md` lists the CC map as an open question, so these
 /// are the general-purpose controllers and are user-remappable, which is what that document asks
-/// for. 5 and 6 are unassigned because the hardware has no fifth or sixth to copy.
-inline constexpr int kMacroDefaultCc[kNumMacros] = { 21, 22, 23, 24, 0, 0 };
+/// for.
+///
+/// 5 AND 6 ARE OURS, AND THAT IS A DELIBERATE DEVIATION. They used to default to 0, meaning
+/// unassigned, because the hardware has no fifth or sixth real-time controller to copy. But a
+/// macro nothing can reach is not a macro: a player with six knobs on their keyboard expects six
+/// to work out of the box, and 25 and 26 continue the same undefined general-purpose block as
+/// 21-24, so nothing standard is displaced. Still remappable, like the other four.
+inline constexpr int kMacroDefaultCc[kNumMacros] = { 21, 22, 23, 24, 25, 26 };
 
 // ---------------------------------------------------------------------------------------------
 // Id composition. Not called on the audio thread.

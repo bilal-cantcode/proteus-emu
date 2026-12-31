@@ -88,6 +88,12 @@ struct RenderStats {
     /// anything was sounding, and `rms() / peak` reads as a crude duty cycle.
     double sumSquares{ 0.0 };
     long long sumCount{ 0 };
+    /// The same sum kept per channel for the first two channels. A PAN CONTROL IS INVISIBLE TO
+    /// TOTAL RMS: moving a voice from centre to hard left takes the same energy out of one
+    /// channel as it puts into the other, so `rms()` does not move and a working pan knob
+    /// measures as a dead one. This is what makes a stereo change measurable.
+    double sumSquaresCh[2]{ 0.0, 0.0 };
+    long long sumCountCh[2]{ 0, 0 };
 
     void merge(const RenderStats& other) noexcept;
     /// Render time as a fraction of real time: 1.0 means the block took exactly as long to
@@ -96,6 +102,9 @@ struct RenderStats {
     [[nodiscard]] double meanLoad(double sampleRate) const noexcept;
     /// Root mean square over every sample rendered. 0 when nothing was rendered.
     [[nodiscard]] double rms() const noexcept;
+    /// Left-minus-right as a fraction of the total: 0 is centred, +1 hard left, -1 hard right.
+    /// 0 when nothing was rendered or the run was silent.
+    [[nodiscard]] double balance() const noexcept;
 };
 
 // ---------------------------------------------------------------------------------------------

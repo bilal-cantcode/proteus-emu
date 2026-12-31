@@ -66,6 +66,7 @@ void checkArp(Report&, const Options&);
 /// master controls still win afterwards? Runs on its own generated fixture, so it needs no banks.
 void checkPresetArp(Report&, const Options&);
 /// Can a ROM be listed and chosen, rather than stumbled into by sort order?
+void checkMacros(Report&, const Options&);
 void checkArpEnableFollowsPreset(Report&, const Options&);
 void checkRomPicker(Report&, const Options&);
 /// Do the editor's knobs follow the selected patch?

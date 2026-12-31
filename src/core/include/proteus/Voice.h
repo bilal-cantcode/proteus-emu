@@ -251,6 +251,13 @@ private:
     /// playback state. Once per chunk, which is once per 32 samples and once per filter control
     /// block; see ModMatrix.h for why there is no per-sample path.
     void updateModulation(int len) noexcept;
+
+public:
+    /// Points this group at the engine's macro offsets, one per `ModDest`. Not copied: the array
+    /// outlives the group and is rewritten once a block on the audio thread.
+    void setMacroOffsets(const float* perDest) noexcept { macroOffsets_ = perDest; }
+
+private:
     /// Applies one lane's note-on-latched destinations while the voice is being started.
     void applyNoteOnModulation(int lane, const LayerProgram& program) noexcept;
     /// Runs the filter over the chunk pass 1 just produced. Returns with srcL_/srcR_
@@ -317,6 +324,13 @@ private:
     /// Set while any lane has a program, so a group of unmodulated voices does no matrix work at
     /// all and behaves bit-for-bit as it did before this existed.
     bool  anyModulated_ = false;
+
+    /// THE MACRO KNOBS, as one offset per modulation destination, owned by `VoiceEngine` and
+    /// pointed at here so a group reads it without a copy. Added to the matrix's own value in
+    /// `updateModulation`, which is why a macro reaches EVERY layer of the patch at once and
+    /// costs no patch-cord slot: a preset using all 24 of its cords still answers the knobs.
+    /// Null until the engine sets it, and a null pointer simply means no macro contribution.
+    const float* macroOffsets_ = nullptr;
 
     // The unmodulated values a lane started from. Modulation is an offset from these, recomputed
     // every block, so a cord that returns to zero returns the voice exactly to the preset.

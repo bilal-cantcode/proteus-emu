@@ -643,14 +643,24 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
 
     mod_.updateBlock();
 
+    // THE MATRIX VALUE PLUS THE MACRO KNOBS. Every read below goes through this instead of
+    // `mod_.value` directly, so a macro lands on every layer of the patch at once and does not
+    // have to find a free patch cord to do it. A preset with all 24 cords patched still answers
+    // the knobs, which is the whole point of a macro being a macro.
+    const float* macro = macroOffsets_;
+    const auto modv = [&](int lane, ModDest dest) noexcept {
+        const float m = mod_.value(lane, dest);
+        return macro != nullptr ? m + macro[static_cast<std::size_t>(dest)] : m;
+    };
+
     for (int l = 0; l < Lanes; ++l) {
         if (program_[l] == nullptr) continue;
 
         // --- pitch -------------------------------------------------------------------------
         // `kPitchSemitonesAtFullScale` comes from the manual's own PatchCord Amount Chart; Fine
         // Pitch is in cents. Guarded, because exp2 is the one transcendental on this path.
-        const float semis = mod_.value(l, ModDest::Pitch) * modscale::kPitchSemitonesAtFullScale
-                          + mod_.value(l, ModDest::FinePitch)
+        const float semis = modv(l, ModDest::Pitch) * modscale::kPitchSemitonesAtFullScale
+                          + modv(l, ModDest::FinePitch)
                                 * modscale::kFinePitchCentsAtFullScale * 0.01f;
         if (semis != 0.0f && baseInc_[l] != 0) {
             double ratio = std::exp2(static_cast<double>(semis) / 12.0);
@@ -665,7 +675,7 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         }
 
         // --- filter frequency: THE MORPH AXIS, and the one live filter control ---------------
-        const float freqMod = mod_.value(l, ModDest::FilterFreq);
+        const float freqMod = modv(l, ModDest::FilterFreq);
         const float freq = clampf(baseFreq01_[l] + freqMod * modscale::kFilterFreqSpanAtFullScale,
                                   0.0f, 1.0f);
         laneFreq01_[l] = freq;
@@ -675,8 +685,8 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         }
 
         // --- amplifier ----------------------------------------------------------------------
-        const float volMod = mod_.value(l, ModDest::AmpVolume);
-        const float panMod = mod_.value(l, ModDest::AmpPan);
+        const float volMod = modv(l, ModDest::AmpVolume);
+        const float panMod = modv(l, ModDest::AmpPan);
         float gain = baseGain_[l];
         if (volMod != 0.0f)
             gain *= clampf(1.0f + volMod * modscale::kAmpVolumeGainOffsetAtFullScale,
@@ -697,11 +707,11 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         // --- LFO rates ------------------------------------------------------------------------
         // The cord moves the hardware's rate INDEX, not the frequency: the index-to-Hz curve is
         // exponential, so a fixed amount has to mean a fixed interval at both ends of the range.
-        const float r1 = mod_.value(l, ModDest::Lfo1Rate);
+        const float r1 = modv(l, ModDest::Lfo1Rate);
         if (r1 != 0.0f)
             lfo1_.setRateHz(l, lfoRateFromIndex(baseLfoIndex_[0][l]
                                                 + r1 * modscale::kLfoRateIndexAtFullScale));
-        const float r2 = mod_.value(l, ModDest::Lfo2Rate);
+        const float r2 = modv(l, ModDest::Lfo2Rate);
         if (r2 != 0.0f)
             lfo2_.setRateHz(l, lfoRateFromIndex(baseLfoIndex_[1][l]
                                                 + r2 * modscale::kLfoRateIndexAtFullScale));

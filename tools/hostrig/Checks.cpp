@@ -1060,6 +1060,155 @@ void checkPresetParameters(Report& report, const Options& opt)
                 + " (normalised). Selecting a patch moves the editor.");
 }
 
+void checkMacros(Report& report, const Options& opt)
+{
+    // "I'd prefer knobs that have immediate effect, to control the entire patch."
+    //
+    // So what has to be measured is not that the parameter moves. It is that moving it changes a
+    // note ALREADY SOUNDING, with no new note-on. A macro that only bites at the next note is a
+    // preset edit with a knob on it.
+    //
+    // TWO THINGS THIS CHECK LEARNED THE HARD WAY, both of which made working knobs read as dead:
+    //
+    //   * A PAN KNOB IS INVISIBLE TO TOTAL RMS. Moving a voice from centre to hard left takes
+    //     the same energy out of one channel as it puts into the other. Pan is measured on
+    //     `RenderStats::balance()` instead, which is why that exists.
+    //   * AN LFO-RATE KNOB IS SILENT ON A PATCH THAT DOES NOT ROUTE THAT LFO. Changing how fast
+    //     something wobbles does nothing when nothing is wobbling, and that is correct behaviour
+    //     rather than a broken knob. So each macro is tried across patches until it finds one
+    //     that exercises it, and the verdict names the patch it found.
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("macros", "no audible bank: " + message.toStdString());
+        return;
+    }
+
+    static const char* const kNames[proteus::VoiceEngine::kNumMacros] = {
+        "1 MORPH", "2 LFO 1 RATE", "3 LFO 2 RATE", "4 DETUNE", "5 PAN", "6 LEVEL"
+    };
+    constexpr double kMoved = 0.005;   // half a percent; below this is arithmetic noise
+
+    auto& proc = rig.processor();
+    const int presets = static_cast<int>(proc.getPresetTree().presetCount());
+    if (presets < 1) { report.pending("macros", "no presets to play"); return; }
+
+    const auto centreAll = [&] {
+        for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m)
+            rig.setParam("rt_knob" + juce::String(m + 1) + "_value", 64.0f / 127.0f);
+    };
+
+    // Hold a chord, move ONE knob while it sounds, and measure what came out after the move.
+    const auto runHeld = [&](int macro, float value01) {
+        rig.chordOff(52, 6);
+        rig.renderBlocks(16);            // let the previous run's tail die
+        centreAll();
+        rig.chordOn(52, 6);
+        rig.renderBlocks(24);            // establish the note at the neutral position
+        if (macro >= 0)
+            rig.setParam("rt_knob" + juce::String(macro + 1) + "_value", value01);
+        const auto s = rig.renderBlocks(48);   // measure WITHOUT retriggering
+        return s;
+    };
+
+    double best[proteus::VoiceEngine::kNumMacros] = {};
+    int    bestPreset[proteus::VoiceEngine::kNumMacros];
+    for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) bestPreset[m] = -1;
+
+    const int tried = std::min(presets, 24);
+    for (int i = 0; i < tried; ++i) {
+        if (!proc.setPartPreset(0, i)) continue;
+        const auto control = runHeld(-1, 0.0f);
+        if (!(control.rms() > 1.0e-6)) continue;   // a silent patch measures nothing
+
+        for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) {
+            if (best[m] >= kMoved) continue;        // already proved on an earlier patch
+            for (float end : { 0.0f, 1.0f }) {
+                const auto r = runHeld(m, end);
+                if (r.nonFinite > 0) {
+                    report.fail("macros", std::string(kNames[m]) + " produced a non-finite sample"
+                                " on preset " + std::to_string(i));
+                    return;
+                }
+                const double dRms = std::abs(r.rms() - control.rms()) / control.rms();
+                const double dBal = std::abs(r.balance() - control.balance());
+                const double moved = dRms > dBal ? dRms : dBal;
+                if (moved > best[m]) { best[m] = moved; bestPreset[m] = i; }
+            }
+        }
+
+        bool allProved = true;
+        for (double b : best) allProved = allProved && b >= kMoved;
+        if (allProved) break;
+    }
+
+    std::string detail;
+    std::vector<std::string> dead;
+    for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) {
+        if (!detail.empty()) detail += "; ";
+        detail += std::string(kNames[m]) + " "
+                + juce::String(best[m] * 100.0, 1).toStdString() + "%"
+                + (bestPreset[m] >= 0 ? " (preset " + std::to_string(bestPreset[m]) + ")" : "");
+        if (best[m] < kMoved) dead.push_back(kNames[m]);
+    }
+
+    if (!dead.empty()) {
+        std::string names;
+        for (const auto& n : dead) { if (!names.empty()) names += ", "; names += n; }
+        report.fail("macros",
+                    "these macros moved nothing on any of the " + std::to_string(tried)
+                    + " patches tried, under a six-note chord held throughout and with no new"
+                      " note-on: " + names + ". Per knob, the largest change found: " + detail);
+        return;
+    }
+
+    // ---- and the player's own keyboard knobs ------------------------------------------------
+    //
+    // The six `rt_knobN_cc` parameters have existed since the contract was written, with the
+    // hardware's controllers 21-24 as the defaults for macros 1-4, and NOTHING READ INCOMING CC
+    // AT ALL: a knob on the player's keyboard moved nothing. The audio thread now leaves a
+    // matching CC's value in an inbox and the 20 Hz timer moves it into the parameter, so this
+    // has to pump the message loop to see it land.
+    std::string ccDetail;
+    for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) {
+        const auto ccId    = "rt_knob" + juce::String(m + 1) + "_cc";
+        const auto valueId = "rt_knob" + juce::String(m + 1) + "_value";
+        auto* ccParam = rig.processor().getState().getParameter(ccId);
+        if (ccParam == nullptr) continue;
+        const int cc = static_cast<int>(std::lround(ccParam->convertFrom0to1(ccParam->getValue())));
+        if (cc == 0) { ccDetail += (ccDetail.empty() ? "" : "; ") + std::string(kNames[m])
+                                 + " unassigned"; continue; }
+
+        rig.setParam(valueId, 64.0f / 127.0f);
+        rig.cc(cc, 120);
+        rig.renderBlocks(4);
+        for (int pump = 0; pump < 20; ++pump) {
+            if (auto* mm = juce::MessageManager::getInstanceWithoutCreating())
+                mm->runDispatchLoopUntil(20);
+            if (rig.getParam(valueId) > (100.0f / 127.0f)) break;
+        }
+        const float landed = rig.getParam(valueId) * 127.0f;
+        if (!ccDetail.empty()) ccDetail += "; ";
+        ccDetail += std::string(kNames[m]) + " CC" + std::to_string(cc) + " -> "
+                  + juce::String(landed, 0).toStdString();
+        if (landed < 100.0f) {
+            report.fail("macros", std::string(kNames[m]) + " is assigned to CC" + std::to_string(cc)
+                        + " but sending that controller at 120 left the macro at "
+                        + juce::String(landed, 0).toStdString()
+                        + ". A knob on the player's keyboard has to reach the macro.");
+            return;
+        }
+    }
+
+    report.pass("macros",
+                "all six macros move a chord that is ALREADY SOUNDING -- no new note-on, and no"
+                " patch cord spent, so they reach every layer of a patch including one with all"
+                " 24 cords in use. Largest change found across " + std::to_string(tried)
+                + " patches (RMS, or channel balance for PAN): " + detail
+                + ". Centre, 64, is the parameter default and is neutral."
+                  " Incoming MIDI CC reaches them too: " + ccDetail);
+}
+
 void checkArpEnableFollowsPreset(Report& report, const Options& opt)
 {
     // `ProteusEmuProcessor::arpEnabled` is a plain atomic, not an APVTS parameter, and
