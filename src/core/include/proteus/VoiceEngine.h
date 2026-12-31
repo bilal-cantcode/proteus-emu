@@ -117,6 +117,12 @@ public:
     /// and finish normally; no new note on that part finds anything to play.
     void clearPreset(int part) noexcept;
 
+    /// True when any part's live selection still names `bank`, so a note-on could walk into it.
+    /// THE QUESTION A RECLAIMER HAS TO ASK: "no voice is sounding" says nothing about the NEXT
+    /// note-on, which reads the selection and dereferences the bank it names. Callable from any
+    /// thread. Null is never referenced, so `referencesBank(nullptr)` is false.
+    [[nodiscard]] bool referencesBank(const Bank* bank) const noexcept;
+
     /// Part 0, for a single-part session and for tests written before parts existed.
     bool publishPreset(const Bank* bank, std::uint16_t presetIndex) noexcept {
         return publishPreset(0, bank, presetIndex);
@@ -256,6 +262,14 @@ private:
         /// thread reads one cache line and never walks back into the Bank for a level.
         float         trimGain{1.0f};
     };
+
+    /// WHICH BANK EACH PART NAMES, readable from another thread without touching `slots_`.
+    ///
+    /// `live_` points INTO `slots_`, and a publish rewrites a slot's fields one at a time, so a
+    /// reclaimer that chased `live_[part]->bank` would be reading a non-atomic pointer while the
+    /// message thread writes it. This mirrors the same answer atomically and is the only thing
+    /// `referencesBank` reads. Written beside the `live_` store, cleared by `clearPreset`.
+    std::atomic<const Bank*> partBank_[kNumParts]{};
 
     /// A note waiting for the voice it stole to finish fading.
     struct Pending {

@@ -241,6 +241,14 @@ private:
     /// retired bank. Stored relaxed; only ever compared for "has it advanced".
     std::atomic<std::uint64_t> blockCount{ 0 };
 
+    /// Blocks that have RUN TO COMPLETION. `blockCount` above moves at the TOP of `processBlock`,
+    /// so it rising past a retired bank's stamp proved only that a block had STARTED -- the audio
+    /// thread could be inside that very block, holding a selection that names the bank, which is
+    /// how a bank was freed under `VoiceEngine::noteOn`. This one moves on the way out, by a
+    /// scope guard so every early return counts, and is the only clock `reclaimRetiredBanks`
+    /// trusts.
+    std::atomic<std::uint64_t> blocksCompleted{ 0 };
+
     // --- bank loading, off the audio thread -----------------------------------------------------
     //
     // One long-lived loader thread with a request slot, rather than a thread per load: joining a
@@ -253,6 +261,8 @@ private:
     void reclaimRetiredBanks(bool force);
 
     std::unique_ptr<proteus::Bank> liveBank;              ///< loader thread only
+    /// A retired bank and the completed-block count at which it becomes safe to free; 0 means
+    /// "not eligible yet", which is the state it returns to whenever a part names it again.
     std::vector<std::pair<std::unique_ptr<proteus::Bank>, std::uint64_t>> retiredBanks;
     std::mutex retiredMutex;                              ///< guards retiredBanks; never on audio
 

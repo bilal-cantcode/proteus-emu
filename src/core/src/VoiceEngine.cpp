@@ -67,6 +67,9 @@ bool VoiceEngine::publishPreset(int part, const Bank* bank, std::uint16_t preset
     slot.presetIndex = presetIndex;
     slot.trimGain    = p.trimGain > 0.0f ? p.trimGain : 1.0f;
 
+    // The mirror goes up BEFORE the selection, and comes down AFTER it, so a reclaimer that sees
+    // "not referenced" can never be looking at a part that is about to start using this bank.
+    partBank_[part].store(bank, std::memory_order_release);
     live_[part].store(&slot, std::memory_order_release);
     return true;
 }
@@ -74,6 +77,14 @@ bool VoiceEngine::publishPreset(int part, const Bank* bank, std::uint16_t preset
 void VoiceEngine::clearPreset(int part) noexcept {
     if (part < 0 || part >= kNumParts) return;
     live_[part].store(nullptr, std::memory_order_release);
+    partBank_[part].store(nullptr, std::memory_order_release);
+}
+
+bool VoiceEngine::referencesBank(const Bank* bank) const noexcept {
+    if (bank == nullptr) return false;
+    for (int part = 0; part < kNumParts; ++part)
+        if (partBank_[part].load(std::memory_order_acquire) == bank) return true;
+    return false;
 }
 
 std::uint16_t VoiceEngine::presetIndex(int part) const noexcept {

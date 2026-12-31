@@ -314,8 +314,9 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     masterGain.reset(sampleRate, kGainRampSeconds);
     masterGain.setCurrentAndTargetValue(currentMasterGain());
 
-    // The host is not calling processBlock across this call, so nothing can still be inside a
-    // retired bank.
+    // The host is not calling processBlock across this call, so nothing can still be INSIDE a
+    // retired bank -- but a part's selection can still NAME one, and does when a bank swap is in
+    // flight. `reclaimRetiredBanks` keeps those; see the note on `force` there.
     reclaimRetiredBanks(true);
 
     telemetry.reset();
@@ -574,6 +575,14 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     // Lets the loader thread see that the audio thread has moved on past a retired bank.
     blockCount.fetch_add(1, std::memory_order_relaxed);
+
+    // AND THE ONE THAT MEANS IT. Counted on the way OUT, by a guard so the early returns below
+    // count too: a reclaimer needs "the audio thread is no longer inside a block that began
+    // before I looked", and only a completed block says that.
+    struct BlockExit {
+        std::atomic<std::uint64_t>& n;
+        ~BlockExit() { n.fetch_add(1, std::memory_order_release); }
+    } blockExit{ blocksCompleted };
 
     if (numSamples <= 0 || numChannels <= 0) return;
 
@@ -903,18 +912,67 @@ void ProteusEmuProcessor::reclaimRetiredBanks(bool force)
     // Message or loader thread only. docs/11: "Old data is reclaimed later, never freed under the
     // audio thread."
     const std::lock_guard<std::mutex> lock(retiredMutex);
+
+    // `force` MEANS "THE AUDIO THREAD IS STOPPED", NOT "NOTHING NEEDS THESE".
+    //
+    // This used to be `retiredBanks.clear()`, on the reasoning written at the `prepareToPlay`
+    // call site: the host is not calling processBlock across it, so nothing can still be INSIDE a
+    // retired bank. That is true and it is not enough. A part's live selection survives
+    // `prepareToPlay` untouched, so a bank freed here is still NAMED when the host resumes, and
+    // the next note-on reads the selection and walks into freed memory. AddressSanitizer:
+    // heap-use-after-free at VoiceEngine.cpp:266, freed from here, read from `noteOn`.
+    //
+    // It needs a bank swap in flight to bite -- the loader retires the outgoing bank and
+    // publishes the incoming one a few lines apart, and a buffer-size change landing between the
+    // two frees a bank every part still points at.
+    //
+    // So even a forced reclaim keeps what is still referenced. Doing that cannot leak: the next
+    // publish clears the reference and the ordinary path below takes it, and in the destructor
+    // `retiredBanks` frees whatever is left as a member anyway.
     if (force) {
-        retiredBanks.clear();
+        retiredBanks.erase(std::remove_if(retiredBanks.begin(), retiredBanks.end(),
+                                          [this](const auto& entry) {
+                                              return !engine.referencesBank(entry.first.get());
+                                          }),
+                           retiredBanks.end());
         return;
     }
 
-    // A voice copies a SampleRef that points into its bank's mapping, so a retired bank is only
-    // safe to free once no voice is running AND the audio thread has rendered at least one block
-    // since it was retired. Anything still held is freed at the next chance, or in the destructor.
-    if (telemetry.activeVoices.load(std::memory_order_relaxed) != 0) return;
-    const auto now = blockCount.load(std::memory_order_relaxed);
+    // THREE CONDITIONS, AND THE FIRST ONE WAS MISSING.
+    //
+    // A voice copies a SampleRef that points into its bank's mapping, so "no voice is running"
+    // has to hold. But that says nothing about the NEXT note-on: `VoiceEngine::noteOn` reads the
+    // part's live selection and dereferences the bank it names, so a bank that is still NAMED is
+    // reachable however quiet the instrument is. Freeing on voice count alone is how a retired
+    // bank was freed while a part still pointed at it, and the next key crashed in `noteOn`.
+    //
+    //   1. no part's selection names it   -- nothing can start using it
+    //   2. no voice is sounding           -- nothing is still using it
+    //   3. two blocks have COMPLETED since 1 and 2 first both held -- the audio thread cannot
+    //      still be inside a block that read the selection before 1 became true
+    //
+    // Condition 3 counts `blocksCompleted`, not `blockCount`: the latter moves at the top of
+    // `processBlock`, so it rose past the old stamp while the audio thread was inside the block
+    // doing the very dereference this is meant to protect.
+    //
+    // Any entry that fails a condition drops back to "not eligible" and waits. Nothing is ever
+    // freed under the audio thread, and nothing blocks it; whatever is still held here is freed
+    // at the next chance, or in the destructor.
+    const bool quiet = telemetry.activeVoices.load(std::memory_order_relaxed) == 0;
+    const auto completed = blocksCompleted.load(std::memory_order_acquire);
+
     retiredBanks.erase(std::remove_if(retiredBanks.begin(), retiredBanks.end(),
-                                      [now](const auto& entry) { return now > entry.second + 1; }),
+                                      [&](auto& entry) {
+                                          if (!quiet || engine.referencesBank(entry.first.get())) {
+                                              entry.second = 0;   // back to square one
+                                              return false;
+                                          }
+                                          if (entry.second == 0) {
+                                              entry.second = completed + 2;
+                                              return false;
+                                          }
+                                          return completed >= entry.second;
+                                      }),
                        retiredBanks.end());
 }
 
@@ -992,8 +1050,10 @@ void ProteusEmuProcessor::loaderThreadMain()
             // retired rather than freed. The audio thread is never blocked for this and never
             // frees anything.
             const std::lock_guard<std::mutex> lock(retiredMutex);
-            retiredBanks.emplace_back(std::move(liveBank),
-                                      blockCount.load(std::memory_order_relaxed));
+            // 0, not a block stamp: eligibility is decided in `reclaimRetiredBanks` once no part
+            // names this bank any more, which is a condition that does not hold yet -- the new
+            // preset is published a few lines below.
+            retiredBanks.emplace_back(std::move(liveBank), std::uint64_t{ 0 });
         }
         liveBank = std::move(bank);
 
