@@ -1545,10 +1545,16 @@ void checkArp(Report& report, const Options& opt)
     };
     const auto resId   = ui::scopeParamId(params::Scope::Seq, "arp", "resolution");
     const auto swingId = ui::scopeParamId(params::Scope::Seq, "feel", "swing");
+    // ADR 0006: Resolution only re-times a pattern in MODERN mode. Classic is the default and
+    // reproduces the hardware, where Note Value is inert in Pattern mode -- so a rig that did not
+    // set this would be measuring Classic and reporting the deviation as missing. Both are
+    // measured below: Modern must scale, Classic must not move at all.
+    const auto modeId  = ui::scopeParamId(params::Scope::Global, "engine", "mode");
 
-    const auto onsetsAt = [&](int resolution, float swingPercent) {
+    const auto onsetsAt = [&](int resolution, float swingPercent, bool modern = true) {
         std::vector<long long> ons;
         if (!settle()) return ons;
+        setReal(modeId, modern ? 1.0f : 0.0f);
         setReal(resId, static_cast<float>(resolution));
         setReal(swingId, swingPercent);
         rig.playHead().playing = true;
@@ -3394,10 +3400,15 @@ void checkPresetArp(Report& report, const Options& opt)
     };
     const auto realResId   = ui::scopeParamId(params::Scope::Seq, "arp", "resolution");
     const auto realSwingId = ui::scopeParamId(params::Scope::Seq, "feel", "swing");
+    const auto realModeId  = ui::scopeParamId(params::Scope::Global, "engine", "mode");
 
-    const auto realOnsetsAt = [&](int resolution, float swingPercent) {
+    // ADR 0006: Modern re-times a pattern, Classic leaves it exactly as E-MU wrote it. Both are
+    // asserted below against a REAL ROM pattern, because Classic being bit-identical is the
+    // claim the whole emulator rests on and a default instance is Classic.
+    const auto realOnsetsAt = [&](int resolution, float swingPercent, bool modern = true) {
         std::vector<long long> ons;
         if (!realSettle()) return ons;
+        setRealParam(realModeId, modern ? 1.0f : 0.0f);
         setRealParam(realResId, static_cast<float>(resolution));
         setRealParam(realSwingId, swingPercent);
         real.playHead().playing = true;
@@ -3439,6 +3450,9 @@ void checkPresetArp(Report& report, const Options& opt)
     const std::vector<long long> realHalf  = realOnsetsAt(3, 50.0f);   // 1/16
     const std::vector<long long> realTwice = realOnsetsAt(9, 50.0f);   // 1/4
     const std::vector<long long> realSwung = realOnsetsAt(6, 66.0f);
+    // CLASSIC: the same sweep must not move a single sample. Measured on the real pattern.
+    const std::vector<long long> classicRef  = realOnsetsAt(6, 50.0f, false);
+    const std::vector<long long> classicHalf = realOnsetsAt(3, 50.0f, false);
     setRealParam(realSwingId, 50.0f);
     setRealParam(realResId, static_cast<float>(proteus::kArpPatternReferenceResolution));
 
@@ -3478,6 +3492,24 @@ void checkPresetArp(Report& report, const Options& opt)
                     + "\"'s OWN PATTERN, which is the defect as reported. " + realWhy);
         return;
     }
+    // AND CLASSIC MUST NOT MOVE AT ALL. Bit-identical, not approximately: the emulator's whole
+    // claim is that with the deviations off you get the hardware, so a tolerance here would be
+    // conceding the point. ADR 0006.
+    if (classicRef.size() < 3 || classicHalf != classicRef) {
+        report.fail("preset-arp-real",
+                    "IN CLASSIC MODE RESOLUTION MUST BE INERT, as the hardware's Note Value is in "
+                    "Pattern mode, and it was not. 1/8: " + describeReal(classicRef)
+                    + " | 1/16: " + describeReal(classicHalf));
+        return;
+    }
+    if (classicRef != realRef) {
+        report.fail("preset-arp-real",
+                    "CLASSIC AT ANY RESOLUTION AND MODERN AT 1/8 MUST BE THE SAME PHRASE -- 1/8 "
+                    "is the identity, so the deviation has to vanish there. Classic: "
+                    + describeReal(classicRef) + " | Modern 1/8: " + describeReal(realRef));
+        return;
+    }
+
     int realMoved = 0;
     for (std::size_t i = 0; i < std::min(realSwung.size(), realRef.size()); ++i)
         if (realSwung[i] != realRef[i]) ++realMoved;

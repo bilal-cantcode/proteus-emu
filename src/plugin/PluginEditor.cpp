@@ -215,6 +215,11 @@ void ProteusEmuEditor::setSelectedPart(int part1Based)
     selectedPart = juce::jlimit(1, p::kNumParts, part1Based) - 1;
     const int shown = selectedPart + 1;
 
+    // THE MACRO KNOBS FOLLOW THE SELECTION in Classic mode, because that is the hardware's
+    // "Basic Channel" behaviour (ADR 0006). In Modern the processor ignores this and the knobs
+    // reach every part, so it is still correct to tell it which part is selected either way.
+    proteus.setMacroScopePart(selectedPart);
+
     if (partSelector.getSelectedId() != shown)
         partSelector.setSelectedId(shown, juce::dontSendNotification);
     proteus.getViewState().setProperty("part", shown, nullptr);

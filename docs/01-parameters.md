@@ -443,7 +443,25 @@ option at the end is safe; inserting or reordering silently rewrites every saved
 authoritative table, with its tick values and its one open question at index 14, is
 `kArpDurationNames` in `proteus/ArpPattern.h`.
 
-**Arp resolution in Pattern mode is a DELIBERATE DEVIATION from the hardware.** The XL-7 manual
+### `global_engine_mode` — Classic or Modern
+
+Choice of two, `kEngineModes`, **default Classic (0)**. Classic reproduces the hardware; Modern
+enables this plugin's documented deviations from it. **ADR 0006 holds the complete list of what
+the switch governs** — a behaviour that differs from the hardware and is not in that list is a
+bug, not a feature. Added to a frozen contract under rule 4 by that ADR, appended at the end of
+`kGlobalSpecs` so no recorded automation shifts, and migrated at `kStateVersion` 3.
+
+Note what it does NOT govern: a defect fix applies in both modes. The swing grid is the example —
+swing used to be keyed to the master Resolution rather than to the pattern's own step, so on a
+riff finer than the Resolution setting it delayed alternate *pairs* of notes instead of alternate
+notes. Neither manual describes that and no evidence supports it, so it was simply wrong and is
+fixed everywhere.
+
+**Arp resolution in Pattern mode is a DELIBERATE DEVIATION from the hardware, and since ADR 0006
+it only happens in MODERN mode.** In Classic, `global_engine_mode` = 0 — the default, and what any
+session saved before that parameter existed reloads as — Resolution is inert here and the stored
+phrase plays exactly as E-MU wrote it, bit for bit, at every setting. Everything below describes
+what Modern does. The XL-7 manual
 says "Note value has no effect when the mode is set to pattern" (p231), and that was reproduced
 exactly: sweeping `seq_arp_resolution` across a stored pattern produced bit-identical note
 onsets, measured on XLEAD pattern 29 ("LB 2", the phrase `arp:X-light` loads) at 0, 6000, 12000,

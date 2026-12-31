@@ -8,8 +8,6 @@ void VoiceEngine::prepare(double sampleRate) noexcept {
     sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
     for (int g = 0; g < kNumGroups; ++g) {
         groups_[g].prepare(sampleRate_);
-        // Pointed, not copied. The array lives here and is rewritten once a block.
-        groups_[g].setMacroOffsets(macroOffsets_);
     }
     reset();
 }
@@ -17,6 +15,11 @@ void VoiceEngine::prepare(double sampleRate) noexcept {
 void VoiceEngine::setMacro(int index, float value0to127) noexcept {
     if (index < 0 || index >= kNumMacros) return;
     const float v = value0to127 < 0.0f ? 0.0f : (value0to127 > 127.0f ? 127.0f : value0to127);
+    // The plugin pushes all six knobs every block whether or not they moved. Recomputing costs
+    // `kNumParts * kNumModDests` writes now that a row exists per part, so a knob that has not
+    // moved must cost nothing -- otherwise a still hand would be the most expensive case on the
+    // Pi target. Exact float compare is right here: the value came from the same parameter.
+    if (macroValue_[index] == v) return;
     macroValue_[index] = v;
 
     // 64 is the middle of 0..127 and the parameter's own default, so a patch loads with every
@@ -25,17 +28,36 @@ void VoiceEngine::setMacro(int index, float value0to127) noexcept {
     //
     // Recomputed from scratch rather than adjusted, so two macros sharing a destination sum
     // exactly and clearing one cannot leave a residue behind.
-    for (std::size_t d = 0; d < kNumModDests; ++d) macroOffsets_[d] = 0.0f;
+    recomputeMacroOffsets();
+}
+
+void VoiceEngine::setMacroScope(int part) noexcept {
+    const int wanted = (part < 0 || part >= kNumParts) ? -1 : part;
+    if (wanted == macroScopePart_) return;   // same reason as `setMacro`: called every block
+    macroScopePart_ = wanted;
+    recomputeMacroOffsets();
+}
+
+void VoiceEngine::recomputeMacroOffsets() noexcept {
+    // Every row cleared first: a part that has just gone OUT of scope must lose its offsets, or
+    // the knobs would keep their last position on a part they no longer reach.
+    for (int p = 0; p < kNumParts; ++p)
+        for (std::size_t d = 0; d < kNumModDests; ++d) macroOffsets_[p][d] = 0.0f;
+
     for (int m = 0; m < kNumMacros; ++m) {
         const float c = (macroValue_[m] - 64.0f) / 63.0f;
-        if (c != 0.0f)
-            macroOffsets_[static_cast<std::size_t>(kMacroDest[m])] += c;
+        if (c == 0.0f) continue;
+        const auto d = static_cast<std::size_t>(kMacroDest[m]);
+        if (macroScopePart_ < 0)
+            for (int p = 0; p < kNumParts; ++p) macroOffsets_[p][d] += c;
+        else
+            macroOffsets_[macroScopePart_][d] += c;
     }
 }
 
 void VoiceEngine::clearMacros() noexcept {
     for (int m = 0; m < kNumMacros; ++m) macroValue_[m] = 64.0f;
-    for (std::size_t d = 0; d < kNumModDests; ++d) macroOffsets_[d] = 0.0f;
+    recomputeMacroOffsets();
 }
 
 void VoiceEngine::reset() noexcept {
@@ -257,6 +279,9 @@ void VoiceEngine::launchPending() noexcept {
         // move a note the player has already committed to.
         group(v).setLaneBus(laneOf(v), p.bus);
         group(v).setLanePanTrim(laneOf(v), p.panTrim);
+        // The macro row for the part this note belongs to. Pointed, not copied: the row is
+        // rewritten in place when a knob moves, so a held note follows the knob.
+        group(v).setLaneMacroOffsets(laneOf(v), macroOffsets_[p.part]);
         group(v).startModulated(laneOf(v), p.sample, p.rootKey, p.note, p.velocity, p.gain,
                                 p.program, p.env);
     }
