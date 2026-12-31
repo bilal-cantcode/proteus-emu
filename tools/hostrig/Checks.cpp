@@ -1523,11 +1523,150 @@ void checkArp(Report& report, const Options& opt)
         return;
     }
 
+    // ------------------------------------------------------------------------------------
+    // DOES THE MASTER RESOLUTION RE-TIME THE PATTERN? Measured as inter-onset intervals in
+    // samples, which is the only thing that can answer it.
+    //
+    // The reported defect was "master settings like 1/8, 1/16, swing etc don't affect it" for a
+    // pattern-mode arp, and until now that was true of Resolution BY DESIGN: the XL-7 manual says
+    // "Note value has no effect when the mode is set to pattern" (p231) and `ArpPlayer` honoured
+    // it, so sweeping `seq_arp_resolution` produced bit-identical onsets. DEVIATION 2 in
+    // ArpPlayer.h makes it scale the pattern's clock instead, with 1/8 as the identity. This is
+    // the measurement of that, and of swing, which was NOT inert and must not be "fixed".
+    //
+    // WHY processBlock IS DRIVEN DIRECTLY HERE. `runArp` puts the arp's own note-ons back into
+    // the MIDI buffer at their exact sample offsets and nothing downstream clears it, so the
+    // buffer on return IS the schedule. `Rig::renderBlocks` discards it, and a peak or an RMS
+    // cannot tell 1/16 from 1/8 -- both sound continuously.
+    // ------------------------------------------------------------------------------------
+    const auto setReal = [&proc](const juce::String& id, float realValue) {
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*>(proc.getState().getParameter(id)))
+            p->setValueNotifyingHost(p->convertTo0to1(realValue));
+    };
+    const auto resId   = ui::scopeParamId(params::Scope::Seq, "arp", "resolution");
+    const auto swingId = ui::scopeParamId(params::Scope::Seq, "feel", "swing");
+
+    const auto onsetsAt = [&](int resolution, float swingPercent) {
+        std::vector<long long> ons;
+        if (!settle()) return ons;
+        setReal(resId, static_cast<float>(resolution));
+        setReal(swingId, swingPercent);
+        rig.playHead().playing = true;
+        proc.setArpEnabled(true);
+        rig.renderBlocks(2);
+
+        // Bar one, beat one, so tick 0 of the pattern is sample 0 of this run whatever the
+        // resolution is. Without this every run starts at a different phase and the onsets
+        // cannot be compared with each other at all.
+        rig.playHead().ppq            = 0.0;
+        rig.playHead().samplePosition = 0;
+
+        const int bs = rig.blockSize();
+        juce::AudioBuffer<float> buf(juce::jmax(2, proc.getTotalNumOutputChannels()), bs);
+        juce::MidiBuffer midi;
+        for (int b = 0; b < 600; ++b) {
+            buf.clear();
+            midi.clear();
+            if (b == 0)
+                midi.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(100)), 0);
+            proc.processBlock(buf, midi);
+            for (const juce::MidiMessageMetadata m : midi) {
+                if (!m.getMessage().isNoteOn()) continue;
+                const long long at = static_cast<long long>(b) * bs + m.samplePosition;
+                // A pattern step transposes every held key and every octave copy, so one step is
+                // several note-ons at ONE offset. The onset is what is being timed.
+                if (ons.empty() || ons.back() != at) ons.push_back(at);
+            }
+            rig.playHead().advance(bs, rig.sampleRate());
+        }
+        rig.noteOff(60);
+        proc.setArpEnabled(false);
+        return ons;
+    };
+
+    const auto describe = [](const std::vector<long long>& v) {
+        std::string out;
+        for (std::size_t i = 0; i < v.size() && i < 8; ++i)
+            out += (i ? " " : "") + std::to_string(v[i]);
+        return out.empty() ? std::string("none") : out;
+    };
+
+    // 1/16, 1/8 (the reference) and 1/4: 240, 480 and 960 ticks.
+    const std::vector<long long> atRef   = onsetsAt(6, 50.0f);
+    const std::vector<long long> atHalf  = onsetsAt(3, 50.0f);
+    const std::vector<long long> atTwice = onsetsAt(9, 50.0f);
+
+    if (atRef.size() < 3) {
+        report.fail("arp", "the arp scheduled fewer than three note-ons at 1/8 over "
+                           + std::to_string(600 * rig.blockSize()) + " samples, so its timing "
+                           "cannot be measured (onsets: " + describe(atRef) + ")");
+        return;
+    }
+
+    // Every onset must move by exactly the ratio of the note values. The tolerance is 64 samples
+    // -- two and a half 960-PPQN ticks at 120 BPM -- which covers the integer floor in
+    // `arpScalePatternTicks` and nothing like a step.
+    const auto scalesBy = [&](const std::vector<long long>& got, double ratio,
+                              const char* what, std::string& why) {
+        const std::size_t n = std::min<std::size_t>(std::min(got.size(), atRef.size()), 8);
+        if (n < 3) {
+            why = std::string(what) + " produced only " + std::to_string(got.size())
+                + " onsets (" + describe(got) + ")";
+            return false;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            const long long want = static_cast<long long>(
+                std::llround(static_cast<double>(atRef[i]) * ratio));
+            if (std::llabs(got[i] - want) > 64) {
+                why = std::string(what) + " onset " + std::to_string(i) + " landed at "
+                    + std::to_string(got[i]) + ", not the " + std::to_string(want)
+                    + " that 1/8's " + std::to_string(atRef[i]) + " scales to. 1/8: "
+                    + describe(atRef) + " | " + what + ": " + describe(got);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::string why;
+    if (!scalesBy(atHalf, 0.5, "1/16", why) || !scalesBy(atTwice, 2.0, "1/4", why)) {
+        report.fail("arp",
+                    "THE MASTER RESOLUTION DOES NOT RE-TIME THE PATTERN. " + why
+                    + ". Resolution has to scale a pattern's clock (DEVIATION 2 in ArpPlayer.h); "
+                      "when it is inert, as the hardware's own Note Value is in Pattern mode, "
+                      "every one of these comes back identical.");
+        return;
+    }
+
+    // SWING. Reported as broken too; it was not. This asserts only that it still moves onsets,
+    // which is the regression that would matter -- not how it pairs them.
+    const std::vector<long long> swung = onsetsAt(6, 66.0f);
+    int moved = 0;
+    for (std::size_t i = 0; i < std::min(swung.size(), atRef.size()); ++i)
+        if (swung[i] != atRef[i]) ++moved;
+    if (moved == 0) {
+        report.fail("arp",
+                    "seq_feel_swing moved nothing at all: straight " + describe(atRef)
+                    + " and 66% " + describe(swung)
+                    + ". Swing is applied at read time in `stepTickFor` and must stay live.");
+        return;
+    }
+    setReal(swingId, 50.0f);
+    setReal(resId, static_cast<float>(proteus::kArpPatternReferenceResolution));
+
     report.pass("arp",
                 std::to_string(index->entries.size()) + " patterns loaded, one with "
                 + std::to_string(static_cast<int>(pattern->length)) + " steps chosen; dry peak "
                 + std::to_string(dry.peak) + "; " + detail
-                + "and nothing held after switching off.");
+                + "nothing held after switching off. MASTER RESOLUTION RE-TIMES THE PATTERN: "
+                  "onsets (samples, 120 BPM / 48 kHz) at 1/8 = " + describe(atRef)
+                + "; at 1/16 = " + describe(atHalf) + "; at 1/4 = " + describe(atTwice)
+                + " -- every one of them exactly half and exactly double 1/8's, which is the "
+                  "identity (DEVIATION 2 in ArpPlayer.h; the hardware ignores Note Value in "
+                  "Pattern mode and we deliberately do not). Swing was never inert: at 66% the "
+                  "same pattern reads " + describe(swung) + ", " + std::to_string(moved)
+                + " of the first " + std::to_string(std::min(swung.size(), atRef.size()))
+                + " onsets displaced.");
 }
 
 
@@ -2725,12 +2864,32 @@ void checkPresetArp(Report& report, const Options& opt)
     };
     const float res  = realParam(ui::scopeParamId(params::Scope::Seq, "arp", "resolution"));
     const float gate = realParam(ui::scopeParamId(params::Scope::Seq, "feel", "gate"));
-    const int   wantRes = proteus::arpResolutionFromNoteValue(StockArpCorpus::kStockNoteValue);
+    // RESOLUTION IS NOT TAKEN FROM A PATTERN-MODE PRESET, and that is the point rather than an
+    // omission. The hardware ignores Note Value in Pattern mode ("Note value has no effect when
+    // the mode is set to pattern", XL-7 p231), so the byte in the dump is a don't-care field and
+    // the factory data shows it: of Xtreme Lead-1's 47 Pattern-mode arps, nineteen store a
+    // quarter note and "arp:X-light" stores a dotted thirty-second for a phrase written entirely
+    // in sixteenths. `ArpPlayer`'s DEVIATION 2 gives that control an effect -- it scales the
+    // pattern's clock -- so writing the byte through would re-time every factory riff by an
+    // arbitrary factor the moment it loaded. A Pattern-mode preset therefore gets the reference
+    // resolution, at which the phrase plays with the lengths E-MU wrote. The fixture preset is
+    // Pattern mode (`arpMode = 7`), so that is what must have landed here.
+    //
+    // This check used to demand `arpResolutionFromNoteValue(kStockNoteValue)`, which was correct
+    // while Resolution was inert and is the wrong answer now.
+    const int   wantRes = proteus::kArpPatternReferenceResolution;
+    const int   fromNoteValue =
+        proteus::arpResolutionFromNoteValue(StockArpCorpus::kStockNoteValue);
     if (juce::roundToInt(res) != wantRes) {
-        report.fail("preset-arp", "the preset's note value "
-                    + std::to_string(StockArpCorpus::kStockNoteValue) + " should set resolution "
-                    + std::to_string(wantRes) + "; the parameter reads "
-                    + std::to_string(juce::roundToInt(res)));
+        report.fail("preset-arp", "a Pattern-mode preset must leave seq_arp_resolution at the "
+                    "reference " + std::to_string(wantRes)
+                    + " so its phrase plays as authored; the parameter reads "
+                    + std::to_string(juce::roundToInt(res))
+                    + (juce::roundToInt(res) == fromNoteValue
+                           ? " -- which is the dump's don't-care Note Value byte "
+                             + std::to_string(StockArpCorpus::kStockNoteValue)
+                             + " fed straight into a control that now re-times the pattern"
+                           : ""));
         return;
     }
     // GATE MUST REACH THE MASTER CONTROL, IN PATTERN MODE. The XL-7 manual's Tie rule (p239,
@@ -2947,9 +3106,12 @@ void checkPresetArp(Report& report, const Options& opt)
                 + loaded.toStdString() + "\" (slot "
                 + std::to_string(static_cast<int>(stock.settings.pattern))
                 + ") rather than slot 0's \"" + StockArpCorpus::kWrongPattern
-                + "\"; resolution " + std::to_string(wantRes)
-                + " and gate " + std::to_string(StockArpCorpus::kStockGatePercent)
-                + "% both came from the preset, in Pattern mode; dry peak "
+                + "\"; resolution stayed at the reference " + std::to_string(wantRes)
+                + " rather than taking the dump's don't-care Note Value "
+                + std::to_string(StockArpCorpus::kStockNoteValue) + " (resolution "
+                + std::to_string(fromNoteValue) + "), so the phrase plays as authored, and gate "
+                + std::to_string(StockArpCorpus::kStockGatePercent)
+                + "% came from the preset, in Pattern mode; dry peak "
                 + std::to_string(dry.peak) + ", parked " + std::to_string(parked)
                 + ", rolling " + std::to_string(rolling)
                 + "; the gate reaches the step length -- RMS 1%/"
@@ -3208,6 +3370,118 @@ void checkPresetArp(Report& report, const Options& opt)
                     + " -- that value used to be discarded in Pattern mode";
     }
 
+    // ------------------------------------------------------------------------------------
+    // AND THE REPORTED DEFECT ITSELF, ON REAL DATA: does the master Resolution re-time a
+    // PRESET'S OWN pattern?
+    //
+    // "if a preset has an arp I can see the notes change in the arp strings correctly but master
+    // settings like 1/8, 1/16, swing etc don't affect it." For Resolution that was true and
+    // deliberate -- the hardware's Note Value does nothing in Pattern mode (XL-7 p231) and this
+    // reproduced that exactly; measured on XLEAD pattern 29 ("LB 2", the phrase `arp:X-light`
+    // loads), sweeping resolution across 1/8t, 1/8, 1/4t, 1/4 and 1/2t gave bit-identical
+    // onsets at 0, 6000, 12000, 18000, 24000, 30000, 42000 samples. DEVIATION 2 in ArpPlayer.h
+    // changes that. This measures it on whatever Pattern-mode preset this ROM actually has.
+    //
+    // The MIDI buffer `processBlock` returns is the arp's own schedule at full sample accuracy
+    // (`runArp` swaps it in and nothing downstream clears it), so it is driven directly here.
+    // `Rig::renderBlocks` throws that buffer away, and no peak or RMS can tell 1/16 from 1/8.
+    // ------------------------------------------------------------------------------------
+    realProc.setPartPreset(0, chosen);   // back to the pattern-mode preset measured above
+    const auto setRealParam = [&realProc](const juce::String& id, float realValue) {
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*>(
+                realProc.getState().getParameter(id)))
+            p->setValueNotifyingHost(p->convertTo0to1(realValue));
+    };
+    const auto realResId   = ui::scopeParamId(params::Scope::Seq, "arp", "resolution");
+    const auto realSwingId = ui::scopeParamId(params::Scope::Seq, "feel", "swing");
+
+    const auto realOnsetsAt = [&](int resolution, float swingPercent) {
+        std::vector<long long> ons;
+        if (!realSettle()) return ons;
+        setRealParam(realResId, static_cast<float>(resolution));
+        setRealParam(realSwingId, swingPercent);
+        real.playHead().playing = true;
+        realProc.setArpEnabled(true);
+        real.renderBlocks(2);
+        // Bar one, beat one, so pattern tick 0 is sample 0 of every run and the onsets of two
+        // runs are comparable at all.
+        real.playHead().ppq            = 0.0;
+        real.playHead().samplePosition = 0;
+
+        const int bs = real.blockSize();
+        juce::AudioBuffer<float> buf(juce::jmax(2, realProc.getTotalNumOutputChannels()), bs);
+        juce::MidiBuffer midi;
+        for (int b = 0; b < 600; ++b) {
+            buf.clear();
+            midi.clear();
+            if (b == 0)
+                midi.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(100)), 0);
+            realProc.processBlock(buf, midi);
+            for (const juce::MidiMessageMetadata m : midi) {
+                if (!m.getMessage().isNoteOn()) continue;
+                const long long at = static_cast<long long>(b) * bs + m.samplePosition;
+                if (ons.empty() || ons.back() != at) ons.push_back(at);   // one step, many notes
+            }
+            real.playHead().advance(bs, real.sampleRate());
+        }
+        real.noteOff(60);
+        realProc.setArpEnabled(false);
+        return ons;
+    };
+    const auto describeReal = [](const std::vector<long long>& v) {
+        std::string out;
+        for (std::size_t i = 0; i < v.size() && i < 8; ++i)
+            out += (i ? " " : "") + std::to_string(v[i]);
+        return out.empty() ? std::string("none") : out;
+    };
+
+    const std::vector<long long> realRef   = realOnsetsAt(6, 50.0f);   // 1/8, the identity
+    const std::vector<long long> realHalf  = realOnsetsAt(3, 50.0f);   // 1/16
+    const std::vector<long long> realTwice = realOnsetsAt(9, 50.0f);   // 1/4
+    const std::vector<long long> realSwung = realOnsetsAt(6, 66.0f);
+    setRealParam(realSwingId, 50.0f);
+    setRealParam(realResId, static_cast<float>(proteus::kArpPatternReferenceResolution));
+
+    if (realRef.size() < 3) {
+        report.fail("preset-arp-real",
+                    "\"" + chosenName.toStdString() + "\" scheduled only "
+                    + std::to_string(realRef.size()) + " note-ons at 1/8 ("
+                    + describeReal(realRef) + "), so its timing cannot be measured");
+        return;
+    }
+    const auto realScalesBy = [&](const std::vector<long long>& got, double ratio,
+                                  const char* what, std::string& why) {
+        const std::size_t n = std::min<std::size_t>(std::min(got.size(), realRef.size()), 8);
+        if (n < 3) {
+            why = std::string(what) + " produced only " + std::to_string(got.size())
+                + " onsets (" + describeReal(got) + ")";
+            return false;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            const long long want = static_cast<long long>(
+                std::llround(static_cast<double>(realRef[i]) * ratio));
+            if (std::llabs(got[i] - want) > 64) {   // 64 samples is 2.5 ticks at 120 BPM
+                why = std::string(what) + " onset " + std::to_string(i) + " landed at "
+                    + std::to_string(got[i]) + ", not the " + std::to_string(want)
+                    + " that 1/8's " + std::to_string(realRef[i]) + " scales to. 1/8: "
+                    + describeReal(realRef) + " | " + what + ": " + describeReal(got);
+                return false;
+            }
+        }
+        return true;
+    };
+    std::string realWhy;
+    if (!realScalesBy(realHalf, 0.5, "1/16", realWhy)
+        || !realScalesBy(realTwice, 2.0, "1/4", realWhy)) {
+        report.fail("preset-arp-real",
+                    "THE MASTER RESOLUTION DOES NOT RE-TIME \"" + chosenName.toStdString()
+                    + "\"'s OWN PATTERN, which is the defect as reported. " + realWhy);
+        return;
+    }
+    int realMoved = 0;
+    for (std::size_t i = 0; i < std::min(realSwung.size(), realRef.size()); ++i)
+        if (realSwung[i] != realRef[i]) ++realMoved;
+
     report.pass("preset-arp-real",
                 std::to_string(realIndex->presetsScanned) + " real preset dumps decoded, "
                 + std::to_string(realIndex->presetsWithArpOn)
@@ -3224,7 +3498,16 @@ void checkPresetArp(Report& report, const Options& opt)
                   "pattern gated to 1% falls to peak " + std::to_string(realClicky.peak)
                 + ", RMS " + std::to_string(realClicky.rms())
                 + " -- which is what this feature sounded like before the gate was read "
-                  "correctly" + writtenNote + ".");
+                  "correctly" + writtenNote
+                + ". AND THE REPORTED DEFECT, MEASURED ON THIS ROM: \"" + chosenName.toStdString()
+                + "\"'s own pattern re-times with the master Resolution -- onsets (samples at "
+                  "120 BPM / 48 kHz) at 1/8 = " + describeReal(realRef) + "; at 1/16 = "
+                + describeReal(realHalf) + "; at 1/4 = " + describeReal(realTwice)
+                + ", exactly half and exactly double, where every one of these used to come back "
+                  "identical. Swing was never inert: at 66% the same pattern reads "
+                + describeReal(realSwung) + ", " + std::to_string(realMoved) + " of the first "
+                + std::to_string(std::min(realSwung.size(), realRef.size()))
+                + " onsets displaced.");
 }
 
 

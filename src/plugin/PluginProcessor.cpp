@@ -1556,8 +1556,20 @@ void ProteusEmuProcessor::writeArpSettingsToParameters(const PresetArpSettings& 
     // parameter for it is the one thing rule 4 forbids.
     set(scopeParamId(params::Scope::Seq, "arp", "mode"),
         static_cast<float>(static_cast<int>(proteus::arpModeFromPreset(a.mode))));
+    // NOTE VALUE IS A DON'T-CARE BYTE IN PATTERN MODE, and `ArpPlayer`'s DEVIATION 2 has just
+    // given the control it feeds an effect. On the hardware "Note value has no effect when the
+    // mode is set to pattern" (XL-7 p231), which is exactly why the factory dumps carry junk in
+    // that field: measured over Xtreme Lead-1's 47 Pattern-mode arps, nineteen store a quarter
+    // note and "arp:X-light" stores a dotted thirty-second for a phrase written entirely in
+    // sixteenths. Writing those through would stretch or squash every factory riff by an
+    // arbitrary factor the moment it loaded. So a Pattern-mode preset gets the reference
+    // resolution, at which the phrase plays with the lengths E-MU wrote, and the knob is then the
+    // player's to turn. The generated modes DO use Note Value as their step length, so they keep
+    // taking it. Same judgement `PresetArp.h` already makes about the stored Gate of 1.
     set(scopeParamId(params::Scope::Seq, "arp", "resolution"),
-        static_cast<float>(proteus::arpResolutionFromNoteValue(a.noteValue)));
+        a.mode == proteus::PresetArpMode::Pattern
+            ? static_cast<float>(proteus::kArpPatternReferenceResolution)
+            : static_cast<float>(proteus::arpResolutionFromNoteValue(a.noteValue)));
     set(scopeParamId(params::Scope::Seq, "arp", "octave_range"),
         static_cast<float>(proteus::arpOctaveRangeFromPreset(a.extensionCount,
                                                              a.extensionInterval)));

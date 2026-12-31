@@ -443,6 +443,36 @@ option at the end is safe; inserting or reordering silently rewrites every saved
 authoritative table, with its tick values and its one open question at index 14, is
 `kArpDurationNames` in `proteus/ArpPattern.h`.
 
+**Arp resolution in Pattern mode is a DELIBERATE DEVIATION from the hardware.** The XL-7 manual
+says "Note value has no effect when the mode is set to pattern" (p231), and that was reproduced
+exactly: sweeping `seq_arp_resolution` across a stored pattern produced bit-identical note
+onsets, measured on XLEAD pattern 29 ("LB 2", the phrase `arp:X-light` loads) at 0, 6000, 12000,
+18000, 24000, 30000 and 42000 samples for every setting from 1/8t to 1/2t. We now **scale the
+pattern's clock with it** instead: every event tick, every step duration and the cycle length are
+multiplied by `resolutionTicks / 480`, so the same phrase measures 0, 3000, 6000, 9000, … at 1/16
+and 0, 12000, 24000, 36000, … at 1/4. The relative rhythm the designer wrote — the rests, ties
+and mixed step lengths — is untouched, because every tick scales by the same factor.
+
+- **1/8 (the default, resolution index 6) is the identity**, so a player who never touches the
+  control hears the phrase with the lengths E-MU wrote.
+- **A Pattern-mode preset does not write its own Note Value into this parameter.** That byte is a
+  don't-care field on the hardware precisely *because* Pattern mode ignores it, and the factory
+  dumps show it: of Xtreme Lead-1's 47 Pattern-mode arps nineteen store a quarter note, and
+  `arp:X-light` stores a dotted thirty-second for a phrase written entirely in sixteenths.
+  Feeding that into a control that now has an effect would re-time every factory riff by an
+  arbitrary factor, so `writeArpSettingsToParameters` writes the reference instead — the same
+  judgement `PresetArp.h` already makes about the stored Gate of 1. The generated chord modes do
+  use Note Value as their step length, and keep taking it.
+- **Swing is unaffected by this.** The swing grid is the same `arpResolutionTicks(resolution)`,
+  so it stretches by exactly the factor the pattern does and swing's relationship to the phrase
+  is invariant under Resolution: re-timing a riff must not also change its feel.
+
+Why we differ at all: the control sits on the master page with a note-value list on it, next to
+Swing and Gate, and a player turning it expects the riff to re-time. The full reasoning, and the
+monotonicity argument the cursor walk depends on, is `DEVIATION 2` at the top of
+`proteus/ArpPlayer.h`. The host rig measures it in `arp` and `preset-arp-real`
+(`tools/hostrig/Checks.cpp`), and `tests/unit/test_arp_player.cpp` pins the sample numbers.
+
 **Filter types**: 50, listed with their pole order, class and build-confidence tier in
 `docs/07-filter-types.md`.
 
