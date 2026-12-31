@@ -71,9 +71,35 @@ void calibrateRange(Bank& bank, CalibrationState state, std::atomic<std::size_t>
         engine->allNotesOff(0);
         for (int b = 0; b < 4; ++b) engine->render(left.data(), right.data(), kCalibrationBlockSize);
 
+        // ONE KEY FROM INSIDE EVERY LAYER'S OWN WINDOW, on top of the fixed spread.
+        //
+        // The spread alone was right while every layer sounded on every key. It stopped being
+        // right the moment `noteOn` started honouring each layer's key window, because the
+        // preset's response became key-dependent in a way a fixed sample of keys cannot see.
+        // "Steel Real" is the case that found this: eight layers of a multisampled guitar at
+        // 0..42, 43..47, 48..52, 53..57, 58..61, 62..66, 67..94 and 95..108, each ONE zone
+        // spanning the whole keyboard. The spread misses 95..108 entirely, so the trim would be
+        // measured without the loudest layer in it and that layer would then play over the top.
+        //
+        // At most sixteen extra keys per preset, so the cost is bounded and small.
+        constexpr int kMaxWindowKeys = 16;
+        std::uint8_t windowKeys[kMaxWindowKeys];
+        int windowKeyCount = 0;
+        for (std::uint32_t li = 0; li < preset.layerCount && windowKeyCount < kMaxWindowKeys; ++li) {
+            const LayerProgram* lp = bank.layerProgram(preset.firstLayer + li);
+            if (lp == nullptr || !lp->valid) continue;
+            if (lp->keyLow == 0 && lp->keyHigh == 127) continue;   // the spread already covers it
+            windowKeys[windowKeyCount++] =
+                static_cast<std::uint8_t>((static_cast<int>(lp->keyLow)
+                                           + static_cast<int>(lp->keyHigh)) / 2);
+        }
+
         float peak = 0.0f;
-        for (int ki = 0; ki <= static_cast<int>(sizeof(kSpreadKeys) / sizeof(kSpreadKeys[0])); ++ki) {
-            const int keyToPlay = ki == 0 ? static_cast<int>(key) : kSpreadKeys[ki - 1];
+        const int spreadCount = static_cast<int>(sizeof(kSpreadKeys) / sizeof(kSpreadKeys[0]));
+        for (int ki = 0; ki <= spreadCount + windowKeyCount; ++ki) {
+            const int keyToPlay = ki == 0           ? static_cast<int>(key)
+                                : ki <= spreadCount ? kSpreadKeys[ki - 1]
+                                                    : static_cast<int>(windowKeys[ki - spreadCount - 1]);
             if (ki > 0 && keyToPlay == static_cast<int>(key)) continue;   // already played
             const auto k = static_cast<std::uint8_t>(keyToPlay);
 
