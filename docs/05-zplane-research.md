@@ -97,14 +97,24 @@ What works, verified:
 - It accepts MIDI, processes blocks and renders to WAV through our own headless
   host with no audio device, no window and no GUI anywhere.
 
-**The InstallShield installer was never needed** -- TO LOAD THE PLUGIN. Correcting this
-after the fact: it IS needed to load a BANK, and that turns out to be the whole measurement.
-Opening a bank calls `SQLDriverConnectW` with
+**The InstallShield installer was never needed** -- and that is now true of banks too.
+This paragraph was corrected once, wrongly, and is corrected again from a working
+instrument; see working log section M.4, which supersedes M.3.
+
+Opening a bank does call `SQLDriverConnectW` with
 `DRIVER={Microsoft Access Driver (*.mdb)}; DBQ=C:\Program Files (x86)\Common Files\Creative
-Professional\Emulator X\Library.mdb`, which returns -1 with `can't find driver filename` --
-Wine has no Access ODBC driver, and the catalogue the installer would have written is not
-there. File > Open then fails SILENTLY, with no error dialog, for a Proteus 2000 `.exb` and for
-VX's own bundled bank alike. See section M of the working log. `Bin.cab` inside the download is
+Professional\Emulator X\Library.mdb`, and it does return -1 with `can't find driver filename`.
+**That failure is harmless.** VX follows it with `SQLConfigDataSource ... CREATE_DB=`, i.e. it
+is trying to CREATE its catalogue, not open one the installer left; it then frees the handle
+and loads the bank. Wine in fact has no ODBC driver *manager* at all -- its `odbc32` bridges to
+a host `libodbc.dylib` that is absent -- and a Proteus 2000 `.exb` loads regardless.
+
+What actually stopped a bank loading was that VX had never been INSTALLED: run as a bare
+extracted `.dll`/`.exe` it has no registry keys, no `TargetDir` and no `E-MU Sound Central`.
+The 2006 wizard itself crashes under Wine inside InstallShield's own engine, so its effect was
+reproduced by hand -- payload copied into place, `Support.cab`'s `Registry.rgi` transcribed to a
+`.reg` and applied. `Registry.rgi` is the installer's COMPLETE registry script and contains no
+ODBC entry, and `Bin.cab` is the COMPLETE payload and contains no `.mdb` and no MDAC/Jet. `Bin.cab` inside the download is
 an ordinary Microsoft cabinet, so `cabextract` lifts `ProteusVX.dll`,
 `ProteusVX.exe` and the bundled *Proteus X Composer* bank straight out of it. That
 sidesteps the 2006 InstallShield package and Creative's registration components

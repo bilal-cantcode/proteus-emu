@@ -873,6 +873,10 @@ three ROMs identical in all sixteen arp words except this one: XLEAD 60, the oth
 
 ### M.3 Proteus VX: the GUI is scriptable, and that is not the blocker
 
+> **§M.4 overturns the second half of this section.** The ODBC failure described below
+> is real and still happens, but it is NOT what stopped a bank loading. Read M.4 first.
+
+
 `docs/05` said measuring the filter codes "needs somebody at the machine with the screen".
 That turns out to be false twice over.
 
@@ -909,6 +913,88 @@ assumed. Two ways on, neither attempted:
 2. **Give the prefix an Access ODBC driver** — unixODBC plus mdbtools, registered in the
    prefix as `Microsoft Access Driver (*.mdb)`. mdbtools is read-only, which may be enough
    to open a bank and may not.
+
+### M.4 The morning of 2026-12-31: a bank loads, and §M.3's diagnosis was wrong
+
+**Proteus VX loads our Proteus 2000 banks.** Its window title reads
+`Xtreme Lead-1.exb - Proteus VX` and its preset tree reads back `syn:ORiON`,
+`bts:Trancer`, `arp:X-light` — the same names our own reader produces. The filter-code
+measurement is no longer blocked.
+
+**The ODBC failure is real and harmless.** It happens exactly as §M.3 recorded, and VX
+carries on regardless. The full trace, now that the sequence is visible, says more than the
+fragment did:
+
+```
+SQLDriverConnectW  DRIVER={Microsoft Access Driver (*.mdb)};DBQ=...\Library.mdb
+  -> Returning -1
+SQLConfigDataSourceW  L"Microsoft Access Driver (*.mdb)"  CREATE_DB="...\Library.mdb"
+SQLInstallerErrorW ... SQLDisconnect -> -1 ... SQLFreeHandle -> 0
+```
+
+VX tries to **create** the catalogue (`CREATE_DB`), not to read a pre-existing one. That is
+why no installer ever shipped a `Library.mdb`: there is nothing to ship. It then frees the
+handle and loads the bank anyway. The catalogue is a sound-library index, not a gate on
+`File > Open`.
+
+**What was actually wrong: VX had never been installed.** It was being run as a bare
+extracted `.dll`/`.exe` with no registry keys, no `TargetDir`, and no
+`Creative Professional\E-MU Sound Central`. §M.3 read a failure that was in the trace and
+attached it to a failure that had another cause.
+
+**Both of §M.3's "two ways on" are now closed, and neither was the way.**
+
+1. **The InstallShield route does not work and would not have helped.** `Setup.exe` reaches
+   its first wizard dialog under Wine and then dies inside InstallShield's own engine
+   (`err:seh:NtRaiseException Exception frame is not in stack limits`). Separately, it was
+   never going to produce a catalogue: `Bin.cab` is the complete payload and holds
+   `ProteusVX.exe`, `ProteusVX.dll`, `EMUDSPDetect.exe`, `gdiplus.dll`, four `.session`
+   files, the Proteus X Composer bank and the template XML — no `.mdb`, no MDAC, no Jet.
+   `Support.cab`'s `Registry.rgi` is the complete registry script and contains **zero** ODBC
+   entries. The grep hits for "jet/odbc/dao" inside `Bin.cab` are compressed-data noise
+   (`*JeT`, `MDaoC`), not strings.
+2. **The mdbtools route is moot.** Wine's `odbc32` is a thin bridge to the host's unixODBC
+   (`odbc32.so` links `libodbc.dylib`), and that library is absent, so there is no ODBC
+   driver *manager* at all — a level below "no Access driver". It does not matter, because
+   nothing needs it.
+
+**What replaced the installer.** Its effect was reproduced by hand, which is deterministic
+and took minutes: the `Bin.cab` payload copied to
+`C:\Program Files (x86)\Creative Professional\Proteus VX`, the bundled bank and its
+1,901-file `SamplePool` to `...\E-MU Sound Central\`, and `Registry.rgi` transcribed to a
+`.reg` and applied. The InstallShield engine itself (`09\01\Intel32\iKernel.dll` and
+friends) *does* install cleanly — it is only the product wizard that crashes.
+
+**The tool.** `tools/sweep/host/winctl.c` drives any window in the prefix from a second
+process, in the background, without taking the screen: `tree`, `kids`, `click`, `settext`,
+`shot`, plus cross-process `combo`, `list`, `tv` and `tvdbl` readers that allocate the
+control's buffer inside the owning process with `VirtualAllocEx`. This is how the preset
+tree above was read. Two cautions for the next session, both met the hard way:
+
+* `EnumWindows` only sees the caller's desktop, so the driver must not be started inside
+  `explorer /desktop=`, and neither must the target.
+* `SendMessage` into a busy or modal target blocks forever. `tvdbl` on a preset hung for
+  exactly this reason, while the app was loading that preset's samples. Use
+  `SendMessageTimeout` for anything that may arrive mid-load.
+
+**Where the filter name lives, and the one step left.** Double-clicking a preset opens an
+editor pane whose controls answer `WM_GETTEXT` even though they are owner-drawn — the
+preset-globals page reads back `Equal Temperament`, and its sixteen controller slots read
+`Filter 127`, `Filter Q 0`, `Shape 64`, `Image 0`. That is the *controller* page. The
+filter **type name** is one level deeper, on the voice page. Reading it per preset, against
+the 54 codes in `kFilterTypeCodeCensus`, is what closes `FilterTypeCode.cpp`.
+
+**And it still must not be switched on by itself.** `FilterTypeCode.cpp` records that
+routing eight codes made one factory preset 26x quieter, because the median stored
+`frequency01` for code 0 is 0.000 and `ZPlaneFilter` treats 0 as a closed cutoff while
+`docs/05` says it is the morph axis. The names and the axis are one piece of work. Nothing
+in this session changes that.
+
+**Also on disk, and not used yet.** The installer ships E-MU's own manual at
+`Manual/English/Manual.pdf`, whose filter table gives all 54 types with a Type class
+(`LPF`, `HPF`, `BPF`, `EQ+`, `EQ-`, `VOW`, `PHA`, `FLG`, `REZ`, `WAH`, `DST`, `SFX`) and an
+Order column. It names and orders them; it does **not** give the stored code, so it is a
+cross-check on a measured table and not a substitute for measuring one.
 
 What the FILTER OVERRIDE panel in VX's own UI implies is worth noting for whoever picks
 this up: it sets a filter for every preset at once, which is the scriptable path to
