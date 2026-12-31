@@ -1,5 +1,8 @@
 #include "Widgets.h"
 
+#include <string>
+#include <unordered_map>
+
 #include "../ParameterLayout.h"
 
 namespace proteus::ui {
@@ -59,6 +62,59 @@ juce::String scopeParamId(p::Scope scope, const char* section, const char* contr
 }
 
 // ---------------------------------------------------------------------------------------------
+// What a control IS, in the contract's own words
+// ---------------------------------------------------------------------------------------------
+//
+// Every row of `ParameterIds.h` already carries a `name` and a `notes` sentence. Nothing read
+// them, so a player hovering a knob was told nothing at all -- the only tooltip in the instrument
+// was the note-on-latch warning, on the handful of controls that latch. The id is the key, so the
+// lookup is built by generating every id the contract can produce and remembering which row made
+// it. Built once, on the message thread, the first time a knob asks.
+
+const p::Spec* specForParamId(const juce::String& id)
+{
+    static const std::unordered_map<std::string, const p::Spec*> kById = [] {
+        std::unordered_map<std::string, const p::Spec*> m;
+        const auto add = [&m](const p::Spec& sp, int part, int layer, int index) {
+            m.emplace(p::makeId(sp, part, layer, index), &sp);
+        };
+        for (std::size_t i = 0; i < p::kNumGlobalSpecs; ++i) add(p::kGlobalSpecs[i], 0, 0, 0);
+        for (std::size_t i = 0; i < p::kNumFxSpecs;     ++i) add(p::kFxSpecs[i],     0, 0, 0);
+        for (std::size_t i = 0; i < p::kNumSeqSpecs;    ++i) add(p::kSeqSpecs[i],    0, 0, 0);
+        for (std::size_t i = 0; i < p::kNumMacroSpecs;  ++i)
+            for (int k = 1; k <= p::kNumMacros; ++k) add(p::kMacroSpecs[i], 0, 0, k);
+        for (std::size_t i = 0; i < p::kNumPartSpecs; ++i)
+            for (int part = 1; part <= p::kNumParts; ++part) add(p::kPartSpecs[i], part, 0, 0);
+        for (std::size_t i = 0; i < p::kNumLayerSpecs; ++i)
+            for (int part = 1; part <= p::kNumParts; ++part)
+                for (int layer = 1; layer <= p::kNumLayers; ++layer)
+                    add(p::kLayerSpecs[i], part, layer, 0);
+        for (std::size_t i = 0; i < p::kNumCordSpecs; ++i)
+            for (int part = 1; part <= p::kNumParts; ++part)
+                for (int layer = 1; layer <= p::kNumLayers; ++layer)
+                    for (int cord = 1; cord <= p::kNumCords; ++cord)
+                        add(p::kCordSpecs[i], part, layer, cord);
+        return m;
+    }();
+
+    const auto it = kById.find(id.toStdString());
+    return it != kById.end() ? it->second : nullptr;
+}
+
+juce::String describeParamId(const juce::String& id)
+{
+    const p::Spec* sp = specForParamId(id);
+    if (sp == nullptr) return {};
+
+    juce::String out = sp->name;
+    if (sp->notes != nullptr && *sp->notes != '\0') out << " - " << sp->notes;
+    if (isNoteOnLatchedId(id))
+        out << "  Takes effect at the next note-on: the hardware latches this, so turning it "
+               "under a held note is meant to do nothing.";
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------
 // ParamKnob
 // ---------------------------------------------------------------------------------------------
 ParamKnob::ParamKnob(juce::AudioProcessorValueTreeState& state, const juce::String& parameterId,
@@ -82,10 +138,14 @@ ParamKnob::ParamKnob(juce::AudioProcessorValueTreeState& state, const juce::Stri
     slider.setVelocityBasedMode(false);
     slider.setScrollWheelEnabled(true);
 
-    if (noteOnLatched) {
+    // EVERY knob says what it is, not just the ones that latch. The contract's own sentence is
+    // better than anything restated here and cannot drift from the parameter.
+    const juce::String described = describeParamId(parameterId);
+    if (described.isNotEmpty())
+        slider.setTooltip(described);
+    else if (noteOnLatched)
         slider.setTooltip(label + " - takes effect at the next note-on. The hardware latches this; "
                           "turning it under a held note is meant to do nothing.");
-    }
 
     addAndMakeVisible(slider);
     slider.onValueChange = [this] { repaint(); };
