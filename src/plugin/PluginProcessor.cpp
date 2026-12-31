@@ -131,7 +131,6 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     // APVTS and the floats behind them are lock-free atomics.
     const auto raw = [this](const juce::String& id) { return apvts.getRawParameterValue(id); };
     engineParams.masterVolume    = raw(scopeParamId(params::Scope::Global, "master", "volume"));
-    engineParams.partLevel       = raw(partParamId(1, "mix", "level"));
     engineParams.masterTranspose = raw(scopeParamId(params::Scope::Global, "master", "transpose"));
     for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) {
         engineParams.macro[m]   = raw(scopeParamId(params::Scope::Macro, "knob", "value", m + 1));
@@ -346,16 +345,24 @@ void ProteusEmuProcessor::releaseResources()
 
 float ProteusEmuProcessor::currentMasterGain() const noexcept
 {
-    // Two levels, multiplied: the patch's own and the instrument's output. Both are dB and both
-    // floor at the same silence point, so either one alone can close the gate.
-    float db = 0.0f;
-    if (engineParams.masterVolume != nullptr)
-        db += engineParams.masterVolume->load(std::memory_order_relaxed);
-    else
-        return 1.0f;
-    if (engineParams.partLevel != nullptr)
-        db += engineParams.partLevel->load(std::memory_order_relaxed);
-    return juce::Decibels::decibelsToGain(db, masterVolumeFloorDb);
+    // THE INSTRUMENT'S OUTPUT LEVEL, AND ONLY THAT. `part1_mix_level` used to be summed in here
+    // as well, back when nothing read `PartState` and a knob on the top bar was the only way the
+    // patch's own fader could reach anything. It is read now -- `latchParameters` pushes all
+    // sixteen strips into the engine and `VoiceEngine::noteOn` spends `PartState::volume` as a
+    // note-on gain -- so leaving it here applied it twice, and two things followed, both of them
+    // wrong on a sixteen-part instrument:
+    //
+    //   * part 1's fader moved in DOUBLE dB. Measured by `multitimbral-parts`: -12 dB on the
+    //     strip came out at 0.063 of unity, which is 0.251 squared, where every other part's
+    //     fader came out at 0.251 as the contract says.
+    //   * it attenuated THE WHOLE OUTPUT. Pulling part 1 down pulled parts 2-16 down with it,
+    //     so the mixer could not be used to balance anything -- the one thing a mixer is for.
+    //
+    // The engine is the right place and the only place. The top bar's knob is unchanged; it now
+    // moves part 1's strip and nothing else, which is what its own label claims.
+    if (engineParams.masterVolume == nullptr) return 1.0f;
+    return juce::Decibels::decibelsToGain(
+        engineParams.masterVolume->load(std::memory_order_relaxed), masterVolumeFloorDb);
 }
 
 int ProteusEmuProcessor::latchedVoiceLimit() const noexcept

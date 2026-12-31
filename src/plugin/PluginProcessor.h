@@ -169,10 +169,6 @@ private:
     /// hash lookup on a string, which has no business on the audio thread.
     struct EngineParams {
         std::atomic<float>* masterVolume{ nullptr };
-        /// `part1_mix_level`. The patch's own level, multiplied into the output beside the
-        /// master. Existed as a parameter with nothing reading it until the top bar grew a
-        /// knob for it.
-        std::atomic<float>* partLevel{ nullptr };
         std::atomic<float>* masterTranspose{ nullptr };
         /// `rt_knob1..6_value`. The six macro knobs, read every block and pushed into the engine
         /// so they move a held note. Not patch cords: see `VoiceEngine::kMacroDest`.
