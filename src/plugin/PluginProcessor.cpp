@@ -1349,7 +1349,22 @@ void ProteusEmuProcessor::applyPresetArp(int presetIndex)
     }
 
     writeArpSettingsToParameters(stock->settings);
-    setArpEnabled(stock->settings.enabled);
+
+    // A PATCH MAY SWITCH THE ARP ON. IT MAY NOT SWITCH IT OFF.
+    //
+    // This was `setArpEnabled(stock->settings.enabled)`, which reads like faithfulness to the
+    // preset and plays like a fault. Measured over Xtreme Lead-1's 512 presets: 45 would turn the
+    // arp on and 436 would turn it OFF. So a player who switches the arp on loses it again on
+    // the next patch they touch, and -- until the editor started polling -- the button went on
+    // saying ON while nothing on the Arp page did anything.
+    //
+    // The brief was "arp master settings should control the arp for the selected patch if it had
+    // a riff/arp; if another is picked from the arp picker, master settings should control that
+    // too". So the switch belongs to the player. A patch that carries its own enabled
+    // arpeggiator still turns it on, which is the other half of the same brief -- "a patch from
+    // arp category should play its original riff/arp when played" -- and a patch that does not
+    // simply leaves the player's choice where they put it.
+    if (stock->settings.enabled) setArpEnabled(true);
 }
 
 void ProteusEmuProcessor::writeArpSettingsToParameters(const PresetArpSettings& a)

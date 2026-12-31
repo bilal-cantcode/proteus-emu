@@ -291,6 +291,17 @@ void ProteusEmuEditor::timerCallback()
     voiceReadout.setText(juce::String(voices) + " / " + juce::String(limit) + " voices",
                          juce::dontSendNotification);
 
+    // THE ARP BUTTON HAS TO FOLLOW THE ARP, NOT JUST SET IT.
+    //
+    // `setToggleState` ran once in the constructor and nothing ever moved it again, while
+    // `applyPresetArp` calls `setArpEnabled(...)` on EVERY preset change. Select a patch whose
+    // stored arpeggiator is off and the arp went off with the button still lit, so every control
+    // on the Arp page stopped doing anything while the instrument said the arp was on. That is
+    // what "the arp master settings don't do anything" was.
+    const bool arpOn = proteus.isArpEnabled();
+    if (arpOn != arpToggle.getToggleState())
+        arpToggle.setToggleState(arpOn, juce::dontSendNotification);
+
     const int step = playheadStepFromTransport();
     synthPage.setPlayheadStep(step);
     arpPage.setPlayheadStep(step);

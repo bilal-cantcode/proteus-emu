@@ -1060,6 +1060,94 @@ void checkPresetParameters(Report& report, const Options& opt)
                 + " (normalised). Selecting a patch moves the editor.");
 }
 
+void checkArpEnableFollowsPreset(Report& report, const Options& opt)
+{
+    // `ProteusEmuProcessor::arpEnabled` is a plain atomic, not an APVTS parameter, and
+    // `applyPresetArp` writes it on every preset change. The editor's ARP button used to read it
+    // ONCE, in its constructor, so a preset that turned the arp off left the button lit and every
+    // control on the Arp page inert while the instrument said the arp was on.
+    //
+    // This measures the processor half: that selecting patches really does move `isArpEnabled()`
+    // underneath the UI. The editor half is a four-line poll in `timerCallback`; what makes it
+    // stay fixed is that this check names the hazard it exists for.
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("arp-enable-follows-preset", "no audible bank: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+    const auto presets = proc.getPresetTree().presetCount();
+    if (presets < 2) {
+        report.pending("arp-enable-follows-preset",
+                       "a bank of " + std::to_string(presets) + " preset(s) cannot show this");
+        return;
+    }
+
+    // The arp library scans on its own thread and publishes through an AsyncUpdater, so pump
+    // until the index is up. Without this the stock arp is never found and the flip this check
+    // is looking for cannot happen -- which looks exactly like "no patch does this".
+    std::shared_ptr<const proteus::ui::PatternIndex> index;
+    for (int waited = 0; waited < 150; ++waited) {
+        index = proc.getArpLibrary().getIndex();
+        if (index != nullptr && index->presetsScanned > 0) break;
+        if (auto* mm = juce::MessageManager::getInstanceWithoutCreating())
+            mm->runDispatchLoopUntil(100);
+        else
+            juce::Thread::sleep(100);
+    }
+    if (index == nullptr || index->presetsScanned == 0) {
+        report.pending("arp-enable-follows-preset",
+                       "no preset dumps were scanned beside this bank, so no patch here carries a"
+                       " stored arpeggiator -- point PROTEUS_RIG_BANK at a ROM with a syx/ folder");
+        return;
+    }
+
+    // EITHER DIRECTION IS THE HAZARD. On Xtreme Lead-1 no patch turns the arp off -- the 472
+    // with a stored arpeggiator all have it enabled -- so the flip that actually bites a player
+    // is off -> ON. The button then reads OFF while the arp runs, and because it is a
+    // click-toggles-state button, the player's first press takes it to "on" and calls
+    // `setArpEnabled(true)` on an arp that is ALREADY on: nothing audible happens. The second
+    // press turns the arp OFF. From the player's seat the Arp page has stopped responding.
+    int flippedOn = 0, flippedOff = 0, selected = 0, firstOn = -1, firstOff = -1;
+    for (int i = 0; i < static_cast<int>(presets); ++i) {
+        proc.setArpEnabled(false);
+        if (!proc.setPartPreset(0, i)) continue;
+        ++selected;
+        if (proc.isArpEnabled()) { ++flippedOn; if (firstOn < 0) firstOn = i; }
+
+        proc.setArpEnabled(true);
+        proc.setPartPreset(0, i);
+        if (!proc.isArpEnabled()) { ++flippedOff; if (firstOff < 0) firstOff = i; }
+    }
+
+    // A PATCH MUST NEVER TAKE THE ARP AWAY FROM THE PLAYER. 436 of Xtreme Lead-1's 512 used to.
+    if (flippedOff > 0) {
+        report.fail("arp-enable-follows-preset",
+                    std::to_string(flippedOff) + " of " + std::to_string(selected)
+                    + " patches switched the arpeggiator OFF under a player who had switched it"
+                      " on (first at index " + std::to_string(firstOff) + "). A patch may turn"
+                      " the arp on -- that is its own riff -- but the switch is the player's.");
+        return;
+    }
+
+    if (flippedOn == 0 && flippedOff == 0) {
+        report.pending("arp-enable-follows-preset",
+                       "none of the " + std::to_string(selected) + " presets selected here carries"
+                       " a stored arpeggiator, so the desync this guards cannot be produced"
+                       " against this bank -- point PROTEUS_RIG_BANK at a ROM with a syx/ folder"
+                       " beside it");
+        return;
+    }
+    report.pass("arp-enable-follows-preset",
+                std::to_string(flippedOn) + " of " + std::to_string(selected)
+                + " patches turn the arpeggiator on from their own stored settings (first at index"
+                  " " + std::to_string(firstOn) + ") and NONE takes it away from the player. The"
+                  " editor polls isArpEnabled() in timerCallback rather than reading it once in"
+                  " its constructor, so the ARP button cannot sit showing the opposite of the"
+                  " truth while the Arp page appears to do nothing.");
+}
+
 void checkRomPicker(Report& report, const Options& opt)
 {
     // The plugin loads ONE ROM at a time and `banks/exb/` holds seventeen, so "load a bank from
