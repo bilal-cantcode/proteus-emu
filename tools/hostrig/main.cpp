@@ -12,6 +12,7 @@
 //   panic          MIDI panic and stuck notes (§3)
 //   denormals      denormals flushed per block (§2)
 //   cpu            worst-case CPU (§2, §5)
+//   keywindow      one key plays one layer of a key map, not every layer at once
 //   soak           the long run: note storms, preset changes, transport (§4, §5)
 //   ui             nothing blocking the UI thread on IO (§3)
 //   write-fixture  mint a state fixture for the current (or a given) schema version
@@ -42,7 +43,7 @@ namespace {
 int usage()
 {
     std::printf("usage: proteus_hostrig <all|rates|device|state|buses|fuzz|panic|denormals|cpu|"
-                "soak|ui|write-fixture> [options]\n"
+                "keywindow|soak|ui|write-fixture> [options]\n"
                 "       see the comment at the top of tools/hostrig/main.cpp\n");
     return 2;
 }
@@ -178,6 +179,7 @@ int main(int argc, char** argv)
     if (want("roms"))      proteus::rig::checkRomPicker(report, opt);
     if (want("presetparams")) proteus::rig::checkPresetParameters(report, opt);
     if (want("sweep"))     proteus::rig::checkPresetSweep(report, opt);
+    if (want("keywindow")) proteus::rig::checkLayerKeyWindows(report, opt);
     if (want("cpu"))       proteus::rig::checkWorstCaseCpu(report, opt);
     if (want("ui"))        proteus::rig::checkUiNonBlocking(report, opt);
     if (want("soak"))      proteus::rig::checkSoak(report, opt);
