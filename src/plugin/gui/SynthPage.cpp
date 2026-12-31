@@ -136,8 +136,32 @@ SynthPage::SynthPage(ProteusEmuProcessor& proc)
              &osc, &filter, &volEnv, &filtEnv, &auxEnv, &lfo1, &lfo2, &matrix })
         designHolder.addAndMakeVisible(panel);
 
+    deepEditNotice.setJustificationType(juce::Justification::centred);
+    deepEditNotice.setColour(juce::Label::textColourId, t::textDim);
+    deepEditNotice.setInterceptsMouseClicks(false, false);
+    addChildComponent(deepEditNotice);
+
     addAndMakeVisible(arpStrip);
     addAndMakeVisible(performance);
+}
+
+void SynthPage::setDeepEditEnabled(bool enabled, int selectedPart1Based)
+{
+    deepEditEnabled = enabled;
+
+    // One call, because JUCE propagates insensitivity down: every knob, box and cord row inside
+    // the holder stops taking the mouse with it.
+    designHolder.setEnabled(enabled);
+    layerTabs.setEnabled(enabled);
+    designView.setAlpha(enabled ? 1.0f : 0.45f);
+
+    deepEditNotice.setVisible(!enabled);
+    if (!enabled)
+        deepEditNotice.setText("These pages edit PART 1. Part " + juce::String(selectedPart1Based)
+                                   + " has its mixer and setup parameters but no deep edit "
+                                     "(kDeepEditParts = 1).",
+                               juce::dontSendNotification);
+    resized();
 }
 
 void SynthPage::applyLayer(int layer)
@@ -226,8 +250,15 @@ void SynthPage::resized()
         juce::jmax(112, juce::roundToInt((compact ? 128.0f : 150.0f) * uiScale))));
     r.removeFromBottom(gap);
 
-    layerTabs.setBounds(r.removeFromTop(juce::roundToInt(42.0f * uiScale))
-                            .removeFromLeft(juce::roundToInt(190.0f * uiScale)));
+    {
+        auto head = r.removeFromTop(juce::roundToInt(42.0f * uiScale));
+        layerTabs.setBounds(head.removeFromLeft(juce::roundToInt(190.0f * uiScale)));
+        // Beside the layer tabs, in the space the tabs do not use, so it is read before the
+        // player reaches for a knob that is not the one they think it is.
+        head.removeFromLeft(gap);
+        deepEditNotice.setBounds(head);
+        deepEditNotice.setFont(t::uiFont(t::fontSize(11.0f, uiScale, 9.0f)));
+    }
     r.removeFromTop(gap);
 
     designView.setBounds(r);

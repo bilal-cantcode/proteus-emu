@@ -12,6 +12,8 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 
+#include <cstdlib>
+
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
 
@@ -110,6 +112,16 @@ int main(int argc, char** argv)
         // The page is view state, not a parameter, so it is set on the processor and the editor
         // picks it up when it is constructed. That is the same path a reopened session takes.
         processor.getViewState().setProperty("page", s.page, nullptr);
+        // WHICH PART the window opens on, the same way: view state, read by the editor when it
+        // is constructed. Settable because the sixteen parts do not all look alike -- only part 1
+        // has the deep-edit pages (kDeepEditParts), so parts 2-16 open with the sound-design
+        // block insensitive and a line saying whose knobs those are. That state has to be
+        // screenshotable or it cannot be reviewed.
+        //
+        //   PROTEUS_UISHOT_PART=7 uishot out/
+        if (const char* part = std::getenv("PROTEUS_UISHOT_PART"); part != nullptr && *part != 0)
+            processor.getViewState().setProperty(
+                "part", juce::jlimit(1, proteus::params::kNumParts, std::atoi(part)), nullptr);
         ok = shoot(processor, outDir, s.name, s.w, s.h, s.scale) && ok;
     }
 

@@ -37,18 +37,13 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
     // --- the picker and the keyboard -----------------------------------------------------
     addAndMakeVisible(presetPanel);
     presetPanel.onPresetChosen = [this](int presetIndex) {
-        // Part 0: the part the keyboard and a single-timbral host both address. Re-pointing a
-        // part is already atomic and safe under a held chord (see setPartPreset), so this is
-        // safe to do while something is sounding.
-        if (!proteus.setPartPreset(0, presetIndex)) return;
-        const auto tree = proteus.getPresetTree();
-        for (const auto& cat : tree.categories)
-            for (const auto& e : cat.presets)
-                if (e.index == presetIndex) {
-                    chosenPresetName = juce::String::fromUTF8(cat.name.c_str()) + " / "
-                                     + juce::String::fromUTF8(e.name.c_str());
-                    return;
-                }
+        // THE SELECTED PART, not part 0. This was hardcoded to 0, which is what made the whole
+        // sixteen-part engine unreachable from the window: the picker could only ever re-point
+        // part 1, so "put a bass on part 2" had no path through the UI at all. Re-pointing a part
+        // is atomic and safe under a held chord (see setPartPreset), so this is safe to do while
+        // something is sounding.
+        if (!proteus.setPartPreset(selectedPart, presetIndex)) return;
+        chosenPresetName = presetNameFor(presetIndex);
     };
 
     presetPanel.onRomChosen = [this](juce::String exbPath) {
@@ -80,16 +75,23 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
     keyboard.setLowestVisibleKey(36);
     keyState.addListener(&keyForwarder);
 
+    // ALL SIXTEEN, LIVE. Parts 2-16 were listed and then disabled, so the sixteen-part engine
+    // could not be reached from its own window: nothing could put a patch anywhere but part 1.
+    // They are enabled now and the selector is what the picker, the patch volume knob and the
+    // on-screen keyboard all follow.
     for (int i = 1; i <= p::kNumParts; ++i)
         partSelector.addItem("Part " + juce::String(i), i);
-    partSelector.setSelectedId(1, juce::dontSendNotification);
-    // Only part 1 has deep-edit parameters; see kDeepEditParts. The selector lists all 16 so the
-    // mixer strips are reachable once they are built, and says plainly why the others are inert
-    // rather than letting a player pick part 7 and wonder why the knobs do nothing.
-    partSelector.setTooltip("Parts 2-16 have their mixer parameters but no deep edit yet; "
-                            "see kDeepEditParts in ParameterIds.h.");
-    for (int i = 2; i <= p::kNumParts; ++i) partSelector.setItemEnabled(i, false);
+    partSelector.setTooltip("Which part the preset picker, the patch volume and the on-screen "
+                            "keys address. Only part 1 has the deep-edit pages below; see "
+                            "kDeepEditParts in ParameterIds.h.");
+    partSelector.onChange = [this] { setSelectedPart(partSelector.getSelectedId()); };
     addAndMakeVisible(partSelector);
+
+    // Says what the selected part answers, because with a per-part MIDI channel the answer is no
+    // longer "its own number" and a part set to Off looks like a broken keyboard otherwise.
+    partChannel.setJustificationType(juce::Justification::centredLeft);
+    partChannel.setColour(juce::Label::textColourId, t::textDim);
+    addAndMakeVisible(partChannel);
 
     patternName.setJustificationType(juce::Justification::centredLeft);
     patternName.setColour(juce::Label::textColourId, t::text);
@@ -118,12 +120,11 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
     // in the record this knob is the player's own trim over the patch, set by hand and held
     // across preset changes, which is honest. Making it jump to a number we have not decoded
     // would be worse than leaving it still.
-    patchVolume = std::make_unique<ParamKnob>(
-        proteus.getState(), partParamId(1, "mix", "level"), "Patch Vol", false);
-    patchVolume->getSlider().setTooltip(
-        "This patch's own level, over the top of the preset's own layer volumes. Separate from "
-        "the instrument's output level.");
-    addAndMakeVisible(*patchVolume);
+    //
+    // The patch knob is built in `setSelectedPart`, not here, because it is bound to
+    // `part<N>_mix_level` and N moves with the part selector. A knob showing part 1's fader
+    // while the player is working on part 7 is worse than no knob: it reads as a control that
+    // does nothing. Only the instrument's own output level is fixed, so only it is built here.
 
     masterVolume = std::make_unique<ParamKnob>(
         proteus.getState(), scopeParamId(p::Scope::Global, "master", "volume"), "Master", false);
@@ -173,6 +174,10 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
     pageTabs.setSelected(page, juce::dontSendNotification);
     showPage(page);
 
+    // Which part the window was last working on. Editor-local view state, like the page and the
+    // layer: automating "which strip is on screen" would change nothing audible.
+    setSelectedPart(juce::jlimit(1, p::kNumParts, static_cast<int>(view.getProperty("part", 1))));
+
     arpPage.refreshIndex();
 
     setSize(t::kDefaultWidth, t::kDefaultHeight);
@@ -191,6 +196,83 @@ ProteusEmuEditor::~ProteusEmuEditor()
     proteus.onPatternChanged = nullptr;
     proteus.getArpLibrary().onScanFinished = nullptr;
     setLookAndFeel(nullptr);
+}
+
+juce::String ProteusEmuEditor::presetNameFor(int presetIndex) const
+{
+    if (presetIndex < 0) return {};
+    const auto tree = proteus.getPresetTree();
+    for (const auto& cat : tree.categories)
+        for (const auto& e : cat.presets)
+            if (e.index == presetIndex)
+                return juce::String::fromUTF8(cat.name.c_str()) + " / "
+                     + juce::String::fromUTF8(e.name.c_str());
+    return "preset " + juce::String(presetIndex);
+}
+
+void ProteusEmuEditor::setSelectedPart(int part1Based)
+{
+    selectedPart = juce::jlimit(1, p::kNumParts, part1Based) - 1;
+    const int shown = selectedPart + 1;
+
+    if (partSelector.getSelectedId() != shown)
+        partSelector.setSelectedId(shown, juce::dontSendNotification);
+    proteus.getViewState().setProperty("part", shown, nullptr);
+
+    // THE PATCH VOLUME FOLLOWS. Rebuilt rather than retargeted because a SliderAttachment binds
+    // one parameter for its lifetime; on the message thread, once per part change, which is
+    // nothing. The knob is the selected part's own fader -- the thing a player reaches for when
+    // the bass on part 2 is too loud.
+    patchVolume = std::make_unique<ParamKnob>(
+        proteus.getState(), partParamId(shown, "mix", "level"),
+        "P" + juce::String(shown) + " Vol", false);
+    patchVolume->getSlider().setTooltip(
+        "Part " + juce::String(shown) + "'s own level, over the top of the preset's own layer "
+        "volumes. Separate from the instrument's output level.");
+    patchVolume->setUiScale(uiScale);
+    addAndMakeVisible(*patchVolume);
+
+    // THE ON-SCREEN KEYS FOLLOW TOO, through this part's input channel rather than around it, so
+    // they behave exactly like a controller on that channel. See setKeyboardChannel.
+    selectedPartChannel = proteus.getState().getRawParameterValue(
+        partParamId(shown, "setup", "channel"));
+    proteus.setKeyboardChannel(selectedPartChannel != nullptr
+                                   ? juce::roundToInt(selectedPartChannel->load())
+                                   : shown);
+
+    // The picker shows what this part is actually playing, not what the last part was given.
+    chosenPresetName = presetNameFor(proteus.partPresetIndex(selectedPart));
+
+    // THE DEEP EDIT DOES NOT FOLLOW, AND SAYS SO. `kDeepEditParts` is 1: only part 1 has layer,
+    // filter, envelope, LFO and cord parameters, and raising that number would add thousands of
+    // ids to a frozen contract (ADR 0004). So the sound-design pages keep editing part 1 whatever
+    // the selector says, and rather than let that look like a bug the page is disabled and the
+    // label beside the selector names the part the knobs belong to.
+    const bool deepEditable = shown <= p::kDeepEditParts;
+    synthPage.setDeepEditEnabled(deepEditable, shown);
+
+    refreshPartChannelLabel();
+    resized();
+}
+
+void ProteusEmuEditor::refreshPartChannelLabel()
+{
+    const int shown = selectedPart + 1;
+
+    // Re-read every tick, because `part<N>_setup_channel` is an automatable parameter: a host, a
+    // generic UI or a restored session can move it without going through this editor, and the
+    // on-screen keys have to follow it there too. The POINTER is cached; only the load is per
+    // tick, which is one relaxed read.
+    int channel = shown;
+    if (selectedPartChannel != nullptr)
+        channel = juce::jlimit(0, 16, juce::roundToInt(selectedPartChannel->load()));
+    if (channel != proteus.getKeyboardChannel()) proteus.setKeyboardChannel(channel);
+
+    juce::String text = "Part " + juce::String(shown) + " ";
+    text += channel == 0 ? juce::String("MIDI Off, receives nothing")
+                         : "on MIDI ch " + juce::String(channel);
+    if (chosenPresetName.isNotEmpty()) text += " - " + chosenPresetName;
+    if (partChannel.getText() != text) partChannel.setText(text, juce::dontSendNotification);
 }
 
 void ProteusEmuEditor::showPage(int page)
@@ -327,8 +409,14 @@ void ProteusEmuEditor::timerCallback()
         if (romsV != loadedRomsVersion) {
             loadedRomsVersion = romsV;
             presetPanel.setRoms(proteus.getRoms(), proteus.getLoadedRomPath());
+            // A bank that has just landed published a preset to all sixteen parts, so the part
+            // line is stale until the name is looked up again.
+            chosenPresetName = presetNameFor(proteus.partPresetIndex(selectedPart));
         }
     }
+
+    // The selected part's channel is an automatable parameter and can move without this editor.
+    refreshPartChannelLabel();
 
     const auto message = proteus.getLoadMessage();
     if (statusLine.getText() != message) {
@@ -352,6 +440,7 @@ void ProteusEmuEditor::applyScale()
 
     patternName.setFont(t::valueFont(t::fontSize(15.0f, uiScale, 12.0f), true));
     statusLine.setFont(t::uiFont(t::fontSize(10.5f, uiScale, 9.0f)));
+    partChannel.setFont(t::uiFont(t::fontSize(10.5f, uiScale, 9.0f)));
     voiceReadout.setFont(t::valueFont(t::fontSize(10.5f, uiScale, 9.0f)));
 }
 
@@ -449,9 +538,17 @@ void ProteusEmuEditor::resized()
         if (compact) {
             patternName.setBounds(bar);
             statusLine.setBounds({});
+            partChannel.setBounds({});
         } else {
             patternName.setBounds(bar.removeFromTop(bar.getHeight() / 2));
-            statusLine.setBounds(bar);
+            // The part's channel takes the left third of the lower line, the load status the
+            // rest. Both are secondary text; the part line is the one a player needs when a
+            // key makes no sound.
+            auto lower = bar;
+            partChannel.setBounds(lower.removeFromLeft(
+                juce::jmin(lower.getWidth() / 2, juce::roundToInt(250.0f * uiScale))));
+            lower.removeFromLeft(gap);
+            statusLine.setBounds(lower);
         }
     }
 
