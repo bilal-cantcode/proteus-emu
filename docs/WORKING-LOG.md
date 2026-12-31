@@ -1000,3 +1000,170 @@ What the FILTER OVERRIDE panel in VX's own UI implies is worth noting for whoeve
 this up: it sets a filter for every preset at once, which is the scriptable path to
 measuring all 50 models once a bank will load — and it does not need the per-preset code
 reading at all.
+
+## N. The day of 2026-12-31: six reports, five fixes, and one regression I shipped
+
+Everything below came from a player using the instrument and saying what was wrong. That is the
+only reason any of it was found: none of it showed up in 316 unit tests, and one of them had been
+red in CI for a day while I read it as noise.
+
+### N.1 A use-after-free that crashed the instrument under preset switching
+
+`a060522`. Two CI runs and the local soak died at 55-65 s with `EXC_BAD_ACCESS` in
+`VoiceEngine::noteOn`. I spent an hour reasoning about it and got the cause wrong twice.
+AddressSanitizer named it in one run:
+
+```
+heap-use-after-free, READ of size 8
+  #0 proteus::VoiceEngine::noteOn            VoiceEngine.cpp:266
+freed by:
+  #1 ProteusEmuProcessor::reclaimRetiredBanks PluginProcessor.cpp:915
+  #2 ProteusEmuProcessor::prepareToPlay       PluginProcessor.cpp:319
+```
+
+The forced reclaim was `retiredBanks.clear()`, on reasoning written at the call site: the host is
+not calling processBlock across `prepareToPlay`, so nothing can still be INSIDE a retired bank.
+True, and not enough -- a part's live selection survives `prepareToPlay` untouched, so a bank
+freed there is still NAMED when the host resumes and the next note-on walks into freed memory. It
+needs a bank swap in flight to bite, which is why only the soak, with 778 buffer-size changes
+against 2,416 preset changes, ever saw it.
+
+Three things were wrong: the forced path ignored every safety condition; nothing asked whether a
+bank was still REFERENCED (`VoiceEngine::referencesBank` is new and is the question a reclaimer
+has to ask); and `blockCount` moved at the TOP of `processBlock`, so "two blocks have passed"
+proved only that a block had STARTED. `blocksCompleted` is counted on the way out by a scope guard.
+
+**Lesson, and it cost the most time today: I reported the run that introduced this as clean.** I
+ran ctest and the rig checks against a real ROM and never the long soak the way CI does.
+
+### N.2 Hover said nothing -- because one line gated it
+
+`0a06fb5`. `ParamKnob` set a tooltip in exactly one case, when a parameter is note-on latched, so
+a handful of controls explained themselves and ~7,000 said nothing. Nothing needed writing: every
+row of `ParameterIds.h` already carries a `name` and a `notes` sentence and no UI had ever read
+either. 7,113 ids now resolve, 5,710 with a real sentence.
+
+### N.3 Selecting a patch moved three envelopes and nothing else
+
+`0e6a7b4`. Pan, both tunings and both LFOs were never published, so they kept whatever the
+previous patch left behind. Now published -- and the rule for what is NOT is the one ADR 0003 set:
+every value must invert exactly. `layer/level` stays out because the record stores dB and the
+control is the hardware's 0..127 with no transcribed curve between them.
+
+Two further bugs fell out: an INVALID layer program was being published as if real, and a
+four-layer patch followed by a one-layer patch left layers 2-4 showing the previous patch.
+
+The `preset-parameters` check had been FAILING in CI on this the whole time and I had set it aside
+as pre-existing noise. It was not noise; it was this. It now watches 14 parameters instead of 6,
+and reports PENDING rather than FAIL on the synthetic bank, which builds one preset body and
+reuses it so its presets cannot differ whatever the publisher does.
+
+### N.4 The arp button showed the opposite of the truth
+
+`327c177`. Reported as "the arp master settings don't do anything". Measured over Xtreme Lead-1's
+512 presets: selecting a patch moved `isArpEnabled()` **481 times** -- 45 on, **436 off** -- and
+the button never found out, because `setToggleState` ran once in the editor's constructor. So the
+arp died on a patch change, the button still read ON, the Arp page went inert, and the player's
+next press did the opposite of what the button said.
+
+The switch is the player's now: a patch may turn the arp on and may not turn it off. The editor
+polls. New `arpenable` check.
+
+### N.5 Six macros that move the whole patch
+
+`d434764`. Deliberately NOT patch cords: a cord is per layer and a preset can have all 24 in use.
+They sum into the matrix's per-block update, so one knob moves every layer at once and costs no
+cord. MORPH / LFO 1 RATE / LFO 2 RATE / DETUNE / PAN / LEVEL -- only destinations the engine
+applies per block, which is why resonance is not among them (the hardware latches Q at note-on and
+`ZPlaneFilter` has no per-lane Q setter at all).
+
+Measured against a six-note chord held throughout with no new note-on: MORPH 40.2%, LFO 1 40.8%,
+LFO 2 40.8%, DETUNE 40.7%, PAN 100%, LEVEL 181%.
+
+Incoming MIDI CC reaches them, which it never did -- the six `rt_knobN_cc` parameters had existed
+since the contract was written and nothing read a controller message at all.
+
+Two things the check learned the hard way, both of which made working knobs read as dead: **a pan
+knob is invisible to total RMS** (hence `RenderStats::balance()`), and **an LFO-rate knob is
+silent on a patch that does not route that LFO**, which is correct behaviour.
+
+### N.6 THE REGRESSION I SHIPPED, and what caught it
+
+`c217c80`. N.4's fix let a patch switch the arp on and nothing switch it off. One flag held both
+reasons it could be on, so the first `arp:` patch in a ROM switched it on and every patch browsed
+after it played with an arpeggiator over the top.
+
+```
+                  last night    after N.4      after the fix
+  clipping         27 (0.4%)    847 (11.6%)      26 (0.4%)
+  loudest             1.460        150.475          1.460
+  mean peak           0.781          0.825          0.781
+```
+
+In Mo'Phatt: zero clipping before index 48, which is `arp:SupermanSaw`, and twenty-two from there
+on. Two flags now -- `arpEnabledByPlayer` and `arpEnabledByPreset`, the second dropped on every
+preset change.
+
+**I found this by accident.** I was measuring something else, reverted my working tree to HEAD to
+get a clean baseline, and the baseline was wrong. Had I not needed a baseline for another reason,
+this would have shipped. The lesson is narrow and worth keeping: **a change that touches what
+plays must be re-measured by the sweep, not only by the check that covers the thing changed.** I
+measured the arp and never re-measured the levels.
+
+### N.7 One key plays a drum and a synth: root cause found, NOT shipped
+
+The report was "I hit a key and it plays a drum and synth together", and `d69a681` had already
+recorded the shape of it. Today it was measured properly.
+
+Every layer carries its own key and velocity window. Both parse correctly -- **zero impossible
+values and zero inverted across all 104,329 layers** -- and neither is ever applied; only the
+PART's window is tested. Measured over all seventeen banks:
+
+| | |
+|---|---|
+| layers with a narrowed key window | 99,580 (95.4%) |
+| of those, zones WIDER than the window | 94.9% |
+| key window 0..0 | 1,666, every one with zones on real keys |
+| velocity window wide open | 84,800 (81.3%), none degenerate |
+
+The clearest case is `Proteus X Composer / Steel Real`: eight layers of a multisampled guitar at
+0..42, 43..47, 48..52, 53..57, 58..61, 62..66, 67..94 and 95..108, each ONE zone spanning the
+whole keyboard. The window is the key mapping. Ignore it and middle C plays all eight.
+
+`0..0` is an UNWRITTEN field, not a silent layer -- all 1,666 have zones on real keys, the same
+shape as the arp gate's stored 1.
+
+**Why it is not shipped.** On a clean baseline the gate costs clipping 26 -> 40 and silent 22 ->
+30. Most of the new silence is correct -- credit slots, and `lnk:Cym1..5` mapped to one key each.
+Six real Vintage Pro patches are not. `epo:Wurly` is a three-way velocity split (0..80, 81..119,
+120..127) whose two upper layers are stored at **-96 dB**, which section M.1's levels work treats
+as "layer turned off". Today layer 0 sounds at every velocity so the patch plays; gate on velocity
+and a hard keystroke finds only the two "off" layers and the Wurly goes silent.
+
+So either -96 dB is not "off" on these layers, or the velocity decode is wrong. One measurement
+settles it. The patch is kept out of tree until it is.
+
+### N.8 Measured today, not changed
+
+**Proteus VX loads our banks** (section M.4), so the filter-code measurement is unblocked. Nobody
+has done it: `kKnownNames[256]` is still entirely empty. Worth remembering why it is not urgent --
+`f9651ab` counted that nine codes cover **94%** of every layer in all seventeen banks and all nine
+are implemented. The unmapped filters are 6% of the library.
+
+**CPU is not the problem.** 64 voices, the dearest of the 50 filters, Q and frequency swept every
+block: p99 **26% of one core** on an Apple M4 at 48 kHz / 64 samples.
+
+**Memory might be.** The standalone sits at **180-220 MB** and loading a 34 MB bank barely moves
+it -- samples stay 16-bit rather than being converted to float, so the cost is baseline, not
+content. Not profiled; that is the next step if this matters.
+
+### N.9 Still open
+
+* The arp report that started N.4 is STILL NOT FIXED: master Resolution does not re-time a
+  preset's riff. In Pattern mode `makeGrid` sets `stepTicks = 0` and the pattern's own step
+  lengths drive it, so 1/8 against 1/16 is correctly ignored -- the manual agrees. Making
+  Resolution SCALE the pattern's clock is a deliberate deviation and is the fix worth making.
+  Whether swing works in Pattern mode is read from the code and NOT measured.
+* N.7's velocity question.
+* ADR 0005's three questions: per-part input channel, macro scope once parts differ, and whether a
+  stacked part runs its own arp.
