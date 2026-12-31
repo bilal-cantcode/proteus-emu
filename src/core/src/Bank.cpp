@@ -228,6 +228,18 @@ void Bank::computePresetTrims() noexcept {
                 const LayerProgram* program = layerProgram(preset.firstLayer + li);
                 float gain = 1.0f, pan = 1.0f;
                 if (program != nullptr && program->valid) {
+                    // THE SAME KEY WINDOW `VoiceEngine::noteOn` APPLIES, and it has to be the
+                    // same or this estimate predicts a stack the engine will not play. A drum
+                    // layer's zone spans the whole keyboard and its window pins it to one key:
+                    // summing it at all 128 keys predicts a far deeper stack than sounds, and
+                    // the trim derived from that is wrong at every key.
+                    //
+                    // Velocity is deliberately NOT gated, here or below: a trim has to hold at
+                    // every velocity, so the estimate takes the whole velocity-layered stack.
+                    // (`noteOn` does not gate velocity either -- see the note there on
+                    // `epo:Wurly`.)
+                    if (key < program->keyLow || key > program->keyHigh) continue;
+
                     gain = program->volumeDb <= -96.0f
                                ? 0.0f
                                : std::pow(10.0f, program->volumeDb * 0.05f);

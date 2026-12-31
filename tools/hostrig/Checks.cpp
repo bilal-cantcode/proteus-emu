@@ -4045,4 +4045,262 @@ void checkMultitimbralPresets(Report& report, const Options& opt)
                 + detail);
 }
 
+
+// =============================================================================================
+// THE LAYER KEY WINDOW -- one layer per key, instead of every layer on every key.
+//
+// The report was "I hit a key and it plays a drum and synth together", and that is exactly what
+// the engine did: every layer of a preset carries its own key window and `VoiceEngine::noteOn`
+// tested only the PART's. 95.4% of the corpus's 104,329 layers carry a narrowed window and 94.9%
+// of those have sample zones WIDER than the window -- a drum layer's zone spans the whole
+// keyboard and the window is what pins it to one key -- so with the window ignored every drum in
+// a kit fired on every key, underneath the synth layer beside it.
+//
+// This check proves the mapping, not just the sound. It finds a preset that IS a key map -- four
+// or more layers, every window narrowed, no two windows overlapping, and every layer's zones
+// wider than its own window -- then presses one key from inside each window and counts the
+// voices the engine actually started. `Proteus X Composer`'s "Steel Real" is the clean case:
+// eight layers of a multisampled guitar at 0..42, 43..47, 48..52, 53..57, 58..61, 62..66, 67..94
+// and 95..108, each ONE zone spanning the whole keyboard, so every key must start ONE voice and
+// used to start eight.
+//
+// Nothing here is hardcoded to a preset name: the shape is found in whatever ROM is mounted, so
+// the check keeps working on a different corpus and names what it measured.
+//
+// THE VELOCITY WINDOW IS NOT CHECKED, because it is deliberately not gated -- see the long note
+// in `VoiceEngine::noteOn` about `epo:Wurly`, whose two upper velocity layers are both stored at
+// -96 dB. If the velocity half is ever shipped, this is where its own check belongs.
+// =============================================================================================
+namespace {
+
+/// What `VoiceEngine::noteOn` should start on one key, modelled from the bank alone and from
+/// nothing the engine reports. `honourWindow == false` reproduces the OLD behaviour, so the
+/// check can say how much stacking was removed rather than only that some was.
+///
+/// Mirrors `noteOn` exactly, including the two things that do NOT spend one of the eight zone
+/// slots: a layer whose window excludes the key, and a layer at the -96 dB floor.
+int zonesExpectedOnKey(const proteus::Bank& bank, const proteus::Bank::Preset& preset,
+                       std::uint8_t note, std::uint8_t velocity, bool honourWindow)
+{
+    const auto& layers = bank.layers();
+    const auto& zones  = bank.zones();
+    int started = 0;
+    for (std::uint32_t li = 0; li < preset.layerCount && started < proteus::Bank::kMaxZonesPerNote;
+         ++li) {
+        if (preset.firstLayer + li >= layers.size()) break;
+        const auto& layer = layers[preset.firstLayer + li];
+        if (layer.firstZone + layer.zoneCount > zones.size()) continue;
+
+        const proteus::LayerProgram* program = bank.layerProgram(preset.firstLayer + li);
+        if (program != nullptr && !program->valid) program = nullptr;
+        if (honourWindow && program != nullptr
+            && (note < program->keyLow || note > program->keyHigh))
+            continue;
+        if (program != nullptr && program->volumeDb <= -96.0f) continue;
+
+        for (std::uint32_t zi = 0;
+             zi < layer.zoneCount && started < proteus::Bank::kMaxZonesPerNote; ++zi) {
+            const auto& zone = zones[layer.firstZone + zi];
+            if (!zone.keys.contains(note) || !zone.velocity.contains(velocity)) continue;
+            ++started;
+        }
+    }
+    return started;
+}
+
+/// Is this preset a key map -- the shape the window exists to express?
+bool isLayerKeyMap(const proteus::Bank& bank, const proteus::Bank::Preset& preset)
+{
+    if (preset.layerCount < 4) return false;
+    const auto& layers = bank.layers();
+    const auto& zones  = bank.zones();
+
+    std::vector<std::pair<int, int>> windows;
+    for (std::uint32_t li = 0; li < preset.layerCount; ++li) {
+        if (preset.firstLayer + li >= layers.size()) return false;
+        const auto* program = bank.layerProgram(preset.firstLayer + li);
+        if (program == nullptr || !program->valid) return false;
+        if (program->volumeDb <= -96.0f) return false;          // never sounds; proves nothing
+        const int lo = program->keyLow, hi = program->keyHigh;
+        if (lo == 0 && hi == 127) return false;                 // not narrowed: nothing to gate
+
+        // EXACTLY ONE ZONE, and it must be WIDER than the window. One zone is what makes the
+        // arithmetic unambiguous -- the key must start one voice and no more -- and a wider zone
+        // is what makes the window load-bearing: if the zone's own key range already did the
+        // mapping the window would be redundant, and this is the 94.9% case where it is not.
+        const auto& layer = layers[preset.firstLayer + li];
+        if (layer.zoneCount != 1 || layer.firstZone + layer.zoneCount > zones.size()) return false;
+        const auto& zone = zones[layer.firstZone];
+        if (zone.keys.low >= lo && zone.keys.high <= hi) return false;
+        if (!zone.velocity.contains(100)) return false;   // the key must reach it at velocity 100
+
+        for (const auto& w : windows)
+            if (lo <= w.second && w.first <= hi) return false;   // overlapping windows
+        windows.emplace_back(lo, hi);
+    }
+    return true;
+}
+
+}  // namespace
+
+void checkLayerKeyWindows(Report& report, const Options& opt)
+{
+    if (!opt.realBank) {
+        report.pending("layer-key-window",
+                       "a key map needs real preset data -- point PROTEUS_RIG_BANK at a folder "
+                       "holding exb/. The synthetic corpus writes no layer parameter chunks, so "
+                       "it has no layer key windows to honour.");
+        return;
+    }
+
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("layer-key-window", "no audible bank: " + message.toStdString());
+        return;
+    }
+
+    auto& proc = rig.processor();
+    const auto roms = proc.getRoms();
+    if (roms.empty()) {
+        report.pending("layer-key-window",
+                       "no ROMs found -- point PROTEUS_RIG_BANK at a folder holding exb/");
+        return;
+    }
+
+    // Find the key map by READING the bank, which the processor does not hand out: `liveBank`
+    // belongs to the loader thread. The rig links proteus_core, so it loads its own copy.
+    // Two passes: find the deepest key map anywhere in the corpus, then load that one ROM back.
+    // The deepest one is wanted because a four-layer map and a sixteen-layer map prove the same
+    // thing with very different force -- sixteen keys that each start one voice where sixteen
+    // used to start sixteen each is the measurement worth printing.
+    std::string              loadError;
+    const proteus::RomEntry* chosenRom = nullptr;
+    std::size_t              chosenIndex = 0;
+    std::uint32_t            chosenLayers = 0;
+    int                      mapsFound = 0, romsRead = 0;
+
+    for (const auto& rom : roms) {
+        proteus::Bank scan;
+        if (!scan.load(rom.path, loadError)) continue;
+        ++romsRead;
+        for (std::size_t pi = 0; pi < scan.presets().size(); ++pi) {
+            const auto& candidate = scan.presets()[pi];
+            if (!isLayerKeyMap(scan, candidate)) continue;
+            ++mapsFound;
+            if (candidate.layerCount > chosenLayers) {
+                chosenRom    = &rom;
+                chosenIndex  = pi;
+                chosenLayers = candidate.layerCount;
+            }
+        }
+    }
+
+    proteus::Bank probe;
+    if (chosenRom != nullptr && !probe.load(chosenRom->path, loadError)) {
+        report.fail("layer-key-window",
+                    "the key map was found in " + chosenRom->name
+                    + " and that ROM then would not load again: " + loadError);
+        return;
+    }
+
+    if (chosenRom == nullptr) {
+        report.pending("layer-key-window",
+                       "no preset in " + std::to_string(romsRead)
+                       + " ROM(s) has four or more layers with narrowed, non-overlapping key "
+                         "windows and one wider zone each, so nothing here can prove the "
+                         "mapping");
+        return;
+    }
+
+    const auto& preset = probe.presets()[chosenIndex];
+    const std::string presetName = preset.name;
+
+    // The same ROM in the plugin, so the index means the same preset on both sides.
+    proc.chooseRom(juce::String(chosenRom->path));
+    bool loaded = false;
+    for (int waited = 0; waited < 300 && !loaded; ++waited) {
+        Rig::pump(50);
+        loaded = proc.getLoadedRomPath() == juce::String(chosenRom->path);
+    }
+    if (!loaded) {
+        report.fail("layer-key-window", "ROM never loaded: " + chosenRom->name);
+        return;
+    }
+    if (!proc.setPartPreset(0, static_cast<int>(chosenIndex))) {
+        report.fail("layer-key-window",
+                    "\"" + presetName + "\" is preset " + std::to_string(chosenIndex) + " of "
+                    + chosenRom->name + " and the plugin would not select it");
+        return;
+    }
+
+    // One key from inside every layer's own window. Velocity 100, which every window in a key
+    // map passes -- the velocity window is not gated and this check does not test it.
+    constexpr std::uint8_t kVelocity = 100;
+    std::string            perKey;
+    int                    wrong = 0, keysTried = 0, voicesNow = 0, voicesStacked = 0;
+
+    for (std::uint32_t li = 0; li < preset.layerCount; ++li) {
+        const auto* program = probe.layerProgram(preset.firstLayer + li);
+        if (program == nullptr) continue;
+        const auto key = static_cast<std::uint8_t>(
+            (static_cast<int>(program->keyLow) + static_cast<int>(program->keyHigh)) / 2);
+
+        rig.cc(123, 0);
+        rig.renderBlocks(8);
+        const int before = rig.activeVoices();
+
+        // THE PEAK OF THE VOICE COUNT, BLOCK BY BLOCK, not its value after the render. A
+        // percussion one-shot can be shorter than one 256-sample block, so a voice started and
+        // finished between two reads: an earlier version of this check read the count after
+        // eight blocks and reported seven snares of a 93-layer kit as having started nothing.
+        rig.noteOn(static_cast<int>(key), kVelocity);
+        int sounding = 0;
+        for (int b = 0; b < 8; ++b) {
+            rig.renderBlocks(1);
+            sounding = std::max(sounding, rig.activeVoices() - before);
+        }
+
+        const int expected = zonesExpectedOnKey(probe, preset, key, kVelocity, true);
+        const int stacked  = zonesExpectedOnKey(probe, preset, key, kVelocity, false);
+        voicesNow     += sounding;
+        voicesStacked += stacked;
+        ++keysTried;
+
+        rig.noteOff(static_cast<int>(key));
+        rig.renderBlocks(8);
+
+        if (sounding != expected) {
+            ++wrong;
+            perKey += " key " + std::to_string(static_cast<int>(key)) + " started "
+                    + std::to_string(sounding) + " voices, the window says "
+                    + std::to_string(expected) + ";";
+        }
+    }
+
+    const std::string detail =
+        "\"" + presetName + "\" in " + chosenRom->name + ": " + std::to_string(preset.layerCount)
+        + " layers, each with its own key window, " + std::to_string(keysTried)
+        + " keys played (one from inside each window). The engine started "
+        + std::to_string(voicesNow) + " voices across them; ignoring the windows, as it did "
+          "before, would have started " + std::to_string(voicesStacked)
+        + ". " + std::to_string(mapsFound) + " presets of this shape across "
+        + std::to_string(romsRead) + " ROM(s).";
+
+    if (wrong > 0) {
+        report.fail("layer-key-window",
+                    detail + " WRONG on " + std::to_string(wrong) + " key(s):" + perKey);
+        return;
+    }
+    // A check that cannot tell the fix from the bug is not a check. If the windows made no
+    // difference on this preset, say so rather than pass on nothing.
+    if (voicesStacked <= voicesNow) {
+        report.fail("layer-key-window",
+                    detail + " -- but honouring the windows changed nothing here, so this "
+                             "measurement cannot tell the fix from the bug");
+        return;
+    }
+    report.pass("layer-key-window", detail);
+}
+
 }  // namespace proteus::rig

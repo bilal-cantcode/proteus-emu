@@ -91,6 +91,11 @@ void checkSoak(Report&, const Options&);
 /// §3 "No modal dialogs. Nothing that blocks the UI thread waiting for IO."
 void checkUiNonBlocking(Report&, const Options&);
 
+/// Does one key play ONE layer of a multi-layer key map, instead of every layer at once? The
+/// layer key window, which nothing used to test. Needs real preset data: the synthetic corpus
+/// writes no layer parameter chunks and so has no windows to honour.
+void checkLayerKeyWindows(Report&, const Options&);
+
 /// Writes a state fixture for the given version into `file`. Not a check: how a new version's
 /// fixture is minted when the schema is bumped.
 bool writeStateFixture(const juce::File& file, int version);
