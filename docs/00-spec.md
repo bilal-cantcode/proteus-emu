@@ -43,6 +43,10 @@ Zero copyrighted E-MU data ships in this repository. Ever.
 - Patterns selectable **independently of sounds**, via a categorised browser — see `06-arp-taxonomy.md`
 - **MIDI out**, so patterns drive external gear
 - Host-sync or internal clock; swing; pattern chaining
+- **One deliberate deviation:** the master Resolution control scales a stored pattern's
+  clock, where the hardware ignores it in Pattern mode. 1/8 is the identity, so an
+  untouched control plays the phrase as E-MU wrote it. See `docs/01-parameters.md` and
+  `DEVIATION 2` in `proteus/ArpPlayer.h`.
 
 ## UI
 Front panel in subtractive-synth layout, not a photo of the rack: oscillator / filter / amp
