@@ -137,6 +137,7 @@ int main(int argc, char** argv)
         const juce::File f{ juce::String::fromUTF8(realBank) };
         if (f.exists()) {
             opt.bankDir = f;
+            opt.realBank = true;
             std::printf(" bank override: %s\n", f.getFullPathName().toRawUTF8());
         } else {
             std::printf(" bank override IGNORED, no such path: %s\n", realBank);

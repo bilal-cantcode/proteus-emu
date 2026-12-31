@@ -12,6 +12,9 @@ namespace proteus::rig {
 
 struct Options {
     juce::File bankDir;        ///< a synthetic bank directory the rig can play
+    /// True once PROTEUS_RIG_BANK pointed `bankDir` at a real ROM. Some checks can only be
+    /// MEASURED against real preset data and have to say so rather than fail the fixture.
+    bool       realBank{ false };
     juce::File corpusRoot;     ///< root of the synthetic corpus, for preset-change checks
     juce::File fixtureDir;     ///< tests/golden/state
     int        soakSeconds{ 120 };

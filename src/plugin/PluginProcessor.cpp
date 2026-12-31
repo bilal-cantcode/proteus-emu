@@ -51,6 +51,7 @@
 #include <utility>
 
 #include "proteus/LayerProgram.h"   // envTimeFromRate01
+#include "proteus/Lfo.h"            // lfoIndexFromRate, the panel's inverse of the rate curve
 #include "proteus/PresetLevels.h"
 
 #include "ParameterLayout.h"
@@ -1422,13 +1423,35 @@ void ProteusEmuProcessor::publishPresetToParameters(int presetIndex)
     // ids run part1_l1 .. part1_l4. Writing part0_l0 found no parameter at all and failed
     // silently -- every knob stayed where it was and the patch looked like it had not loaded.
     static constexpr int kDeepEditPart = 1;
+
+    // Puts one layer's whole strip back to the parameter defaults. Used for layers the preset
+    // does not have, and for layers whose parameter record did not read -- in both cases the
+    // engine is playing stock, so stock is what the panel must show.
+    const auto resetLayer = [this](int layerId) {
+        for (const char* section : { "layer", "sample", "filter", "volenv", "filtenv", "auxenv",
+                                     "lfo1", "lfo2" })
+            for (const char* control : { "level", "pan", "enable", "coarse", "fine", "type",
+                                         "freq", "q", "attack", "hold", "decay", "sustain",
+                                         "release", "rate", "shape" }) {
+                const juce::String id = ui::layerParamId(kDeepEditPart, layerId, section, control);
+                if (id.isEmpty()) continue;   // that section has no such control
+                if (auto* rp = dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(id)))
+                    rp->setValueNotifyingHost(rp->getDefaultValue());
+            }
+    };
+
     const int layers = juce::jmin(static_cast<int>(preset.layerCount), params::kNumLayers);
     for (int layer = 0; layer < layers; ++layer) {
         const int layerId = layer + 1;
         const proteus::LayerProgram* lp =
             liveBank->layerProgram(static_cast<std::size_t>(preset.firstLayer) 
                                    + static_cast<std::size_t>(layer));
-        if (lp == nullptr) continue;
+        // `valid` MATTERS AS MUCH AS NULL. A record whose parameter chunk did not read leaves a
+        // default-constructed LayerProgram behind, and `Voice::startModulated` refuses it and
+        // plays the layer the stock way. Publishing its fields anyway would show the player
+        // numbers the engine is not using -- the same mistake, one field along, as writing a
+        // filter type we cannot attribute.
+        if (lp == nullptr || !lp->valid) { resetLayer(layerId); continue; }
 
         // Filter Freq is 0..255 and Q is 0..127 on the panel; the record stores both normalised.
         //
@@ -1489,7 +1512,63 @@ void ProteusEmuProcessor::publishPresetToParameters(int presetIndex)
             set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "sustain"),
                 juce::jlimit(0.0f, 127.0f, lp->env[i].level[3] * 127.0f));
         }
+
+        // THE REST OF THE LAYER, which selecting a patch never used to touch.
+        //
+        // Reported as "changing preset doesn't change to the parameters of that preset across all
+        // parameters", and the panel's own `preset-parameters` check had been failing on it. Only
+        // the three envelopes and (almost never) filter Freq/Q were published, so Pan, the tuning
+        // and both LFOs kept whatever the previous patch left there.
+        //
+        // EVERY VALUE BELOW IS ONE THAT CAN BE INVERTED EXACTLY. That is the whole rule, and it
+        // is ADR 0003's rule: a knob showing a number we had to guess is the same error as the
+        // engine playing one. What is NOT published, and why, is listed after this block.
+        set(ui::layerParamId(kDeepEditPart, layerId, "layer", "pan"),
+            static_cast<float>(lp->pan));                       // both are -64..+63
+        set(ui::layerParamId(kDeepEditPart, layerId, "sample", "coarse"),
+            juce::jlimit(-36.0f, 36.0f, static_cast<float>(lp->coarseTuneSemis)));
+        set(ui::layerParamId(kDeepEditPart, layerId, "sample", "fine"),
+            juce::jlimit(-50.0f, 50.0f, lp->fineTuneCents));
+
+        // A layer at the -96 dB floor is one `VoiceEngine::noteOn` now skips outright, so the
+        // toggle is showing exactly what the engine does rather than a reading of the data.
+        set(ui::layerParamId(kDeepEditPart, layerId, "layer", "enable"),
+            lp->volumeDb <= -96.0f ? 0.0f : 1.0f);
+
+        // The rate curve is strongly non-linear and `lfoIndexFromRate` is its documented inverse
+        // -- the same call `Voice::startModulated` makes to drive the engine, so the knob and the
+        // LFO cannot disagree. Shape: the record's byte runs past the eight shapes we name and
+        // `LfoBank::shapeValue` plays anything above them as Triangle, so Triangle is what the
+        // panel shows for those. Again: what is PLAYED, not what is stored.
+        for (int n = 0; n < 2; ++n) {
+            const char* section = (n == 0) ? "lfo1" : "lfo2";
+            set(ui::layerParamId(kDeepEditPart, layerId, section, "rate"),
+                juce::jlimit(0.0f, 127.0f, proteus::lfoIndexFromRate(lp->lfo[n].rateHz)));
+            const int shape = lp->lfo[n].shapeIndex < params::kNumLfoShapes
+                                  ? static_cast<int>(lp->lfo[n].shapeIndex) : 0;
+            set(ui::layerParamId(kDeepEditPart, layerId, section, "shape"),
+                static_cast<float>(shape));
+        }
+
+        // NOT PUBLISHED, EACH FOR A STATED REASON, none of them "we did not get to it":
+        //   layer/level     the record stores amplifier volume in dB (-96..+10); the panel's
+        //                   control is the hardware's 0..127 Level. No transcribed curve joins
+        //                   them, so writing one would be a guess on every patch in the library.
+        //   lfo*/delay      the record stores seconds; the control is 0..127 with no inverse.
+        //   lfo*/variation  `LfoSettings::variation` is not set from any preset (Lfo.h).
+        //   filter/type     ADR 0003: the stored code has no established mapping to one of the
+        //                   fifty models, and a wrong one is heard, not seen.
+        //   filtenv/auxenv amount, sample/index, sample/delay
+        //                   no corresponding field on LayerProgram at all.
     }
+
+    // LAYERS THE NEW PRESET DOES NOT HAVE GO BACK TO STOCK.
+    //
+    // These parameters are sticky. Selecting a four-layer patch and then a one-layer patch used
+    // to leave layers 2-4 showing the previous patch's tuning and LFOs, which belong to no patch
+    // on screen -- the same class of bug as the sustain-of-0 that the volume envelope above
+    // already guards against, and the reason that guard exists.
+    for (int layer = layers; layer < params::kNumLayers; ++layer) resetLayer(layer + 1);
 }
 
 int ProteusEmuProcessor::partPresetIndex(int part) const noexcept
