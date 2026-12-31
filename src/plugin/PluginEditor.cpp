@@ -79,6 +79,18 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
     // could not be reached from its own window: nothing could put a patch anywhere but part 1.
     // They are enabled now and the selector is what the picker, the patch volume knob and the
     // on-screen keyboard all follow.
+    // CLASSIC OR MODERN. Item ids are 1-based and the parameter is 0-based, which the attachment
+    // handles; the order here must match `kEngineModes` or the labels would lie about the value.
+    for (std::size_t i = 0; i < p::kNumEngineModes; ++i)
+        modeSelector.addItem(p::kEngineModes[i], static_cast<int>(i) + 1);
+    modeSelector.setTooltip("Classic plays the hardware exactly. Modern allows this plugin's "
+                            "documented departures from it: the master Resolution re-times a "
+                            "preset's own arpeggiator riff, and the macro knobs reach every part "
+                            "at once instead of only the selected one. See docs/adr/0006.");
+    modeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        proteus.getState(), scopeParamId(p::Scope::Global, "engine", "mode"), modeSelector);
+    addAndMakeVisible(modeSelector);
+
     for (int i = 1; i <= p::kNumParts; ++i)
         partSelector.addItem("Part " + juce::String(i), i);
     partSelector.setTooltip("Which part the preset picker, the patch volume and the on-screen "
@@ -535,6 +547,10 @@ void ProteusEmuEditor::resized()
         bar.removeFromLeft(gap);
         partSelector.setBounds(bar.removeFromLeft(juce::roundToInt(84.0f * uiScale))
                                    .withSizeKeepingCentre(juce::roundToInt(84.0f * uiScale),
+                                                          juce::roundToInt(24.0f * uiScale)));
+        bar.removeFromLeft(gap);
+        modeSelector.setBounds(bar.removeFromLeft(juce::roundToInt(88.0f * uiScale))
+                                   .withSizeKeepingCentre(juce::roundToInt(88.0f * uiScale),
                                                           juce::roundToInt(24.0f * uiScale)));
         bar.removeFromLeft(gap);
 

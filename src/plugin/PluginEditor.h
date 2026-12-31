@@ -101,6 +101,14 @@ private:
     /// The computer keyboard's base octave, moved by Z and X. 4 puts A on middle C. Clamped to
     /// 2..7 so the mapped row always lands inside the keyboard's available range.
     int keyboardBaseOctave{ 4 };
+    /// Classic or Modern (ADR 0006). The only global engine parameter with a control in the
+    /// window: the others (voice limit, MIDI mode, velocity curve) are set once and left, but this
+    /// one decides whether the instrument is the hardware or not, and a player has to be able to
+    /// reach it without a host's generic parameter list -- the standalone build has no such list
+    /// at all, so without this the switch would be unreachable where it matters most.
+    juce::ComboBox modeSelector;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAttachment;
+
     juce::ComboBox partSelector;
     /// Which of the sixteen parts the window is working on, 0-based. The selector's own id is
     /// this plus one.
