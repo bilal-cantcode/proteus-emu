@@ -199,6 +199,18 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
     if (out.keyLow > out.keyHigh) { out.keyLow = 0; out.keyHigh = 127; }
     if (out.velLow > out.velHigh) { out.velLow = 0; out.velHigh = 127; }
 
+    // A KEY WINDOW OF 0..0 IS AN UNWRITTEN FIELD, NOT A SILENT LAYER.
+    //
+    // 1,666 of the corpus's 104,329 layers read 0..0, and every single one of them has zones
+    // spanning real keys -- measured across all seventeen banks. A layer that genuinely sounded
+    // only on key 0 would have its zones there too, and none does. So the record was never
+    // written and the hardware's own default, the whole keyboard, is what it means.
+    //
+    // Same shape as the arpeggiator's gate, where a stored 1 means "nobody wrote this" rather
+    // than "1 percent" (PresetArp.h). Reading it literally would silence 1,666 audible layers
+    // the moment `VoiceEngine::noteOn` started honouring the window.
+    if (out.keyLow == 0 && out.keyHigh == 0) { out.keyLow = 0; out.keyHigh = 127; }
+
     out.volumeDb = clampf(in.amp.volumeDb, -96.0f, 10.0f);
     out.pan      = in.amp.pan;
 

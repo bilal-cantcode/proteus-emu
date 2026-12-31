@@ -1113,3 +1113,83 @@ TEST_CASE("the source and destination lists account for the manual's count of 64
     REQUIRE(kNumRealtimeControllers == 16);
     REQUIRE(static_cast<int>(ModSource::Count) - static_cast<int>(ModSource::DC) == 8);
 }
+
+// =============================================================================================
+// The layer's own key window
+// =============================================================================================
+
+TEST_CASE("a key window of 0..0 is an unwritten field, not a silent layer",
+          "[layerprogram][keywindow]")
+{
+    // 1,666 of the corpus's 104,329 layers store 0..0, and every one of them has sample zones on
+    // real keys -- measured across all seventeen banks. A layer that genuinely sounded only on
+    // key 0 would have its zones there too, and none does. So the record was never written, and
+    // the hardware's own default is the whole keyboard. Reading it literally silences 1,666
+    // audible layers the moment `VoiceEngine::noteOn` honours the window, which it now does.
+    LayerParams layer{};
+    layer.keyWindow.low  = 0;
+    layer.keyWindow.high = 0;
+
+    LayerProgram prog{};
+    compileLayerProgram(layer, prog);
+    REQUIRE(prog.keyLow == 0);
+    REQUIRE(prog.keyHigh == 127);
+}
+
+TEST_CASE("a narrowed key window survives compilation exactly", "[layerprogram][keywindow]")
+{
+    // The window IS the key mapping for 95.4% of the corpus: a drum layer's zone spans the whole
+    // keyboard and the window is what pins it to one key. Nothing here may widen, round or clamp
+    // it -- a one-key window has to come out a one-key window.
+    LayerParams layer{};
+    layer.keyWindow.low  = 43;
+    layer.keyWindow.high = 47;
+    LayerProgram prog{};
+    compileLayerProgram(layer, prog);
+    REQUIRE(prog.keyLow == 43);
+    REQUIRE(prog.keyHigh == 47);
+
+    LayerParams oneKey{};
+    oneKey.keyWindow.low  = 59;
+    oneKey.keyWindow.high = 59;
+    LayerProgram oneKeyProg{};
+    compileLayerProgram(oneKey, oneKeyProg);
+    REQUIRE(oneKeyProg.keyLow == 59);
+    REQUIRE(oneKeyProg.keyHigh == 59);
+
+    // 0..127 is a layer that really does span the keyboard and must not be touched either.
+    LayerParams wide{};
+    LayerProgram wideProg{};
+    compileLayerProgram(wide, wideProg);
+    REQUIRE(wideProg.keyLow == 0);
+    REQUIRE(wideProg.keyHigh == 127);
+}
+
+TEST_CASE("the velocity window is read but NOT acted on", "[layerprogram][keywindow]")
+{
+    // It parses, cleanly -- zero degenerate values across the corpus -- and `VoiceEngine::noteOn`
+    // deliberately does not gate on it. `epo:Wurly` in Vintage Pro is a three-way velocity split
+    // whose two upper layers are both stored at -96 dB, which the engine treats as "turned off":
+    // gate on velocity and a hard keystroke finds only those two and the patch goes silent. Six
+    // real Vintage Pro patches do this. Either -96 dB is not really off on them or the velocity
+    // decode is wrong, and until one measurement settles it the velocity half stays out. This
+    // test records that the DATA is there and correct, so whoever ships the gate has it ready.
+    LayerParams layer{};
+    layer.velocityWindow.low  = 81;
+    layer.velocityWindow.high = 119;
+    LayerProgram prog{};
+    compileLayerProgram(layer, prog);
+    REQUIRE(prog.velLow == 81);
+    REQUIRE(prog.velHigh == 119);
+
+    // And unlike the key window, 0..0 on velocity is left exactly as it reads: no measurement
+    // says it is an unwritten field, and inventing a second rule from the first one's evidence is
+    // how a guess becomes a fact.
+    LayerParams zero{};
+    zero.velocityWindow.low  = 0;
+    zero.velocityWindow.high = 0;
+    LayerProgram zeroProg{};
+    compileLayerProgram(zero, zeroProg);
+    REQUIRE(zeroProg.velLow == 0);
+    REQUIRE(zeroProg.velHigh == 0);
+}

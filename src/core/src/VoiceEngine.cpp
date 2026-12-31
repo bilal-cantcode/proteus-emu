@@ -322,6 +322,41 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
             const LayerProgram* program = bank.layerProgram(sel->firstLayer + li);
             if (program != nullptr && !program->valid) program = nullptr;
 
+            // THE LAYER'S OWN KEY WINDOW, which nothing used to test.
+            //
+            // Reported as "I hit a key and it plays a drum and synth together", and that is
+            // exactly what it was. 95.4% of the corpus's layers carry a NARROWED key window and
+            // 94.9% of those have zones WIDER than the window -- a drum layer's zone spans the
+            // whole keyboard and the window is what pins it to one key. With the window ignored,
+            // every drum in a kit fired on every key, underneath the synth layer next to it.
+            // `Proteus X Composer`'s `Steel Real` is the clean case: eight layers of a
+            // multisampled guitar at 0..42, 43..47, 48..52, 53..57, 58..61, 62..66, 67..94 and
+            // 95..108, each ONE zone spanning the whole keyboard. The window IS the key mapping.
+            //
+            // The part's own window (checked at the top of this function) is a second gate on
+            // top of this one, per ADR 0004; this is the preset's own mapping and has to come
+            // first. Skipped WITHOUT counting a zone slot, for the same reason the -96 dB skip
+            // below does not count one: eight layers that cannot sound on this key must not
+            // spend the eight-slot cap before a layer that does is reached.
+            //
+            // THE VELOCITY WINDOW IS DELIBERATELY NOT GATED HERE. `program->velLow/velHigh`
+            // parse just as cleanly -- zero degenerate values across the corpus -- and the one
+            // line that would gate them is the commented-out condition below. It is out because
+            // it silences patches a player can hear today. `epo:Wurly` in Vintage Pro is a
+            // three-way velocity split: layer 0 at velocity 0..80 and 0 dB, layers 1 and 2 at
+            // 81..119 and 120..127 and BOTH stored at -96 dB, which the skip below treats as
+            // "turned off". Today layer 0 sounds at every velocity so the Wurly plays; gate on
+            // velocity and a hard keystroke finds only the two layers at the floor and the patch
+            // goes silent. Six real Vintage Pro patches do this. Either -96 dB is not really
+            // "off" on these layers or the velocity decode is wrong, and nobody has settled
+            // which -- one measurement does it. Until then the velocity half stays out, because
+            // a velocity split is not what was reported and key ranges are.
+            //
+            //     || velocity < program->velLow || velocity > program->velHigh
+            //
+            if (program != nullptr && (note < program->keyLow || note > program->keyHigh))
+                continue;
+
             // A LAYER TURNED OFF DOES NOT SPEND A ZONE SLOT. -96 dB is the floor `dbToGain`
             // answers with exactly 0, and the amp cords can lift it by at most +10 dB, so such a
             // layer cannot make a sound however it is played -- but it was still taking one of the
