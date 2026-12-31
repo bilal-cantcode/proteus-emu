@@ -175,7 +175,14 @@ ProteusEmuProcessor::ProteusEmuProcessor()
         pp.output    = raw(partParamId(n, "mix",   "output"));
         pp.sendA     = raw(partParamId(n, "mix",   "send"));
         pp.sendB     = raw(partParamId(n, "mix",   "send_b"));
+        pp.channel   = raw(partParamId(n, "setup", "channel"));
     }
+
+    // The channel map, before the first block rather than inside it: `handleMidi` reads it and a
+    // note arriving in block one must not be dropped because nothing had built it yet.
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+        channelParts[static_cast<std::size_t>(part)] =
+            static_cast<std::uint16_t>(1u << static_cast<unsigned>(part));
 
     // Read from the contract rather than written here as a literal, so the bottom of the fader is
     // silence even if the spec's minimum moves.
@@ -387,8 +394,22 @@ void ProteusEmuProcessor::latchParameters() noexcept
     const auto readBool = [](std::atomic<float>* p) {
         return p != nullptr && p->load(std::memory_order_relaxed) >= 0.5f;
     };
+    // THE INPUT CHANNEL MAP, rebuilt here beside the mixer because it is read by `handleMidi`
+    // on this same thread and because `setup/channel` is `Latch::Block` -- once a block is
+    // exactly its contract. Sixteen reads and sixteen ors; there is nothing to cache.
+    channelParts.fill(0);
+
     for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
         const auto& pp = partParams[static_cast<std::size_t>(part)];
+
+        // 0 is Off and claims no channel at all; 1..16 is the channel, so the choice INDEX is
+        // the channel number. Defaults to the part number (see ParameterLayout.cpp), which is
+        // what makes the out-of-the-box map "part N answers channel N" with nothing configured.
+        const int channel = juce::jlimit(0, 16, readInt(pp.channel, part + 1));
+        if (channel > 0)
+            channelParts[static_cast<std::size_t>(channel - 1)] |=
+                static_cast<std::uint16_t>(1u << static_cast<unsigned>(part));
+
         proteus::VoiceEngine::PartState ps{};
         // Level is dB in the contract and a linear gain in the engine. -60 dB is the contract's
         // floor and it means silent, not 0.001: a fader at the bottom must actually be off.
@@ -484,13 +505,29 @@ void ProteusEmuProcessor::handleMidi(const std::uint8_t* data, int numBytes) noe
 {
     if (data == nullptr || numBytes < 1) return;
 
-    const std::uint8_t status = static_cast<std::uint8_t>(data[0] & 0xF0u);
+    // WHICH PARTS ANSWER THIS CHANNEL, which used to be a cast and is now a lookup.
+    //
+    // This read `part = data[0] & 0x0F` -- channel N is part N, unconditionally -- which left
+    // `part<N>_setup_channel` in the frozen contract with nothing reading it. Two consequences
+    // for a player, both of them "the control does nothing": a part set to Off still answered its
+    // channel, and two parts could never be stacked on one channel, so playing a drum kit and a
+    // lead from one keyboard was unreachable however the parameters were set (ADR 0005 §2).
+    //
+    // The DEFAULTS are unchanged. Every part defaults to its own number, so the map this builds
+    // on a fresh instance is exactly the identity the cast used to be.
+    const int channel = data[0] & 0x0Fu;
+    const std::uint16_t listeners = channelParts[static_cast<std::size_t>(channel)];
+    if (listeners == 0) return;   // a channel no part has claimed: Off means Off
 
-    // MIDI channel 1..16 IS part 0..15. ADR 0004 decision: sixteen parts, sixteen channels, and
-    // the hardware's second input (which would make it 32) declined deliberately. A channel maps
-    // straight to a part, so nothing here can silence the instrument by filtering -- every
-    // channel still reaches something.
-    const int part = data[0] & 0x0Fu;
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+        if ((listeners & static_cast<std::uint16_t>(1u << static_cast<unsigned>(part))) != 0)
+            handleMidiForPart(part, data, numBytes);
+}
+
+void ProteusEmuProcessor::handleMidiForPart(int part, const std::uint8_t* data,
+                                            int numBytes) noexcept
+{
+    const std::uint8_t status = static_cast<std::uint8_t>(data[0] & 0xF0u);
 
     switch (status) {
         case 0x90: {  // note on
@@ -1829,13 +1866,27 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
 void ProteusEmuProcessor::drainKeyEvents(juce::MidiBuffer& buffer) noexcept
 {
     const auto scope = keyFifo.read(keyFifo.getNumReady());
+
+    // THE CHANNEL THE EDITOR'S PART SELECTOR ASKED FOR, not a hardcoded 1.
+    //
+    // The keys used to go out on channel 1 always, which under the default map is part 1 -- so
+    // putting a patch on part 7 and pressing a key played part 1's patch instead, and the feature
+    // was unusable from the plugin's own window. Routing them through the selected part's channel
+    // means the on-screen keys behave exactly like a controller on that channel, stacking
+    // included. Still drained when the channel is Off, so the queue cannot fill behind a part
+    // that is not listening.
+    const int channel = keyboardChannel.load(std::memory_order_relaxed);
+    if (channel < 1 || channel > 16) return;
+    const auto channelBits = static_cast<std::uint8_t>(channel - 1);
+
     const auto emit = [&](int start, int size) {
         for (int i = 0; i < size; ++i) {
             const KeyEvent& e = keyQueue[static_cast<std::size_t>(start + i)];
-            // Channel 1, matching what the front panel would send. `addEvent` copies three bytes
-            // into storage the buffer already owns, so there is no allocation here for any block
-            // the host has already sized -- and the queue is bounded, so the count is too.
-            buffer.addEvent(juce::MidiMessage(e.status, e.note, e.velocity), 0);
+            // `addEvent` copies three bytes into storage the buffer already owns, so there is no
+            // allocation here for any block the host has already sized -- and the queue is
+            // bounded, so the count is too.
+            const auto status = static_cast<std::uint8_t>((e.status & 0xF0u) | channelBits);
+            buffer.addEvent(juce::MidiMessage(status, e.note, e.velocity), 0);
         }
     };
     emit(scope.startIndex1, scope.blockSize1);
