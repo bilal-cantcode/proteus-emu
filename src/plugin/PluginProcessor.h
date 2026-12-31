@@ -425,6 +425,9 @@ public:
     /// Message thread. Turning it off releases anything the arp is holding on the next block.
     void setArpEnabled(bool shouldBeOn) noexcept;
 
+    /// Recomputes `arpEnabled` from the player's switch and the patch's claim.
+    void refreshArpEnabled() noexcept;
+
     /// Writes the chosen preset's own layer values into the editor's parameters, so the knobs
     /// show the patch instead of a set of defaults that has nothing to do with it. Message
     /// thread, called from `setPartPreset`. Part 0 only: `kDeepEditParts` is 1, so only part 0
@@ -489,7 +492,21 @@ private:
 
     proteus::ArpPlayer arpPlayer;
     EngineArpSink      arpSink;
-    std::atomic<bool>  arpEnabled{ false };
+    /// THE ARP IS ON FOR ONE OF TWO REASONS AND THEY DO NOT BEHAVE THE SAME.
+    ///
+    /// `arpEnabledByPlayer` is the ARP button: the player's own choice, and nothing but another
+    /// press takes it away. `arpEnabledByPreset` is a patch arriving with its own enabled
+    /// arpeggiator, and it belongs to that patch -- it is cleared on every preset change before
+    /// the new patch gets to set it.
+    ///
+    /// Collapsing the two into one flag is what made the preset sweep clip 847 presets instead
+    /// of 27: the first `arp:` patch in a ROM switched the arp on and NOTHING switched it off
+    /// again, so every patch browsed after it was heard, and measured, with an arpeggiator
+    /// playing over the top. Measured in Mo'Phatt: zero clipping before index 48, which is
+    /// `arp:SupermanSaw`, and twenty-two from there on.
+    std::atomic<bool>  arpEnabledByPlayer{ false };
+    std::atomic<bool>  arpEnabledByPreset{ false };
+    std::atomic<bool>  arpEnabled{ false };   ///< the OR of the two, what processBlock reads
     bool arpWasEnabled{ false };
 
     juce::AbstractFifo keyFifo{ kKeyQueueCapacity };

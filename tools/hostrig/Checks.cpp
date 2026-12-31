@@ -1209,6 +1209,11 @@ void checkMacros(Report& report, const Options& opt)
                   " Incoming MIDI CC reaches them too: " + ccDetail);
 }
 
+namespace {
+/// True when the patch now selected carries its own enabled arpeggiator.
+bool claimsArp(proteus::ui::ProteusEmuProcessor& proc) { return proc.getStockArp().found; }
+}  // namespace
+
 void checkArpEnableFollowsPreset(Report& report, const Options& opt)
 {
     // `ProteusEmuProcessor::arpEnabled` is a plain atomic, not an APVTS parameter, and
@@ -1268,6 +1273,29 @@ void checkArpEnableFollowsPreset(Report& report, const Options& opt)
         proc.setArpEnabled(true);
         proc.setPartPreset(0, i);
         if (!proc.isArpEnabled()) { ++flippedOff; if (firstOff < 0) firstOff = i; }
+    }
+
+    // AND A PATCH'S ARP MUST NOT OUTLIVE THE PATCH. The first version of this fix let a patch
+    // turn the arp on and nothing turn it off, so browsing past one `arp:` patch left its
+    // arpeggiator playing over every patch after it -- the preset sweep went from 27 clipping
+    // presets to 847 and its loudest from 1.46 to 150.5. `arpEnabledByPreset` is now dropped on
+    // every preset change, before the new patch reads its own.
+    {
+        proc.setArpEnabled(false);
+        int stuck = 0, after = 0;
+        for (int i = 0; i < static_cast<int>(presets); ++i) {
+            if (!proc.setPartPreset(0, i)) continue;
+            const bool on = proc.isArpEnabled();
+            if (after > 0 && on && !claimsArp(proc)) ++stuck;
+            if (on) ++after;
+        }
+        if (stuck > 0) {
+            report.fail("arp-enable-follows-preset",
+                        std::to_string(stuck) + " patches were left with the arpeggiator running"
+                        " that they never asked for, because an earlier patch switched it on and"
+                        " nothing switched it off");
+            return;
+        }
     }
 
     // A PATCH MUST NEVER TAKE THE ARP AWAY FROM THE PLAYER. 436 of Xtreme Lead-1's 512 used to.

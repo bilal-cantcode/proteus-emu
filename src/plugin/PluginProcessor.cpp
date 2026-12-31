@@ -1364,6 +1364,13 @@ bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
 void ProteusEmuProcessor::applyPresetArp(int presetIndex)
 {
     stockArp = StockArp{};
+
+    // A PATCH'S CLAIM ON THE ARP LASTS EXACTLY AS LONG AS THE PATCH. Dropped here, before the new
+    // one is read, so browsing past an `arp:` patch does not leave its arpeggiator playing over
+    // everything after it. The player's own switch is untouched.
+    arpEnabledByPreset.store(false, std::memory_order_relaxed);
+    refreshArpEnabled();
+
     if (liveBank == nullptr) return;
     const auto& presets = liveBank->presets();
     if (presetIndex < 0 || presetIndex >= static_cast<int>(presets.size())) return;
@@ -1409,7 +1416,10 @@ void ProteusEmuProcessor::applyPresetArp(int presetIndex)
     // arpeggiator still turns it on, which is the other half of the same brief -- "a patch from
     // arp category should play its original riff/arp when played" -- and a patch that does not
     // simply leaves the player's choice where they put it.
-    if (stock->settings.enabled) setArpEnabled(true);
+    if (stock->settings.enabled) {
+        arpEnabledByPreset.store(true, std::memory_order_relaxed);
+        refreshArpEnabled();
+    }
 }
 
 void ProteusEmuProcessor::writeArpSettingsToParameters(const PresetArpSettings& a)
@@ -1689,7 +1699,18 @@ void ProteusEmuProcessor::EngineArpSink::arpNoteOff(int offset, int note,
 
 void ProteusEmuProcessor::setArpEnabled(bool shouldBeOn) noexcept
 {
-    arpEnabled.store(shouldBeOn, std::memory_order_relaxed);
+    // The ARP button. The player's own choice, so it also clears a patch's claim: switching the
+    // arp off has to switch it off, not leave the current patch's arpeggiator still running.
+    arpEnabledByPlayer.store(shouldBeOn, std::memory_order_relaxed);
+    if (!shouldBeOn) arpEnabledByPreset.store(false, std::memory_order_relaxed);
+    refreshArpEnabled();
+}
+
+void ProteusEmuProcessor::refreshArpEnabled() noexcept
+{
+    arpEnabled.store(arpEnabledByPlayer.load(std::memory_order_relaxed)
+                         || arpEnabledByPreset.load(std::memory_order_relaxed),
+                     std::memory_order_relaxed);
 }
 
 void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcept
