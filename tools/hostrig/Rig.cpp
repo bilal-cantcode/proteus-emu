@@ -261,6 +261,24 @@ void Rig::cc(int controller, int value, int offset)
     pending_.addEvent(juce::MidiMessage::controllerEvent(1, controller, value), offset);
 }
 
+void Rig::noteOnCh(int channel, int note, int velocity, int offset)
+{
+    pending_.addEvent(juce::MidiMessage::noteOn(juce::jlimit(1, 16, channel), note,
+                                                static_cast<std::uint8_t>(velocity)), offset);
+}
+
+void Rig::noteOffCh(int channel, int note, int offset)
+{
+    pending_.addEvent(juce::MidiMessage::noteOff(juce::jlimit(1, 16, channel), note), offset);
+}
+
+void Rig::ccCh(int channel, int controller, int value, int offset)
+{
+    pending_.addEvent(
+        juce::MidiMessage::controllerEvent(juce::jlimit(1, 16, channel), controller, value),
+        offset);
+}
+
 void Rig::chordOn(int lowest, int count, int velocity)
 {
     for (int i = 0; i < count; ++i) noteOn(juce::jlimit(0, 127, lowest + i), velocity);
@@ -269,6 +287,16 @@ void Rig::chordOn(int lowest, int count, int velocity)
 void Rig::chordOff(int lowest, int count)
 {
     for (int i = 0; i < count; ++i) noteOff(juce::jlimit(0, 127, lowest + i));
+}
+
+void Rig::chordOnCh(int channel, int lowest, int count, int velocity)
+{
+    for (int i = 0; i < count; ++i) noteOnCh(channel, juce::jlimit(0, 127, lowest + i), velocity);
+}
+
+void Rig::chordOffCh(int channel, int lowest, int count)
+{
+    for (int i = 0; i < count; ++i) noteOffCh(channel, juce::jlimit(0, 127, lowest + i));
 }
 
 double RenderStats::rms() const noexcept
@@ -338,6 +366,15 @@ bool Rig::setParam(const juce::String& id, float value01)
 {
     if (auto* p = proc_->getState().getParameter(id)) {
         p->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, value01));
+        return true;
+    }
+    return false;
+}
+
+bool Rig::setParamValue(const juce::String& id, float value)
+{
+    if (auto* p = proc_->getState().getParameter(id)) {
+        p->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, p->convertTo0to1(value)));
         return true;
     }
     return false;

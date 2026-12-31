@@ -156,12 +156,27 @@ public:
     void noteOff(int note, int offset = 0);
     void cc(int controller, int value, int offset = 0);
 
+    /// The same, on a named MIDI channel 1..16. A 16-part multitimbral instrument cannot be
+    /// tested at all through a rig that only ever sends on channel 1 -- every check here did,
+    /// which is why nothing noticed that fifteen of the sixteen parts were unreachable from the
+    /// UI and that the per-part input channel was read by nothing.
+    void noteOnCh(int channel, int note, int velocity, int offset = 0);
+    void noteOffCh(int channel, int note, int offset = 0);
+    void ccCh(int channel, int controller, int value, int offset = 0);
+
     /// Holds a chord of `count` notes starting at `lowest`.
     void chordOn(int lowest, int count, int velocity = 100);
     void chordOff(int lowest, int count);
+    void chordOnCh(int channel, int lowest, int count, int velocity = 100);
+    void chordOffCh(int channel, int lowest, int count);
 
     /// Sets a parameter by its frozen id. Returns false if there is no such parameter.
     bool setParam(const juce::String& id, float value01);
+    /// The same, in the parameter's OWN units -- dB, semitones, a choice index -- rather than
+    /// normalised. Several of the per-part controls are skewed or signed (level is -60..+6 dB
+    /// with a skew centre, pan is -64..+63), so computing the 0..1 position by hand at the call
+    /// site is how a check ends up measuring a value nobody asked for.
+    bool setParamValue(const juce::String& id, float value);
     [[nodiscard]] float getParam(const juce::String& id) const;
 
     [[nodiscard]] int activeVoices() const;

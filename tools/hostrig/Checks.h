@@ -74,6 +74,14 @@ void checkPresetParameters(Report&, const Options&);
 /// Every preset in every ROM, played: silent, clipping, non-finite or stuck.
 void checkPresetSweep(Report&, const Options&);
 
+/// ADR 0004: does a note on MIDI channel N reach part N, does Off mean Off, do two parts share a
+/// channel, and do that part's mute, solo, level and pan change what comes out? Every other check
+/// in this file sends on channel 1 and measures part 1, so none of them can see the other fifteen.
+void checkMultitimbralParts(Report&, const Options&);
+/// The half of that which needs real preset data: two different patches on two different parts
+/// sounding different. PENDING on the synthetic fixture, which has one patch sixteen times over.
+void checkMultitimbralPresets(Report&, const Options&);
+
 /// §2 / §5 "Worst case is the budget, not average."
 void checkWorstCaseCpu(Report&, const Options&);
 
