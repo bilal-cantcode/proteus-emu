@@ -255,7 +255,14 @@ private:
 public:
     /// Points this group at the engine's macro offsets, one per `ModDest`. Not copied: the array
     /// outlives the group and is rewritten once a block on the audio thread.
-    void setMacroOffsets(const float* perDest) noexcept { macroOffsets_ = perDest; }
+    /// PER LANE, because a voice group is a SIMD batch of four voices and its lanes can belong to
+    /// four different parts (ADR 0004's shared pool). A single pointer for the whole group would
+    /// make the macro knobs reach a part they were never aimed at. Set where `setLanePanTrim` is,
+    /// from the part the note was played on. nullptr means "no macro offsets", not zero offsets.
+    void setLaneMacroOffsets(int lane, const float* perDest) noexcept
+    {
+        macroOffsets_[lane] = perDest;
+    }
 
 private:
     /// Applies one lane's note-on-latched destinations while the voice is being started.
@@ -330,7 +337,7 @@ private:
     /// `updateModulation`, which is why a macro reaches EVERY layer of the patch at once and
     /// costs no patch-cord slot: a preset using all 24 of its cords still answers the knobs.
     /// Null until the engine sets it, and a null pointer simply means no macro contribution.
-    const float* macroOffsets_ = nullptr;
+    const float* macroOffsets_[Lanes]{};
 
     // The unmodulated values a lane started from. Modulation is an offset from these, recomputed
     // every block, so a cord that returns to zero returns the voice exactly to the preset.

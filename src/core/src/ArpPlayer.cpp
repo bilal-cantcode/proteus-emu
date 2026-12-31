@@ -167,6 +167,7 @@ void ArpPlayer::setSettings(const ArpSettings& s) noexcept
     sTempo_.store(clampFloat(s.internalTempo, 20.0f, 300.0f), std::memory_order_relaxed);
     sGate_.store(clampFloat(s.gatePercent, kArpGateMin, kArpGateMax), std::memory_order_relaxed);
     sSwing_.store(clampFloat(s.swingPercent, 50.0f, 75.0f), std::memory_order_relaxed);
+    sModernMode_.store(s.modernMode, std::memory_order_relaxed);
 }
 
 ArpSettings ArpPlayer::settings() const noexcept
@@ -184,6 +185,7 @@ ArpSettings ArpPlayer::settings() const noexcept
     s.internalTempo = sTempo_.load(std::memory_order_relaxed);
     s.gatePercent   = sGate_.load(std::memory_order_relaxed);
     s.swingPercent  = sSwing_.load(std::memory_order_relaxed);
+    s.modernMode    = sModernMode_.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -405,11 +407,30 @@ ArpPlayer::Grid ArpPlayer::makeGrid(const ArpSettings& s) const noexcept
         // (`kArpPatternReferenceTicks`) as the identity so an untouched control plays the phrase
         // with the lengths E-MU wrote. Only the scale changes: the rests, ties and mixed step
         // lengths that make up the riff keep their proportions exactly.
-        g.patternTicks = arpResolutionTicks(s.resolution);
+        // Classic reproduces the hardware exactly: Resolution is inert here and the reference
+        // is the identity, so the riff plays with the lengths E-MU wrote whatever the control
+        // says. Modern is where this plugin deliberately differs. ADR 0006.
+        g.patternTicks = s.modernMode ? arpResolutionTicks(s.resolution)
+                                      : kArpPatternReferenceTicks;
         g.cycleTicks   = active_ != nullptr
             ? static_cast<std::int32_t>(std::max<std::int64_t>(
                   1, arpScalePatternTicks(active_->arp.totalTicks, g.patternTicks)))
             : 0;
+
+        // SWING KEYS TO THE PATTERN'S OWN GRID, NOT TO THE MASTER RESOLUTION -- in both modes.
+        // This is a defect fix rather than a deviation: neither manual says the hardware swung
+        // against an unrelated grid, and doing so is what made swing unrecognisable on a riff
+        // finer than the Resolution setting (alternate PAIRS of notes delayed instead of
+        // alternate notes). See the comment on `FlatArp::gridTicks`. Scaled by `patternTicks`
+        // so that in Modern the swing cell stretches with the riff it is swinging; in Classic
+        // that scaling is the identity. Falls back to Resolution if the pattern has no grid to
+        // speak of, so a degenerate pattern still swings rather than silently stopping.
+        if (active_ != nullptr && active_->arp.gridTicks > 0) {
+            const std::int64_t scaled =
+                arpScalePatternTicks(active_->arp.gridTicks, g.patternTicks);
+            if (scaled > 0)
+                g.swingGrid = static_cast<std::int32_t>(scaled);
+        }
     } else {
         g.stepTicks  = arpResolutionTicks(s.resolution);
         g.seqLength  = poolCount_;

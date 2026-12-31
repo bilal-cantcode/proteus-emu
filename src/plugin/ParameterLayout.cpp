@@ -159,6 +159,7 @@ juce::StringArray choicesFor(const p::Spec& spec)
 {
     if (sectionIs(spec, "filter", "type")) return filterTypeChoices();
     if (sectionIs(spec, "engine", "midi_mode")) return fromTable(p::kMidiModes, p::kNumMidiModes);
+    if (sectionIs(spec, "engine", "mode")) return fromTable(p::kEngineModes, p::kNumEngineModes);
     if (sectionIs(spec, "engine", "velocity_curve"))
         return fromTable(p::kVelocityCurves, p::kNumVelocityCurves);
     if (sectionIs(spec, "arp", "mode")) return fromTable(p::kArpModes, p::kNumArpModes);

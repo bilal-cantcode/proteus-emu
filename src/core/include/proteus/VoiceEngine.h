@@ -157,6 +157,11 @@ public:
     /// both ways from the middle. Out-of-range values are clamped, never wrapped.
     void setMacro(int index, float value0to127) noexcept;
 
+    /// Which part the macro knobs reach: a part index, or -1 for all of them. ADR 0006 -- Classic
+    /// passes the selected part, Modern passes -1. Recomputes the offsets, so it is safe to call
+    /// every block with an unchanged value.
+    void setMacroScope(int part) noexcept;
+
     /// Every macro back to neutral. Called when a macro should stop contributing at all.
     void clearMacros() noexcept;
 
@@ -358,11 +363,25 @@ private:
 
     VoiceGroup<kLanes> groups_[kNumGroups]{};
 
-    /// One offset per modulation destination, the summed contribution of every macro routed
-    /// there. Written on the audio thread once a block and read by the groups through a pointer,
-    /// so there is no copy and no allocation anywhere on this path.
-    float macroOffsets_[kNumModDests]{};
+    /// One offset per modulation destination PER PART: the summed contribution of every macro
+    /// routed there, for the parts the macros are currently aimed at. A voice is pointed at its
+    /// own part's row when the note starts, so the knobs cost the audio thread nothing beyond
+    /// the load they already did -- no branch per lane, no per-voice scope test.
+    ///
+    /// ADR 0006. Classic aims the knobs at ONE part, as the hardware does: "The Quick Edit knobs
+    /// are only active on the Basic Channel" (XL-7 manual). Modern aims them at every part, which
+    /// the hardware cannot do because its knobs work by sending a controller on one channel.
+    /// Scope lives entirely in which rows get written -- every row that is not aimed at stays
+    /// zero -- so nothing downstream of here knows the mode exists.
+    /// Rebuilds every row from `macroValue_` and the current scope. Called whenever a knob or the
+    /// scope moves; cheap enough to call unconditionally rather than guard with a dirty flag.
+    void recomputeMacroOffsets() noexcept;
+
+    float macroOffsets_[kNumParts][kNumModDests]{};
     float macroValue_[kNumMacros]{};
+    /// The part the knobs reach, or -1 for every part. Defaults to part 0, which is the only
+    /// part a session without an editor can be playing on its own.
+    int   macroScopePart_ = 0;
 
     std::uint8_t  note_[kMaxVoices]{};
     std::uint8_t  part_[kMaxVoices]{};      ///< which part owns the voice in this slot

@@ -242,6 +242,13 @@ inline constexpr std::size_t kNumOutputBuses = sizeof(kOutputBuses) / sizeof(kOu
 inline constexpr const char* kMidiModes[] = { "Omni", "Single", "Multi" };
 inline constexpr std::size_t kNumMidiModes = sizeof(kMidiModes) / sizeof(kMidiModes[0]);
 
+/// Classic reproduces the hardware. Modern allows this plugin's documented deviations from it.
+/// ADR 0006 lists every behaviour the switch governs; nothing may deviate outside that list.
+/// Classic is index 0 so that it is the default for a fresh instance AND for any session saved
+/// before this parameter existed, which is the migration (see `setStateInformation`).
+inline constexpr const char* kEngineModes[] = { "Classic", "Modern" };
+inline constexpr std::size_t kNumEngineModes = sizeof(kEngineModes) / sizeof(kEngineModes[0]);
+
 inline constexpr const char* kVelocityCurves[] = { "Linear", "Soft", "Hard", "Compress", "Expand" };
 inline constexpr std::size_t kNumVelocityCurves = sizeof(kVelocityCurves) / sizeof(kVelocityCurves[0]);
 
@@ -267,6 +274,10 @@ inline constexpr Spec kGlobalSpecs[] = {
     { "engine", "voice_limit",    "Voice Limit",    Scope::Global, Type::Int,    16.0f,  64.0f,  32.0f, kLinear, Unit::None,  Latch::Block,  "Engine", "Bounded pool. Lowering it steals voices; it never glitches." },
     { "engine", "midi_mode",      "MIDI Mode",      Scope::Global, Type::Choice,  0.0f,   2.0f,   0.0f, kLinear, Unit::Index, Latch::Block,  "Engine", "kMidiModes" },
     { "engine", "velocity_curve", "Velocity Curve", Scope::Global, Type::Choice,  0.0f,   4.0f,   0.0f, kLinear, Unit::Index, Latch::NoteOn, "Engine", "kVelocityCurves" },
+    // Added after the contract was frozen, under CLAUDE.md rule 4: see docs/adr/0006. Appended
+    // at the END of this array deliberately — the ids are what rule 4 freezes, but a host stores
+    // automation against parameter ORDER, so a new parameter goes last and shifts nothing.
+    { "engine", "mode",           "Mode",           Scope::Global, Type::Choice,  0.0f,   1.0f,   0.0f, kLinear, Unit::Index, Latch::Block,  "Engine", "kEngineModes" },
 };
 inline constexpr std::size_t kNumGlobalSpecs = sizeof(kGlobalSpecs) / sizeof(kGlobalSpecs[0]);
 
@@ -558,7 +569,7 @@ inline constexpr int kMacroDefaultCc[kNumMacros] = { 21, 22, 23, 24, 25, 26 };
 /// Plugin state schema version, written into `getStateInformation`. Bump on any schema change;
 /// `setStateInformation` must keep loading every older value (docs/11-live-performance.md: a
 /// session that will not reload is a set that does not happen).
-inline constexpr int kStateVersion = 2;
+inline constexpr int kStateVersion = 3;
 
 /// State schema history, so a migration can be written against something other than memory.
 ///   1  the original frozen contract (PR #2).
@@ -570,6 +581,13 @@ inline constexpr int kStateVersion = 2;
 ///      load; see `migrateEnvRateFromV1`, `migrateCordAmountFromV1`, `migrateModSourceFromV1`
 ///      and `migrateModDestFromV1`.
 inline constexpr int kStateVersionEnvRateFloat = 2;
+
+/// Version 3 added `global_engine_mode` (ADR 0006). A session written before it must come back as
+/// CLASSIC, and it is not enough to rely on the parameter's default: `replaceState` leaves a
+/// parameter absent from the incoming tree at whatever it currently holds, so an old session
+/// loaded while the player has Modern selected would keep Modern and silently re-time its arps.
+/// `setStateInformation` therefore writes Classic into the tree explicitly below this version.
+inline constexpr int kStateVersionEngineMode = 3;
 
 /// The envelope-rate display convention: the integer the hardware's front panel shows for a
 /// normalised stage rate. The panel shows 0..127, the record stores twice that resolution, and

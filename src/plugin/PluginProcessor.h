@@ -176,6 +176,10 @@ private:
         /// `rt_knob1..6_cc`. Which incoming CC drives each macro; 0 means unassigned.
         std::atomic<float>* macroCc[proteus::VoiceEngine::kNumMacros]{};
         std::atomic<float>* voiceLimit{ nullptr };
+        /// Classic (0) or Modern (1); see ADR 0006. Read on the message thread when the arp
+        /// settings are assembled and when macro scope is latched, never dereferenced raw on the
+        /// audio thread without the usual null check.
+        std::atomic<float>* engineMode{ nullptr };
         std::atomic<float>* volAttack{ nullptr };
         std::atomic<float>* volHold{ nullptr };
         std::atomic<float>* volDecay{ nullptr };
@@ -439,6 +443,24 @@ public:
         return keyboardChannel.load(std::memory_order_relaxed);
     }
 
+    /// Which part the macro knobs are aimed at in Classic mode -- the editor's selected part,
+    /// the hardware's "Basic Channel". The editor sets it; a session with no window open keeps
+    /// part 0, which is the only part such a session can be playing on its own. In Modern mode
+    /// this is ignored and the knobs reach every part. ADR 0006.
+    /// True when the player has chosen Modern. ADR 0006. Reads the parameter directly, so it is
+    /// safe on either thread, and a missing parameter reads as Classic -- a build or a test that
+    /// never created it behaves like the hardware rather than like our deviation.
+    [[nodiscard]] bool isModernMode() const noexcept {
+        if (engineParams.engineMode == nullptr) return false;
+        return engineParams.engineMode->load(std::memory_order_relaxed) >= 0.5f;
+    }
+
+    void setMacroScopePart(int part0Based) noexcept {
+        macroScopePart.store(static_cast<std::uint8_t>(
+                                 juce::jlimit(0, proteus::VoiceEngine::kNumParts - 1, part0Based)),
+                             std::memory_order_relaxed);
+    }
+
     // --- the arpeggiator -----------------------------------------------------------------------
     //
     // `proteus::ArpPlayer` has been built, tested and decoded for a while, and until now it
@@ -546,6 +568,9 @@ private:
     /// gone and which is part 1 under the default channel map.
     std::atomic<std::uint8_t> keyboardChannel{ 1 };
 
+    /// See `setMacroScopePart`. Part 0 by default.
+    std::atomic<std::uint8_t> macroScopePart{ 0 };
+
     /// Per-part preset selections restored from a saved session and not yet applied, because the
     /// bank they index into is still loading. -1 is "nothing waiting".
     ///
@@ -574,6 +599,8 @@ private:
     /// comment on the definition for what moved and why loading it raw would be worse than
     /// failing.
     static void migrateStateToV2(juce::ValueTree& params);
+    /// ADR 0006: force Classic into a tree written before the mode parameter existed.
+    static void migrateStateToClassicMode(juce::ValueTree& params);
     /// Master volume as a linear gain. Reads one atomic; safe from any thread.
     [[nodiscard]] float currentMasterGain() const noexcept;
     /// The voice-limit parameter, for the UI readout. Reads one atomic; safe from any thread.

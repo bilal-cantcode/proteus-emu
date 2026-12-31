@@ -187,6 +187,12 @@ struct ArpSettings {
     float       internalTempo = 120.0f; // used when clock == Internal, or the host gives no bpm
     float       gatePercent   = 50.0f;  // 1..200
     float       swingPercent  = 50.0f;  // 50..75
+    /// Classic (false, the default) reproduces the hardware; Modern (true) allows this plugin's
+    /// documented deviations. ADR 0006. Default false so a core test, and a session saved before
+    /// the mode existed, both behave like the hardware unless something deliberately says
+    /// otherwise. The only thing it currently governs here is whether Resolution re-times a
+    /// pattern (DEVIATION 2); the swing grid fix applies in both modes.
+    bool        modernMode    = false;
 };
 
 // What the host knows about the transport. Filled from `juce::AudioPlayHead::PositionInfo` by the
@@ -373,6 +379,11 @@ private:
     std::atomic<float>        sTempo_{120.0f};
     std::atomic<float>        sGate_{50.0f};
     std::atomic<float>        sSwing_{50.0f};
+    /// Classic by default. Every setting is held as its OWN atomic rather than as a struct, so a
+    /// field added to `ArpSettings` without a matching atomic here is silently dropped on the way
+    /// through `setSettings` — which is exactly what happened when this one was first added, and
+    /// what the Resolution tests caught. If you add a field up there, add its atomic down here.
+    std::atomic<bool>         sModernMode_{false};
 
     // --- audio thread state --------------------------------------------------------------------
     double       sampleRate_   = 48000.0;

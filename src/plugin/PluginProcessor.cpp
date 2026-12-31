@@ -148,6 +148,7 @@ ProteusEmuProcessor::ProteusEmuProcessor()
         macroCcInbox[m].store(-1.0f, std::memory_order_relaxed);
     }
     engineParams.voiceLimit      = raw(scopeParamId(params::Scope::Global, "engine", "voice_limit"));
+    engineParams.engineMode      = raw(scopeParamId(params::Scope::Global, "engine", "mode"));
     engineParams.volAttack       = raw(layerParamId(1, 1, "volenv", "attack"));
     engineParams.volHold         = raw(layerParamId(1, 1, "volenv", "hold"));
     engineParams.volDecay        = raw(layerParamId(1, 1, "volenv", "decay"));
@@ -396,6 +397,15 @@ void ProteusEmuProcessor::latchParameters() noexcept
     // state that can go stale -- the same reasoning as the part mixer below. Because they land in
     // the modulation matrix's per-block update, turning one moves a note that is already
     // sounding, which is what a macro has to do to be worth having.
+    // WHERE THE KNOBS POINT, before what they are set to -- a scope change rewrites every row, so
+    // it has to land before this block's values or the knobs would reach the old part for a block.
+    // ADR 0006: Classic aims them at the selected part, as the XL-7 does ("The Quick Edit knobs
+    // are only active on the Basic Channel"); Modern aims them at all sixteen, which the hardware
+    // cannot do at all because its knobs work by sending a controller on one channel.
+    engine.setMacroScope(isModernMode() ? -1
+                                        : static_cast<int>(macroScopePart.load(
+                                              std::memory_order_relaxed)));
+
     for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m)
         engine.setMacro(m, engineParams.macro[m] != nullptr
                                ? engineParams.macro[m]->load(std::memory_order_relaxed)
@@ -1253,6 +1263,28 @@ void ProteusEmuProcessor::loaderThreadMain()
 //
 // Walks the APVTS tree in place, matching on the id suffix. An id this does not recognise is left
 // exactly as it is: an unknown field must never abort a load (docs/11).
+void ProteusEmuProcessor::migrateStateToClassicMode(juce::ValueTree& params)
+{
+    // ADR 0006's migration. A session saved before the mode existed was played on a build that
+    // only did the hardware's thing, so it reloads as Classic -- explicitly, because a parameter
+    // missing from the incoming tree keeps whatever it currently holds, and the player may have
+    // Modern selected from the session they just closed.
+    const juce::String id = scopeParamId(proteus::params::Scope::Global, "engine", "mode");
+    for (int i = 0; i < params.getNumChildren(); ++i) {
+        juce::ValueTree node = params.getChild(i);
+        if (node.hasProperty("id") && node.getProperty("id").toString() == id) {
+            node.setProperty("value", 0.0f, nullptr);   // Classic
+            return;
+        }
+    }
+    // Not in the tree at all, which is the usual case for a genuinely old session: add it, so
+    // `replaceState` carries Classic in rather than leaving the live value untouched.
+    juce::ValueTree node{ "PARAM" };
+    node.setProperty("id", id, nullptr);
+    node.setProperty("value", 0.0f, nullptr);
+    params.addChild(node, -1, nullptr);
+}
+
 void ProteusEmuProcessor::migrateStateToV2(juce::ValueTree& params)
 {
     namespace pid = proteus::params;
@@ -1341,6 +1373,7 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
 
     if (auto params = root.getChildWithName("params"); params.isValid()) {
         if (version < proteus::params::kStateVersionEnvRateFloat) migrateStateToV2(params);
+        if (version < proteus::params::kStateVersionEngineMode) migrateStateToClassicMode(params);
         apvts.replaceState(params);
     }
 
@@ -1875,6 +1908,9 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
     settings.resolution    = juce::jlimit(0, 18, juce::roundToInt(f(arpParams.resolution, 6.0f)));
     settings.gatePercent   = f(arpParams.gate, 50.0f);
     settings.swingPercent  = f(arpParams.swing, 50.0f);
+    // ADR 0006. Classic is 0 and is also what a null pointer reads as, so a build or a test that
+    // never created this parameter behaves like the hardware rather than like our deviation.
+    settings.modernMode    = isModernMode();
     settings.hold          = f(arpParams.hold, 0.0f) > 0.5f;
     settings.internalTempo = f(arpParams.tempo, 120.0f);
     settings.midiChannel   = juce::jlimit(0, 16, juce::roundToInt(f(arpParams.midiChannel, 1.0f)));

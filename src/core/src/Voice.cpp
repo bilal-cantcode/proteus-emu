@@ -647,9 +647,9 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
     // `mod_.value` directly, so a macro lands on every layer of the patch at once and does not
     // have to find a free patch cord to do it. A preset with all 24 cords patched still answers
     // the knobs, which is the whole point of a macro being a macro.
-    const float* macro = macroOffsets_;
     const auto modv = [&](int lane, ModDest dest) noexcept {
         const float m = mod_.value(lane, dest);
+        const float* macro = macroOffsets_[lane];
         return macro != nullptr ? m + macro[static_cast<std::size_t>(dest)] : m;
     };
 

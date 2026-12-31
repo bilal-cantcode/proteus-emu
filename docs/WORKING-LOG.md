@@ -1110,7 +1110,7 @@ this would have shipped. The lesson is narrow and worth keeping: **a change that
 plays must be re-measured by the sweep, not only by the check that covers the thing changed.** I
 measured the arp and never re-measured the levels.
 
-### N.7 One key plays a drum and a synth: root cause found, NOT shipped
+### N.7 One key plays a drum and a synth: root cause found, and the key half SHIPPED (see O.3)
 
 The report was "I hit a key and it plays a drum and synth together", and `d69a681` had already
 recorded the shape of it. Today it was measured properly.
@@ -1167,3 +1167,117 @@ content. Not profiled; that is the next step if this matters.
 * N.7's velocity question.
 * ADR 0005's three questions: per-part input channel, macro scope once parts differ, and whether a
   stacked part runs its own arp.
+
+
+## O. The evening of 2026-12-31: three agents in parallel, and a mode switch
+
+The owner asked for everything working in two hours, with three agents. Three ran at once, each in
+its own worktree on its own branch, split so no two touched the same files. All three merged with
+one conflict -- `tools/hostrig/main.cpp`, where two of them had registered new checks in the same
+list, and both sides were keeping.
+
+### O.1 Sixteen parts a player can actually reach
+
+`feat/multitimbral-parts`. The engine was already 16-part and already routed MIDI channel 1-16 to
+part 0-15; what was missing was everything a player touches. The part selector listed all sixteen
+and disabled fifteen of them, and every caller of `setPartPreset` passed part 0.
+
+**I briefed this one wrong.** I said nothing read the per-part mixer parameters. `b46dd40` had
+already wired level, pan, mute, solo, transpose, key/velocity range, bus and sends into
+`PartState` two days earlier. What genuinely had no reader was `setup/channel`: `handleMidi` did
+`part = data[0] & 0x0F` unconditionally, so the MIDI Channel parameter did nothing at all. The
+agent read the tree rather than the brief, found that, and built a channel-to-parts bitmask
+instead -- which also made two parts on one channel work, so one key plays both.
+
+**A real bug the new check caught:** `part1_mix_level` was being applied TWICE -- summed into
+`currentMasterGain()` (a leftover from when nothing read `PartState`) and again as the engine's
+note-on gain. Part 1's fader moved in double dB (-12 dB came out at 0.063, which is 0.251 squared)
+and it attenuated the whole output, so pulling part 1 down pulled parts 2-16 down with it. Nobody
+could see it before, because nothing could play on part 2 to reveal it.
+
+### O.2 Resolution re-times a preset's riff -- and swing was never broken
+
+`feat/arp-resolution`. The owner reported two things; one of them was a misdiagnosis and finding
+that out was worth more than the fix.
+
+Resolution really was inert: sweeping it across a stored pattern gave bit-identical onsets.
+Scaling the pattern's clock fixed it, with 1/8 the identity so an untouched control plays the
+phrase as authored.
+
+**Swing was live the whole time.** What was wrong is subtler and is the actual complaint: swing
+keyed to the MASTER RESOLUTION grid rather than to the pattern's own step, so on a sixteenth-note
+riff at an eighth-note setting it delayed alternate PAIRS of sixteenths. Audible, and nothing a
+musician would call swing -- which is why it read as "does nothing". Fixed in O.4.
+
+**And one catch that would have made the fix look broken.** A preset's stored Note Value is a
+don't-care field on the hardware precisely BECAUSE Pattern mode ignores it, so the dumps carry
+junk: nineteen of Xtreme Lead-1's forty-seven Pattern-mode arps store a quarter note, and
+`arp:X-light` stores a dotted thirty-second for a phrase written entirely in sixteenths. The
+moment Resolution became live, loading any of them would have re-timed the riff on load --
+X-light at 0.375x, nineteen others at 2x.
+
+### O.3 One layer per key
+
+`feat/layer-key-window`. Shipped the key window from the patch saved the night before; the
+velocity gate is still out, still commented, still naming `epo:Wurly`.
+
+The sweep got BETTER, not merely different: clipping 26 -> 17, loudest peak unchanged at 1.460,
+zero non-finite. Six presets went newly silent and all six are explained -- PX-7 `lnk:Cym1-5` and
+`lnk:Toms 3`, link presets mapped one sample per key over keys 41..81, and none of the sweep's
+seven keys falls inside any of their windows. They are mapped, not broken; before the change every
+one of those layers fired on every key, which is the reported defect itself.
+
+The agent disabled its own fix, confirmed the new check went red on 91 of 93 keys, and restored
+it. That is the standard: a check that cannot fail proves nothing.
+
+### O.4 Classic and Modern (ADR 0006)
+
+Two deviations had arrived the same day -- Resolution re-timing a pattern, and macros reaching
+every part -- and both were shipping unconditionally. The owner's framing settled it: "an
+authentic classic mode and a modern" one.
+
+**The hardware answer on macros, which contradicted what we both assumed.** The XL-7 manual: "The
+Quick Edit knobs are only active on the Basic Channel." The knobs work by SENDING A CONTROLLER ON
+ONE CHANNEL, which each preset's own patch cords interpret, so one knob physically cannot reach
+sixteen parts. The hardware's only all-channel knobs are Multichannel Volume and Pan -- one knob
+per channel, CC#7 and CC#10 -- and there is nothing equivalent for filter or envelope. So E-MU
+split it exactly where you would expect: mixing across all parts, sound-shaping one part at a time.
+
+- `global_engine_mode`, Classic (0, default) or Modern (1). Appended at the end of `kGlobalSpecs`
+  so no recorded automation shifts. `kStateVersion` 3, and the migration WRITES Classic into an
+  old tree rather than relying on the default -- `replaceState` leaves an absent parameter at
+  whatever it currently holds, so an old session opened while Modern was selected would have kept
+  Modern and silently re-timed its arps.
+- Macro offsets became one row PER PART, and a voice is pointed at its own part's row when the
+  note starts, exactly as it is pointed at its part's pan trim. Scope is which rows get written,
+  so the render loop never learns the mode exists.
+- **A cost this introduced and then removed.** The plugin pushes all six knobs every block whether
+  or not they moved, and a row per part made each recompute sixteen times more expensive -- a
+  still hand would have become the most expensive case on the Pi. `setMacro` now returns early
+  when the value is unchanged.
+
+### O.5 Two mistakes of mine, both caught by tests rather than by reading
+
+1. **A field added to `ArpSettings` and silently dropped.** Settings cross into the player as
+   individual atomics, field by field, not as a struct -- so `modernMode` was stored nowhere and
+   read back as its default. The Resolution tests failed loudly and named it. There is now a
+   comment on the atomics saying that adding a field up there means adding an atomic down here.
+2. **The host rig measured Classic and reported the deviation as missing.** Both arp checks failed
+   after the gate landed, because they set Resolution and never set the mode. Correct failures. The
+   checks now assert BOTH sides, and `preset-arp-real` additionally asserts that Classic is
+   bit-identical across a Resolution sweep on a real ROM, with no tolerance -- a tolerance there
+   would concede the emulator's central claim.
+
+### O.6 Still open after today
+
+- **The velocity window.** Unchanged: `epo:Wurly` and five other Vintage Pro patches are three-way
+  velocity splits whose upper layers sit at -96 dB. One measurement settles whether -96 dB is
+  really off or the velocity decode is wrong. Nobody has made it.
+- **Whether a stacked part runs its own arpeggiator** (ADR 0005 section 3, ADR 0006's open list).
+  Two parts on one channel would arpeggiate independently against one key.
+- **A pre-existing swing ordering defect** is now unreachable rather than impossible for patterns
+  finer than 1/32 -- with the grid derived from the pattern, every event tick is a multiple of the
+  swing cell and the largest nudge is half a cell, so order holds by construction on everything the
+  corpus contains.
+- The in-plugin feedback button, dropped from today by the owner's own re-prioritisation.
+- Filter-code mapping via VX: `kKnownNames[256]` is still empty; 9 codes cover 94% of layers.
