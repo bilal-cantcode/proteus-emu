@@ -545,6 +545,24 @@ private:
     /// See `setKeyboardChannel`. 1 by default, which is where the on-screen keys have always
     /// gone and which is part 1 under the default channel map.
     std::atomic<std::uint8_t> keyboardChannel{ 1 };
+
+    /// Per-part preset selections restored from a saved session and not yet applied, because the
+    /// bank they index into is still loading. -1 is "nothing waiting".
+    ///
+    /// WHY IT HAS TO WAIT. The loader publishes ONE preset index to all sixteen parts when a bank
+    /// comes up (see `loaderThreadMain`), so applying a restored selection before the load would
+    /// be overwritten by it and applying it during the load has nothing to index into. The
+    /// message thread fills this, the loader drains it immediately after it publishes, and it is
+    /// consumed once: a later ROM change is a deliberate reset to one preset everywhere, not a
+    /// second chance to restore a session.
+    std::array<std::atomic<int>, proteus::VoiceEngine::kNumParts> pendingPartPreset{};
+    /// Publishes a preset to one part and records it, WITHOUT the part-0 side effects
+    /// (`publishPresetToParameters`, `applyPresetArp`). Restoring a session must not do those:
+    /// the parameters and the pattern have just been loaded from the file and they win.
+    bool publishPartPreset(int part, int presetIndex);
+    /// Applies and clears anything `pendingPartPreset` is holding. Loader/message threads.
+    void applyPendingPartPresets();
+
     /// Which preset each part is pointed at. Message thread only; -1 means "nothing published".
     std::array<int, proteus::VoiceEngine::kNumParts> partPreset{};   ///< filled with -1 in the constructor
     /// Pushes the note-on-latched parameters into the engine. Audio thread ONLY — the engine's

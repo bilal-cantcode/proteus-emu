@@ -65,6 +65,16 @@ constexpr const char* kStateRoot    = "ProteusEmuState";
 constexpr const char* kBanksRootKey = "banksRoot";
 constexpr const char* kPatternKey   = "arpPattern";
 constexpr const char* kVersionKey   = "stateVersion";
+/// Which preset each of the sixteen parts is pointed at, as a comma-separated list of indices
+/// into the loaded bank, -1 for "nothing published".
+///
+/// NOT PARAMETERS, deliberately. A preset selection is an index into whichever bank happens to be
+/// loaded, so as an automatable parameter it would mean a different patch in every ROM and the
+/// host would record nonsense. It travels here, beside the banks folder and the arp pattern,
+/// which are the same kind of thing. A missing property leaves every part where the bank load
+/// put it, so an older session still loads (docs/11: a session that will not reload is a set that
+/// does not happen).
+constexpr const char* kPartPresetsKey = "partPresets";
 
 /// How long the master gain takes to reach a new value. Short enough to feel immediate on a
 /// fader, long enough that a jumped automation value is a ramp rather than an edge.
@@ -175,6 +185,7 @@ ProteusEmuProcessor::ProteusEmuProcessor()
         pp.sendA     = raw(partParamId(n, "mix",   "send"));
         pp.sendB     = raw(partParamId(n, "mix",   "send_b"));
         pp.channel   = raw(partParamId(n, "setup", "channel"));
+        pendingPartPreset[static_cast<std::size_t>(part)].store(-1, std::memory_order_relaxed);
     }
 
     // The channel map, before the first block rather than inside it: `handleMidi` reads it and a
@@ -1204,6 +1215,13 @@ void ProteusEmuProcessor::loaderThreadMain()
         for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
             partPreset[static_cast<std::size_t>(part)] = index;
 
+        // A RELOADED SESSION PUTS ITS OWN PATCHES BACK. The sixteen-everywhere publish above is
+        // what a fresh bank load should do; it is not what reopening a set should do, and until
+        // this line the two were the same thing -- a session saved with a bass on part 2 and a
+        // lead on part 3 reloaded with preset 0 on all sixteen. Drained here, immediately after
+        // the publish it has to beat, and consumed once.
+        applyPendingPartPresets();
+
         juce::String text = exb.getFileNameWithoutExtension() + ", preset " + juce::String(index)
                           + " \"" + juce::String(published->presets()[static_cast<std::size_t>(index)]
                                                      .name)
@@ -1278,6 +1296,15 @@ void ProteusEmuProcessor::getStateInformation(juce::MemoryBlock& destData)
 
     root.setProperty(kBanksRootKey, getBanksRoot().getFullPathName(), nullptr);
 
+    // The sixteen parts' patches. Saved as a list rather than sixteen properties so the shape is
+    // one thing to read and one thing to migrate.
+    {
+        juce::StringArray indices;
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+            indices.add(juce::String(partPreset[static_cast<std::size_t>(part)]));
+        root.setProperty(kPartPresetsKey, indices.joinIntoString(","), nullptr);
+    }
+
     // The pattern is saved as its original 285-byte SysEx record, which `encodeArp` round-trips
     // byte-for-byte across all 4,200 factory files. That is both the smallest and the most
     // durable representation available: if our struct ever changes shape, the bytes still parse.
@@ -1336,6 +1363,24 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
         // A pattern that will not decode leaves the default in place. The set still happens.
     }
 
+    // THE PARTS' PATCHES, PARKED BEFORE THE BANK IS ASKED FOR. The bank below loads on the loader
+    // thread and publishes one preset to all sixteen parts when it lands, so a selection applied
+    // here would be overwritten by it. Parked instead, and drained by the loader the moment after
+    // that publish; if no load follows, it is applied against the live bank a few lines down.
+    bool havePendingPartPresets = false;
+    if (root.hasProperty(kPartPresetsKey)) {
+        const auto list = juce::StringArray::fromTokens(
+            root.getProperty(kPartPresetsKey).toString(), ",", "");
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts && part < list.size(); ++part) {
+            const int index = list[part].trim().getIntValue();
+            if (index < 0) continue;   // never published: leave that part on whatever loads
+            pendingPartPreset[static_cast<std::size_t>(part)].store(index,
+                                                                    std::memory_order_release);
+            havePendingPartPresets = true;
+        }
+    }
+
+    bool bankLoadRequested = false;
     if (root.hasProperty(kBanksRootKey)) {
         const juce::File dir{ root.getProperty(kBanksRootKey).toString() };
         if (dir.isDirectory()) {
@@ -1350,9 +1395,15 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
                 banksRoot = dir;
             } else {
                 setBanksRoot(dir);
+                bankLoadRequested = true;
             }
         }
     }
+
+    // No load on the way -- the environment named the bank, or the session remembered no folder.
+    // Whatever is live now is what those indices were saved against, so apply them here. The
+    // exchange inside makes this safe against the loader reaching them first.
+    if (havePendingPartPresets && !bankLoadRequested) applyPendingPartPresets();
 
     if (onPatternChanged) onPatternChanged();
 }
@@ -1362,7 +1413,7 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
 // Per-part preset selection and mixer
 // ---------------------------------------------------------------------------------------------
 
-bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
+bool ProteusEmuProcessor::publishPartPreset(int part, int presetIndex)
 {
     if (part < 0 || part >= proteus::VoiceEngine::kNumParts) return false;
     if (liveBank == nullptr) return false;
@@ -1372,11 +1423,37 @@ bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
     if (!engine.publishPreset(part, liveBank.get(), static_cast<std::uint16_t>(presetIndex)))
         return false;
     partPreset[static_cast<std::size_t>(part)] = presetIndex;
+    return true;
+}
+
+bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
+{
+    if (!publishPartPreset(part, presetIndex)) return false;
+    // Part 0 alone, because `kDeepEditParts` is 1: it is the only part with layer parameters to
+    // write into, and the arp is one master set rather than sixteen (ADR 0004 decision 3 is still
+    // outstanding). Choosing a patch for part 7 therefore changes that part's sound and leaves
+    // the deep-edit page and the arpeggiator exactly where they were, which is the honest
+    // behaviour -- the alternative is a knob that claims to describe a patch it is not editing.
     if (part == 0) {
         publishPresetToParameters(presetIndex);
         applyPresetArp(presetIndex);
     }
     return true;
+}
+
+void ProteusEmuProcessor::applyPendingPartPresets()
+{
+    // Nothing to apply them against yet. Left parked rather than consumed, because the load that
+    // is still in flight will call this again the moment it has published -- consuming them here
+    // would silently drop the restored session.
+    if (liveBank == nullptr) return;
+
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) {
+        const int wanted =
+            pendingPartPreset[static_cast<std::size_t>(part)].exchange(-1,
+                                                                       std::memory_order_acq_rel);
+        if (wanted >= 0) publishPartPreset(part, wanted);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
