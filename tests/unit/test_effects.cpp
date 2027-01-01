@@ -1,5 +1,6 @@
 // The effects rack. Nothing here compares with the instrument: there is no recording of it.
 // These pin the promises the audio thread needs: bounded, click-free, silent when it should be.
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -239,7 +240,7 @@ TEST_CASE("effects: changing algorithm under a held note does not click", "[effe
     std::printf("[effects] largest sample-to-sample step: settled %.4f, switching %.4f\n",
                 static_cast<double>(steady), static_cast<double>(switching));
     // A 220 Hz sine at 0.25 itself moves 0.0072 per sample.
-    CHECK(switching < 0.04f);
+    CHECK(switching < 0.04f * 1.585f);   // scaled with processor A's +4 dB return
 }
 
 TEST_CASE("effects: tails end in exact silence and the rack goes idle", "[effects]")
@@ -432,4 +433,57 @@ TEST_CASE("effects: early reflections do not swamp the reverb tail", "[effects]"
         INFO("hall " << hall << " early share " << early(hall));
         CHECK(early(hall) < 0.15);
     }
+}
+
+TEST_CASE("effects: levels move at one rate however the host cuts its blocks", "[effects]")
+{
+    // A MIDI event can leave a one-sample block. A level change landing on it used to be a step.
+    const auto biggestStep = [](int firstBlock) {
+        EffectsRack rack;
+        rack.prepare(48000.0, 512);
+        std::vector<float> in(48000, 0.5f), l(48000, 0.0f), r(48000, 0.0f);
+        const auto run = [&](int at, int n) {
+            rack.process(nullptr, nullptr, &in[at], &in[at], nullptr, nullptr, &l[at], &r[at], n);
+        };
+        run(0, 24000);
+        EffectsAdjust a;
+        a.reverbMix = 0.0f;
+        rack.setAdjust(a);
+        run(24000, firstBlock);
+        run(24000 + firstBlock, 24000 - firstBlock);
+        float worst = 0.0f;
+        for (int i = 23990; i < 26000; ++i) worst = std::max(worst, std::fabs(l[i] - l[i - 1]));
+        return worst;
+    };
+    const float whole = biggestStep(512), tiny = biggestStep(1);
+    INFO("largest step: 512-sample block " << whole << ", 1-sample block " << tiny);
+    CHECK(tiny == Catch::Approx(whole).margin(1.0e-6));
+    CHECK(tiny < 0.02f);
+}
+
+TEST_CASE("effects: a gate closes at the same time whatever the send, even on a slow release", "[effects]")
+{
+    const auto closesAfter = [](float send, float releaseSeconds) {
+        EffectsSettings s;
+        s.algorithmA = 28;                      // Gate 2
+        EffectsRack rack;
+        rack.prepare(48000.0, 512);
+        rack.setSettings(s);
+        const int n = 48000 * 4;
+        std::vector<float> in(n), l(n, 0.0f), r(n, 0.0f);
+        for (int i = 0; i < n; ++i) {
+            const float t = static_cast<float>(i) / 48000.0f;
+            in[i] = send * (t < 0.5f ? 1.0f : std::exp(-(t - 0.5f) / releaseSeconds)) * std::sin(1300.0f * t);
+        }
+        rack.process(nullptr, nullptr, in.data(), in.data(), nullptr, nullptr, l.data(), r.data(), n);
+        int last = 0;
+        for (int i = 0; i < n; ++i) if (std::fabs(l[i]) > 1.0e-4f * send) last = i;
+        return static_cast<float>(last) / 48000.0f - 0.5f;
+    };
+    const float cut = closesAfter(1.0f, 0.001f);
+    const float loud = closesAfter(1.0f, 0.15f), quiet = closesAfter(0.02f, 0.15f);
+    INFO("closes " << loud << " s after the key at full send, " << quiet << " s at 2%, " << cut << " s when cut dead");
+    CHECK(loud > cut);
+    CHECK(loud < cut + 0.8f);       // the release itself takes about 0.6 s to fall to a twentieth
+    CHECK(quiet == Catch::Approx(loud).margin(0.05));
 }

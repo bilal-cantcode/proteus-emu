@@ -28,8 +28,21 @@ std::size_t samples(float ms, float sampleRate) noexcept
 
 constexpr float kLineMs[8] = { 29.7f, 37.1f, 41.1f, 43.7f, 53.0f, 59.9f, 67.7f, 73.1f };
 constexpr float kDiffuserMs[2][2] = { { 5.1f, 12.7f }, { 6.3f, 11.3f } };
-// What opens a gate: -80 dB. The input is already scaled by the send, which can be a few percent.
-constexpr float kGateThreshold = 1.0e-4f;
+// What opens a gate: 5% of the recent peak, so it behaves the same at a send of 2% and of 100% and
+// closes on a slow release. The floor keeps noise from opening it once that peak is forgotten.
+constexpr float kGateRatio       = 0.05f;
+constexpr float kGateFloor       = 1.0e-5f;
+constexpr float kGatePeakSeconds = 0.7f;
+// Gain on processor A's return. At the specification's default 10% send the tail sat 24 dB under the
+// dry sound, which is inaudible in a mix; a full send now comes out about level with it. By ear, not
+// from a document.
+constexpr float kReturnA = 1.585f;   // +4 dB
+// Every level moves at one fixed rate however the host cuts its blocks. Ramping over "this block"
+// turned a one-sample block into a step, and a step is a click.
+inline float towards(float value, float target, float step) noexcept
+{
+    return value < target ? std::min(target, value + step) : std::max(target, value - step);
+}
 constexpr float kMaxSize = 2.5f, kMaxPredelayMs = 400.0f, kMaxEchoMs = 2000.0f;
 
 }  // namespace
@@ -72,6 +85,7 @@ void ReverbUnit::reset() noexcept
     echoState_[0] = echoState_[1] = 0.0f;
     tapState_[0] = tapState_[1] = 0.0f;
     gate_ = 0.0f;
+    gatePeak_ = 0.0f;
     gateAge_ = 1u << 30;  // closed until something is played
 }
 
@@ -124,13 +138,11 @@ void ReverbUnit::process(const float* inL, const float* inR, float* outL, float*
     const float open = 1.0f - std::exp(-1.0f / (0.002f * sr_));
     const float close = 1.0f - std::exp(-1.0f / (0.012f * sr_));
 
-    float step[kLines];
-    for (int i = 0; i < kLines; ++i) step[i] = (gainTarget_[i] - gain_[i]) / static_cast<float>(n);
-
-    const float scaleStep = (outputScale_ - scale_) / static_cast<float>(n);
+    const float step = 1.0f / (0.01f * sr_);
+    const float forget = std::exp(-1.0f / (kGatePeakSeconds * sr_));
 
     for (int s = 0; s < n; ++s) {
-        scale_ += scaleStep;
+        scale_ = towards(scale_, outputScale_, step);
         predelay_ += glide * (predelayTarget_ - predelay_);
         pre_[0].push(inL[s]);
         pre_[1].push(inR[s]);
@@ -188,7 +200,7 @@ void ReverbUnit::process(const float* inL, const float* inR, float* outL, float*
             for (int i = 0; i < kLines; ++i) {
                 const float raw = late_[i].read(length_[i]);
                 state_[i] = tiny(raw + damp_ * (state_[i] - raw));
-                gain_[i] += step[i];
+                gain_[i] = towards(gain_[i], gainTarget_[i], step);
                 y[i] = state_[i] * gain_[i];
                 sum += y[i];
             }
@@ -200,7 +212,9 @@ void ReverbUnit::process(const float* inL, const float* inR, float* outL, float*
 
         if (hold > 0.0f) {
             // Open while the sound is there, then for the hold time after it drops away.
-            if (std::max(std::fabs(inL[s]), std::fabs(inR[s])) > kGateThreshold) gateAge_ = 0;
+            const float in = std::max(std::fabs(inL[s]), std::fabs(inR[s]));
+            gatePeak_ = std::max(in, tiny(gatePeak_ * forget));
+            if (in > std::max(kGateFloor, kGateRatio * gatePeak_)) gateAge_ = 0;
             const bool isOpen = static_cast<float>(gateAge_) < hold;
             if (gateAge_ < (1u << 30)) ++gateAge_;
             gate_ = tiny(gate_ + (isOpen ? open : close) * ((isOpen ? 1.0f : 0.0f) - gate_));
@@ -217,7 +231,6 @@ void ReverbUnit::process(const float* inL, const float* inR, float* outL, float*
         outL[s] = safe(wetL);
         outR[s] = safe(wetR);
     }
-    for (int i = 0; i < kLines; ++i) gain_[i] = gainTarget_[i];
 }
 
 // ---------------------------------------------------------------------------------
@@ -673,7 +686,7 @@ void EffectsRack::setTempo(double bpm) noexcept
 void EffectsRack::update() noexcept
 {
     const float mix = std::clamp(adjust_.reverbMix, 0.0f, 100.0f);
-    aGainTarget_ = std::min(1.0f, mix / 18.0f);
+    aGainTarget_ = fx::kReturnA * std::min(1.0f, mix / 18.0f);
     extraTarget_ = std::max(0.0f, mix - 18.0f) / 82.0f;
     bToATarget_ = std::clamp(settings_.bToA, 0, 127) / 127.0f;
     chorusInTarget_ = std::clamp(adjust_.chorusMix, 0.0f, 100.0f) / 100.0f;
@@ -791,10 +804,16 @@ void EffectsRack::process(const float* dryL, const float* dryR, const float* sen
             to[i] = std::isfinite(v) ? std::clamp(v, -8.0f, 8.0f) : 0.0f;
         }
     };
-    // Adds src * gain to dst, ramping the gain from `from` to `to` across the chunk.
-    auto add = [](float* dst, const float* src, float from, float to, int count) {
-        const float step = (to - from) / static_cast<float>(count);
-        for (int i = 0; i < count; ++i) dst[i] += src[i] * (from + step * static_cast<float>(i + 1));
+    // Adds src * gain to dst while the gain moves from `from` towards `to`; answers where it got to.
+    auto add = [this](float* dst, const float* src, float from, float to, int count) {
+        for (int i = 0; i < count; ++i) {
+            from = fx::towards(from, to, fadeStep_);
+            dst[i] += src[i] * from;
+        }
+        return from;
+    };
+    auto advance = [this](float from, float to, int count) {
+        return fx::towards(from, to, fadeStep_ * static_cast<float>(count));
     };
 
     for (int at = 0; at < n; at += kChunk) {
@@ -825,16 +844,16 @@ void EffectsRack::process(const float* dryL, const float* dryR, const float* sen
                 std::fill(in[ch], in[ch] + c, 0.0f);
                 if (gain > 0.0f || target > 0.0f) add(in[ch], dry[ch], gain, target, c);
             }
-            gain = target;
+            gain = advance(gain, target, c);
             if (run(slot, in[0], in[1], wet[0], wet[1], c))
                 for (int ch = 0; ch < 2; ++ch) add(out[ch], wet[ch], 1.0f, 1.0f, c);
         };
         player(chorus_, chorusIn_, chorusInTarget_);
         player(delay_, delayIn_, delayInTarget_);
 
-        aGain_ = aGainTarget_;
-        extra_ = extraTarget_;
-        bToA_ = bToATarget_;
+        aGain_ = advance(aGain_, aGainTarget_, c);
+        extra_ = advance(extra_, extraTarget_, c);
+        bToA_ = advance(bToA_, bToATarget_, c);
     }
 }
 

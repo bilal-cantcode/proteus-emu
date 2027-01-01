@@ -115,7 +115,7 @@ private:
     std::size_t length_[kLines]{}, diffuserLength_[2][kDiffusers]{};
     float gain_[kLines]{}, gainTarget_[kLines]{}, state_[kLines]{};
     float scale_{0}, damp_{0}, predelay_{1}, predelayTarget_{1}, echoL_{1}, echoR_{1};
-    float echoState_[2]{}, tapState_[2]{}, outputScale_{0}, gate_{0};
+    float echoState_[2]{}, tapState_[2]{}, outputScale_{0}, gate_{0}, gatePeak_{0};
     std::size_t gateAge_{0}, window_{0};
 };
 
@@ -206,7 +206,7 @@ private:
     EffectsAdjust adjust_{};
     Slot<fx::ReverbUnit> a_;
     Slot<fx::ModUnit> b_, chorus_, delay_;
-    // Gains, ramped towards their targets over one chunk.
+    // Gains, moved towards their targets at a fixed rate per sample.
     float aGain_{1}, extra_{0}, bToA_{0}, chorusIn_{0}, delayIn_{0};
     float aGainTarget_{1}, extraTarget_{0}, bToATarget_{0}, chorusInTarget_{0}, delayInTarget_{0};
 };
