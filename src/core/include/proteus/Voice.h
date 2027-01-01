@@ -172,6 +172,8 @@ public:
     /// The length of a quarter note, for the settings a preset gives as a note value. Read when a note
     /// starts, so a tempo change reaches the next one.
     void setBeatSeconds(double seconds) noexcept { beatSeconds_ = seconds; }
+    /// Where the song is, in quarter notes. The clock sources are square waves off it.
+    void setBeat(double beats) noexcept { beat_ = beats; }
 
     void setFilterType(int modelIndex) noexcept;   ///< latched at the next note-on
     void setFilterQ01(float q01) noexcept;         ///< latched at the next note-on
@@ -185,6 +187,20 @@ public:
     float filterFreq01() const noexcept { return filterFreq01_; }
     /// The model `lane` latched when it started. 0 == this voice is unfiltered.
     int   laneFilterType(int lane) const noexcept { return laneModel_[lane]; }
+
+    /// The pitch the NEXT note on `lane` glides from, in semitones away from the note itself; 0 for no
+    /// glide. How long that takes is the layer's Glide Rate, moved by any cord into Glide.
+    void setLaneGlideFrom(int lane, float semitones) noexcept { glideFrom_[lane] = semitones; }
+
+    /// Moves a sounding voice to another key without restarting it: a legato note in a solo mode. The
+    /// envelopes, the LFOs and the filter carry on. "Samples start at the loop or the beginning if
+    /// unlooped", except that a looped sample that is still the same one is left where it is, because
+    /// that is the same sound without the click.
+    void legato(int lane, const SampleRef* sample, std::uint8_t rootKey, std::uint8_t note, bool glide) noexcept;
+    /// The key a voice is sounding at right now, part way through a glide or not.
+    [[nodiscard]] float soundingKey(int lane) const noexcept {
+        return static_cast<float>(noteNumber_[lane]) + glideOffset(lane);
+    }
 
     void release(int lane) noexcept;                   ///< key-up
     void fadeOut(int lane, float seconds) noexcept;    ///< voice stealing
@@ -290,8 +306,33 @@ private:
     /// Starts the LFOs, the matrix and the envelopes of a lane whose sample is ready. At note-on,
     /// or later when the layer has a start delay.
     void beginSounding(int lane) noexcept;
+    /// Points a lane at a sample and sets the speed that plays it at `note`. False when there is no
+    /// playable sample, and then the lane is a live, silent voice.
+    bool bindSample(int lane, const SampleRef* sample, std::uint8_t rootKey, std::uint8_t note) noexcept;
+    /// The layer's own transpose and tuning, and the player's Coarse, on top of that speed.
+    void applyLayerTuning(int lane, std::uint8_t rootKey, std::uint8_t note) noexcept;
+    void startGlide(int lane, float fromSemitones) noexcept;
+    [[nodiscard]] float glideOffset(int lane) const noexcept {
+        return glideLength_[lane] > 0
+                   ? glideFrom_[lane] * glideRemaining(static_cast<float>(glideAt_[lane])
+                                                           / static_cast<float>(glideLength_[lane]),
+                                                       program_[lane] != nullptr ? program_[lane]->glideCurve : 0)
+                   : 0.0f;
+    }
+    /// What the lane's cords add to one destination, from the sources as they stand.
+    [[nodiscard]] float cordSum(int lane, ModDest dest) const noexcept;
     /// Applies one lane's note-on-latched destinations while the voice is being started.
     void applyNoteOnModulation(int lane, const LayerProgram& program) noexcept;
+    /// The eight clock divisions onto their sources.
+    void setClockSources(int lane) noexcept;
+    /// The cords that do something at a moment rather than set a value: restart the sample, an envelope
+    /// or an LFO. "Envelopes are triggered on the positive going edge of the clock. LFOs are triggered on
+    /// the negative going edge." The sample goes with the envelopes.
+    void fireTriggers(int lane) noexcept;
+    static constexpr int     kNumTriggers = 5;
+    static constexpr ModDest kTriggers[kNumTriggers] = {
+        ModDest::SampleRetrigger, ModDest::FilEnvTrigger, ModDest::AuxEnvTrigger,
+        ModDest::Lfo1Trigger, ModDest::Lfo2Trigger };
     /// The part's wheels, pedals and switches onto their sources.
     void setControllerSources(int lane) noexcept;
     /// The auxiliary envelope's level onto its three sources, scaled by the page's Amount.
@@ -313,6 +354,7 @@ private:
 
     double sampleRate_  = 48000.0;
     double beatSeconds_ = 0.5;        ///< 120 BPM until somebody says otherwise
+    double beat_        = 0.0;
 
     EnvelopeBank<Lanes> env_{};
 
@@ -373,12 +415,18 @@ private:
     const LayerEdits*       edits_[Lanes]{};
     const PerformanceEdits* allEdits_[Lanes]{};
     EnvShape fallbackEnv_[Lanes]{};      ///< for a layer with no volume envelope of its own
+    bool     usesClock_[Lanes]{}, usesTriggers_[Lanes]{};   ///< some cord does; most voices have none
+    bool     triggerHigh_[kNumTriggers][Lanes]{};
+    float    glideFrom_[Lanes]{};        ///< semitones away from the note, where the glide began
+    int      glideAt_[Lanes]{}, glideLength_[Lanes]{};   ///< samples; a length of 0 is no glide
+    const SampleRef* sample_[Lanes]{};
     int      waitSamples_[Lanes]{};      ///< start delay still to run; the lane is silent until 0
     float    editGain_[Lanes]{};         ///< Level and On/Off as heard now, ramped to where they are set
     bool     cordsEdited_[Lanes]{};      ///< the running cords differ from the preset's
     bool     lfoRateMoved_[2][Lanes]{};  ///< the running rate differs from the preset's
     const PartControllers* controls_[Lanes]{};
-    std::uint32_t rng_ = 0x9E3779B9u;   ///< note-on random sources and noise; never zero
+    static constexpr std::uint32_t kRngSeed = 0x9E3779B9u;
+    std::uint32_t rng_ = kRngSeed;      ///< note-on random sources and noise; never zero
     float nextRandom01() noexcept {
         rng_ ^= rng_ << 13; rng_ ^= rng_ >> 17; rng_ ^= rng_ << 5;
         return static_cast<float>(rng_ >> 8) * (1.0f / 16777216.0f);

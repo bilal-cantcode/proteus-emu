@@ -221,15 +221,6 @@ bool isModSourceLive(ModSource s) noexcept {
         case ModSource::ReleaseVelocity:
         case ModSource::PresetLagOut:
         case ModSource::PresetRampOut:
-        case ModSource::KeyGlide:
-        case ModSource::ClockOctalWhole:
-        case ModSource::ClockQuadWhole:
-        case ModSource::ClockDoubleWhole:
-        case ModSource::ClockWhole:
-        case ModSource::ClockHalf:
-        case ModSource::ClockQuarter:
-        case ModSource::ClockEighth:
-        case ModSource::ClockSixteenth:
         case ModSource::ProcFlipFlop:
             return false;
         default:
@@ -239,15 +230,9 @@ bool isModSourceLive(ModSource s) noexcept {
 
 bool isModDestLive(ModDest d) noexcept {
     switch (d) {
-        case ModDest::Glide:
         case ModDest::ChorusAmount:
         case ModDest::SampleLoop:
-        case ModDest::SampleRetrigger:
         case ModDest::RealtimeCrossfade:
-        case ModDest::FilEnvTrigger:
-        case ModDest::AuxEnvTrigger:
-        case ModDest::Lfo1Trigger:
-        case ModDest::Lfo2Trigger:
         case ModDest::ProcFlipFlop:
             return false;
         default:

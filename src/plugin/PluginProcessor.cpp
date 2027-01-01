@@ -2189,6 +2189,7 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
     // The same tempo for everything a preset times in note values. With no host tempo the internal one.
     engine.setTempo(transport.valid && transport.bpm > 1.0
                         ? transport.bpm : static_cast<double>(f(arpParams.tempo, 120.0f)));
+    if (rolling) engine.setSongPosition(transport.ppqPosition);
 
     // THE PAGE'S OWN SETTINGS. These eleven parameters were bound in the editor and read by
     // nothing: `setSettings` ran once at startup with hardcoded values, so every control on the

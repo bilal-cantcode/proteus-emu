@@ -16,6 +16,11 @@
 //   cpu            worst-case CPU (§2, §5)
 //   keywindow      one key plays one layer of a key map, not every layer at once
 //   arptakeover    a key held when the arp switches on is released, not stranded
+//   library        every preset makes a sound of its own (needs PROTEUS_RIG_BANK)
+//   presetedits    every Synth page control changes its own layer and no other (needs PROTEUS_RIG_BANK)
+//   sustain        the sustain pedal holds, lets go, and strands nothing
+//   glide          a cord into Glide makes the second note slide (needs PROTEUS_RIG_BANK)
+//   fingerprint    a hash of every sampled preset untouched, to compare two builds; not part of `all`
 //   soak           the long run: note storms, preset changes, transport (§4, §5)
 //   ui             nothing blocking the UI thread on IO (§3)
 //   write-fixture  mint a state fixture for the current (or a given) schema version
@@ -46,7 +51,7 @@ namespace {
 int usage()
 {
     std::printf("usage: proteus_hostrig <all|rates|device|state|buses|fuzz|panic|denormals|cpu|"
-                "parts|partpresets|keywindow|arptakeover|presetfilter|library|presetedits|sustain|fingerprint|soak|ui|write-fixture> [options]\n"
+                "parts|partpresets|keywindow|arptakeover|presetfilter|library|presetedits|sustain|glide|fingerprint|soak|ui|write-fixture> [options]\n"
                 "       see the comment at the top of tools/hostrig/main.cpp\n");
     return 2;
 }
@@ -190,6 +195,7 @@ int main(int argc, char** argv)
     if (want("library")) proteus::rig::checkLibrary(report, opt);
     if (want("presetedits")) proteus::rig::checkPresetEdits(report, opt);
     if (want("sustain")) proteus::rig::checkSustain(report, opt);
+    if (want("glide"))   proteus::rig::checkGlide(report, opt);
     if (command == "fingerprint") { ran = true; proteus::rig::checkFingerprint(report, opt); }
     if (want("cpu"))       proteus::rig::checkWorstCaseCpu(report, opt);
     if (want("ui"))        proteus::rig::checkUiNonBlocking(report, opt);

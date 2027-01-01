@@ -68,10 +68,15 @@ void VoiceEngine::reset() noexcept {
         order_[v]  = 0;
         pending_[v] = Pending{};
     }
+    for (int p = 0; p < kNumParts; ++p) {
+        lastKey_[p] = -1;
+        for (std::uint8_t& k : keyDown_[p]) k = 0;
+    }
     // A pedal whose release was never delivered must not outlive a restart.
     for (auto& c : controllers_)
         for (float& f : c.foot) f = 0.0f;
     nextOrder_ = 1;
+    beat_      = 0.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +272,7 @@ void VoiceEngine::startVoice(int voice, const Pending& n) noexcept {
     keyUp_[voice]      = n.keyUp;
     pedalWired_[voice] = n.pedalWired;
     voiceEdits_[voice] = n.edits;
+    layer_[voice]      = n.layer;
     order_[voice]      = nextOrder_++;
     pending_[voice]    = Pending{};
     // Everything a lane has to be pointed at is set BEFORE the note starts, because startModulated()
@@ -277,6 +283,7 @@ void VoiceEngine::startVoice(int voice, const Pending& n) noexcept {
     g.setLanePanTrim(lane, n.panTrim);
     g.setLaneMacroOffsets(lane, macroOffsets_[n.part]);
     g.setLaneContext(lane, n.edits, n.allEdits, &controllers_[n.part]);
+    g.setLaneGlideFrom(lane, n.glideFrom);
     g.startModulated(lane, n.sample, n.rootKey, n.note, n.velocity, n.gain, n.program, n.env);
 }
 
@@ -287,6 +294,73 @@ void VoiceEngine::launchPending() noexcept {
         const Pending p = pending_[v];
         startVoice(v, p);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Solo modes
+// ---------------------------------------------------------------------------
+
+int VoiceEngine::heldSoloKey(int part, const LayerProgram& lp, bool highest, int except) const noexcept {
+    int found = -1;
+    for (int k = 0; k < 128; ++k) {
+        if (keyDown_[part][k] == 0 || k == except) continue;
+        // The layer's window is tested against the key after the PART's transpose, as `noteOn` does.
+        const int key = k + parts_[part].transpose;
+        if (key < lp.keyLow || key > lp.keyHigh) continue;
+        if (found < 0 || highest) found = k;
+    }
+    return found;
+}
+
+void VoiceEngine::soloCut(int part, const LayerProgram* lp) noexcept {
+    for (int v = 0; v < kMaxVoices; ++v) {
+        if (pending_[v].valid && pending_[v].part == part && pending_[v].program == lp) {
+            pending_[v] = Pending{};
+            ++dropped_;
+        }
+        if (part_[v] != part || !group(v).active(laneOf(v)) || group(v).program(laneOf(v)) != lp) continue;
+        keyUp_[v] = false;
+        group(v).fadeOut(laneOf(v), kStealFadeSeconds);
+    }
+}
+
+bool VoiceEngine::soloLegato(int part, const PresetSelection& sel, std::uint32_t layer, int played,
+                             std::uint8_t velocity) noexcept {
+    const Bank& bank = *sel.bank;
+    const LayerProgram* lp = bank.layerProgram(sel.firstLayer + layer);
+    if (lp == nullptr || !lp->valid) return false;
+    const int note    = played + parts_[part].transpose;
+    const int zoneKey = note + lp->transposeSemis;
+    if (note < 0 || note > 127 || zoneKey < 0 || zoneKey > 127) return false;
+    if (velocity < lp->velLow || velocity > lp->velHigh) return false;
+
+    const Bank::Layer& l = bank.layers()[sel.firstLayer + layer];
+    if (l.firstZone + l.zoneCount > bank.zones().size()) return false;
+    const Bank::Zone* zone[kMaxZonesPerNote];
+    int zones = 0;
+    for (std::uint32_t z = 0; z < l.zoneCount && zones < kMaxZonesPerNote; ++z) {
+        const Bank::Zone& candidate = bank.zones()[l.firstZone + z];
+        if (candidate.keys.contains(static_cast<std::uint8_t>(zoneKey)) && candidate.velocity.contains(velocity))
+            zone[zones++] = &candidate;
+    }
+    if (zones == 0) return false;
+
+    int moved = 0;
+    for (int v = 0; v < kMaxVoices; ++v) {
+        const int lane = laneOf(v);
+        if (part_[v] != part || group(v).program(lane) != lp || !group(v).held(lane)) continue;
+        if (moved < zones) {
+            group(v).legato(lane, zone[moved]->sample, zone[moved]->rootKey, static_cast<std::uint8_t>(note),
+                            true);
+            played_[v] = static_cast<std::uint8_t>(played);
+            keyUp_[v]  = false;
+            order_[v]  = nextOrder_++;
+            ++moved;
+        } else {
+            group(v).fadeOut(lane, kStealFadeSeconds);   // this key has fewer samples than the last
+        }
+    }
+    return moved > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +433,10 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
     if (shifted < 0 || shifted > 127) return;   // transposed off the keyboard: no voice, no note
     note = static_cast<std::uint8_t>(shifted);
 
+    keyDown_[part][played] = velocity;
+    const int lastKey = lastKey_[part];
+    lastKey_[part] = note;
+
     const PresetSelection* sel = live_[part].load(std::memory_order_acquire);
     if (sel == nullptr || sel->bank == nullptr) return;
 
@@ -395,6 +473,27 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
         const int zoneKey = static_cast<int>(note)
                           + (lp != nullptr && lp->valid ? static_cast<int>(lp->transposeSemis) : 0);
         if (zoneKey < 0 || zoneKey > 127) continue;
+
+        // One note at a time, if that is what the layer asks for. A key outside its window or its
+        // velocity range is not this layer's business and must not disturb what it is playing.
+        float glideFrom = lastKey >= 0 ? static_cast<float>(lastKey - static_cast<int>(note)) : 0.0f;
+        if (lp != nullptr && lp->valid && lp->soloMode != SoloMode::Off
+            && note >= lp->keyLow && note <= lp->keyHigh
+            && velocity >= lp->velLow && velocity <= lp->velHigh) {
+            const SoloMode mode = lp->soloMode;
+            const int lowest  = heldSoloKey(part, *lp, false, played);
+            const int highest = heldSoloKey(part, *lp, true, played);
+            const bool low  = mode == SoloMode::MelodyLow  || mode == SoloMode::SynthLow;
+            const bool high = mode == SoloMode::MelodyHigh || mode == SoloMode::SynthHigh;
+            if ((low && lowest >= 0 && lowest < played) || (high && highest > played)) continue;
+            if (highest >= 0 && mode != SoloMode::MultipleTrigger
+                && soloLegato(part, *sel, li, played, velocity)) {
+                ++started;
+                continue;
+            }
+            if (mode == SoloMode::FingeredGlide) glideFrom = 0.0f;   // it was not legato
+            soloCut(part, lp);
+        }
 
         for (std::uint32_t zi = 0; zi < layer.zoneCount && started < kMaxZonesPerNote; ++zi) {
             const Bank::Zone& zone = zones[layer.firstZone + zi];
@@ -465,6 +564,8 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
             p.bus      = ps.outputBus;
             p.panTrim  = ps.pan;
             p.gain     = voiceGain;
+            p.layer    = li;
+            p.glideFrom = glideFrom;
             p.edits    = edits;
             p.allEdits = part == 0 ? &edits_[editSlot_].all : nullptr;
             p.pedalWired = sel->pedalWired;
@@ -490,6 +591,9 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
 void VoiceEngine::noteOff(int part, std::uint8_t note) noexcept {
     if (part < 0 || part >= kNumParts) return;
 
+    if (note > 127) return;
+    keyDown_[part][note] = 0;
+
     // Matched on the key as it was PLAYED, so a part whose transpose moved while the key was down still
     // releases the note that key started.
     for (int v = 0; v < kMaxVoices; ++v) {
@@ -503,8 +607,23 @@ void VoiceEngine::noteOff(int part, std::uint8_t note) noexcept {
         }
         if (part_[v] != part || played_[v] != note || keyUp_[v]) continue;
         if (!group(v).active(lane) || group(v).released(lane)) continue;
-        if (sustained(part, group(v).program(lane), voiceEdits_[v], pedalWired_[v])) keyUp_[v] = true;
-        else group(v).release(lane);
+        const LayerProgram* lp = group(v).program(lane);
+        if (sustained(part, lp, voiceEdits_[v], pedalWired_[v])) { keyUp_[v] = true; continue; }
+
+        // The synth solo modes go back to a key that is still down: the lowest for SynthLow, and the
+        // highest for the others, which is what the manual says of SynthLast too. Only while the preset
+        // the voice came from is still the part's.
+        if (lp != nullptr && lp->soloMode >= SoloMode::SynthLast) {
+            const int back = heldSoloKey(part, *lp, lp->soloMode != SoloMode::SynthLow, -1);
+            const PresetSelection* sel = live_[part].load(std::memory_order_acquire);
+            if (back >= 0 && sel != nullptr && sel->bank != nullptr && layer_[v] < sel->layerCount
+                && sel->bank->layerProgram(sel->firstLayer + layer_[v]) == lp
+                && soloLegato(part, *sel, layer_[v], back, keyDown_[part][back])) {
+                lastKey_[part] = back + parts_[part].transpose;
+                continue;
+            }
+        }
+        group(v).release(lane);
     }
 }
 
@@ -514,6 +633,8 @@ void VoiceEngine::allNotesOff() noexcept {
 
 void VoiceEngine::allNotesOff(int part) noexcept {
     if (part < 0 || part >= kNumParts) return;
+    lastKey_[part] = -1;
+    for (std::uint8_t& k : keyDown_[part]) k = 0;
     for (int v = 0; v < kMaxVoices; ++v) {
         // Two questions, not one: a parked note and the voice it stole can belong to different parts.
         if (pending_[v].valid && pending_[v].part == part) pending_[v] = Pending{};
@@ -536,6 +657,7 @@ void VoiceEngine::render(float* left, float* right, int numSamples) noexcept {
     while (done < numSamples) {
         const int len = (numSamples - done) < kRenderChunk ? (numSamples - done)
                                                            : kRenderChunk;
+        advanceClock(len);
         for (int g = 0; g < kNumGroups; ++g)
             groups_[g].addToBus(left + done, right + done, len);
         done += len;
@@ -565,6 +687,7 @@ void VoiceEngine::renderBuses(float* const* busL, float* const* busR, int numBus
         float* r[kNumBuses];
         for (int b = 0; b < numBuses; ++b) { l[b] = busL[b] + done; r[b] = busR[b] + done; }
 
+        advanceClock(len);
         for (int g = 0; g < kNumGroups; ++g)
             groups_[g].addToBuses(l, r, numBuses, len);
         done += len;

@@ -102,6 +102,16 @@ struct PartControllers {
 };
 
 
+/// The layer's Solo Mode, numbered as the SysEx specification prints LAYER_SOLO. Anything but Off allows
+/// the layer one note at a time.
+enum class SoloMode : std::uint8_t {
+    Off = 0,
+    MultipleTrigger,                       ///< the last key, started afresh every time
+    MelodyLast, MelodyLow, MelodyHigh,     ///< legato; letting go of the sounding key ends the note
+    SynthLast, SynthLow, SynthHigh,        ///< legato, and letting go goes back to a key still held
+    FingeredGlide                          ///< as SynthLast, gliding only when playing legato
+};
+
 struct LayerParams;  // PresetParams.h
 
 /// Envelope slots, in the order `PresetParams` proves they are stored.
@@ -175,6 +185,11 @@ struct LayerProgram {
     float       fineTuneCents{0.0f};
     float       pitchBendSemis{2.0f}; ///< wheel up; -1 means "Master", the global setting
     float       pitchBendDownSemis{2.0f};
+
+    // --- glide and solo --------------------------------------------------------------------------
+    float        glideSecondsPerOctave{0.0f};   ///< 0 is no glide
+    std::uint8_t glideCurve{0};                 ///< 0 linear, 1..8 more and more exponential
+    SoloMode     soloMode{SoloMode::Off};
 
     // --- when and where the sample starts --------------------------------------------------------
     float        startOffset01{0.0f};
@@ -255,6 +270,17 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept;
 /// Gives a compiled layer its preset's sixteen stored knob positions. Call after
 /// `compileLayerProgram`: the knobs belong to the preset and the cords that read them to the layer.
 void applyInitialControllers(const std::uint8_t (&stored)[16], LayerProgram& out) noexcept;
+
+/// The Glide Rate's 0..127 in seconds per octave, and back, from the table and function E-MU publishes
+/// for LAYER_GLIDE_RATE. In between for anything between.
+[[nodiscard]] float glideSecondsFromRate(float rate0to127) noexcept;
+[[nodiscard]] float glideRateFromSeconds(float secondsPerOctave) noexcept;
+
+/// How much of a glide is left after `x` of its time, 1 down to 0.
+///
+/// ASSUMED: the manual says the curves run from linear to most exponential and shows no numbers. Each
+/// step here bends the approach by the same amount, fast at first and settling at the end.
+[[nodiscard]] float glideRemaining(float x01, int curve) noexcept;
 
 /// Which of E-MU's printed rate ladders a stage uses. The Proteus/1 operation manual p.116
 /// prints FOUR, not one, and they differ in both shape and ceiling: at the top of the panel

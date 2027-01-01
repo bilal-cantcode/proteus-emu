@@ -15,6 +15,48 @@ constexpr float clampf(float v, float lo, float hi) noexcept {
 
 }  // namespace
 
+namespace {
+/// Hundredths of a unit, where a unit is 0.2 s: "(envunits1[val] * 1000 + envunits2[val] * 10) / 5" ms.
+constexpr std::uint16_t kGlideUnits[128] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+    12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+    25, 26, 28, 29, 32, 34, 36, 38, 41, 43, 46, 49,
+    52, 55, 58, 62, 65, 70, 74, 79, 83, 88, 93, 98,
+    104, 110, 117, 124, 131, 139, 147, 156, 165, 174, 184, 195,
+    206, 218, 231, 244, 259, 273, 289, 306, 323, 342, 362, 382,
+    404, 428, 452, 478, 505, 534, 564, 597, 632, 667, 706, 746,
+    790, 835, 883, 934, 987, 1045, 1106, 1170, 1238, 1311, 1388, 1470,
+    1556, 1649, 1748, 1853, 1965, 2085, 2213, 2350, 2497, 2654, 2824, 3006,
+    3202, 3415, 3644, 3893, 4164, 4460, 4784, 5141, 5534, 5970, 6456, 7003,
+    7622, 8328, 9140, 10087, 11209, 12565, 14236, 16369
+};
+}  // namespace
+
+float glideSecondsFromRate(float rate0to127) noexcept {
+    const float r = clampf(rate0to127, 0.0f, 127.0f);
+    const int   i = static_cast<int>(r);
+    const float a = kGlideUnits[i], b = kGlideUnits[i < 127 ? i + 1 : 127];
+    return 0.002f * (a + (b - a) * (r - static_cast<float>(i)));
+}
+
+float glideRateFromSeconds(float secondsPerOctave) noexcept {
+    const float units = secondsPerOctave * 500.0f;
+    if (!(units > 0.0f)) return 0.0f;
+    for (int i = 1; i < 128; ++i) {
+        const float a = kGlideUnits[i - 1], b = kGlideUnits[i];
+        if (units <= b) return static_cast<float>(i - 1) + (b > a ? (units - a) / (b - a) : 0.0f);
+    }
+    return 127.0f;
+}
+
+float glideRemaining(float x01, int curve) noexcept {
+    const float x = clampf(x01, 0.0f, 1.0f);
+    if (curve <= 0) return 1.0f - x;
+    const float k   = 0.6f * static_cast<float>(curve < 8 ? curve : 8);
+    const float end = std::exp(-k);
+    return (std::exp(-k * x) - end) / (1.0f - end);
+}
+
 ModCord editedCord(const ModCord& stored, const CordEdit& edit) noexcept {
     ModCord c = stored;
     if (edit.source >= 0 && edit.source < static_cast<int>(ModSource::Count))
@@ -228,6 +270,10 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
     out.coarseTuneSemis = in.oscillator.coarseTuneSemis;
     out.fineTuneCents   = clampf(in.oscillator.fineTuneCents, -100.0f, 100.0f);
     out.nonTranspose    = in.oscillator.nonTranspose;
+    out.glideSecondsPerOctave = clampf(in.oscillator.glideSecondsPerOctave, 0.0f, 32.738f);
+    out.glideCurve = in.oscillator.unknownEnum8a <= 8 ? in.oscillator.unknownEnum8a : std::uint8_t{0};
+    out.soloMode   = in.oscillator.unknownEnum8b <= 8 ? static_cast<SoloMode>(in.oscillator.unknownEnum8b)
+                                                      : SoloMode::Off;
     out.pitchBendSemis  = in.pitchBendUpSemis;
     out.pitchBendDownSemis = in.pitchBendDownSemis;
 

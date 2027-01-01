@@ -125,6 +125,9 @@ void checkPresetEdits(Report&, const Options&);
 /// rather than its notes.
 void checkSustain(Report&, const Options&);
 
+/// Glide through the processor, turned on by a cord in the matrix.
+void checkGlide(Report&, const Options&);
+
 /// A hash of what every sampled preset sounds like with nothing touched, for comparing two builds.
 void checkFingerprint(Report&, const Options&);
 

@@ -87,6 +87,7 @@ void VoiceGroup<Lanes>::reset() noexcept {
     mod_.reset();
     anyModulated_ = false;
     filterFaults_ = 0;
+    rng_ = kRngSeed;      // the same notes after a reset are the same sound
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +147,8 @@ void VoiceGroup<Lanes>::retire(int lane) noexcept {
     // note's envelope level or cord list, or its first block is modulated by a note that ended.
     program_[lane] = nullptr;
     waitSamples_[lane] = 0;
+    glideAt_[lane] = glideLength_[lane] = 0;
+    sample_[lane]      = nullptr;
     editGain_[lane]    = 1.0f;
     cordsEdited_[lane] = false;
     lfoRateMoved_[0][lane] = lfoRateMoved_[1][lane] = false;
@@ -160,6 +163,7 @@ void VoiceGroup<Lanes>::retire(int lane) noexcept {
     baseLfoIndex_[0][lane] = 0.0f;
     baseLfoIndex_[1][lane] = 0.0f;
 
+    usesClock_[lane] = usesTriggers_[lane] = false;
     anyModulated_ = false;
     for (int l = 0; l < Lanes; ++l) anyModulated_ = anyModulated_ || program_[l] != nullptr;
 }
@@ -204,11 +208,15 @@ void VoiceGroup<Lanes>::start(int lane, const SampleRef* sample, std::uint8_t ro
 
     // A missing or malformed sample is a live, silent voice — never a skipped
     // note-on, or the matching note-off has nothing to release (docs/11).
-    if (sample == nullptr || !sample->valid() || sample->sampleRate == 0) {
-        silent_[lane] = true;
-        env_.noteOn(lane, envShape);
-        return;
-    }
+    silent_[lane] = !bindSample(lane, sample, rootKey, note);
+    env_.noteOn(lane, envShape);
+}
+
+template <int Lanes>
+bool VoiceGroup<Lanes>::bindSample(int lane, const SampleRef* sample, std::uint8_t rootKey,
+                                   std::uint8_t note) noexcept {
+    sample_[lane] = sample;
+    if (sample == nullptr || !sample->valid() || sample->sampleRate == 0) return false;
 
     data0_[lane]  = sample->data[0];
     data1_[lane]  = sample->data[1] != nullptr ? sample->data[1] : sample->data[0];
@@ -240,8 +248,63 @@ void VoiceGroup<Lanes>::start(int lane, const SampleRef* sample, std::uint8_t ro
     inc_[lane]   = static_cast<std::uint64_t>(ratio * kPhaseOne + 0.5);
     if (inc_[lane] == 0) inc_[lane] = 1;                   // never stall a voice
     baseInc_[lane] = inc_[lane];
+    return true;
+}
 
-    env_.noteOn(lane, envShape);
+template <int Lanes>
+void VoiceGroup<Lanes>::applyLayerTuning(int lane, std::uint8_t rootKey, std::uint8_t note) noexcept {
+    const LayerProgram& program = *program_[lane];
+    // Transpose moves the keyboard, so a layer the keyboard does not control ignores it, along with the
+    // key. Coarse and fine tune the sample itself and always apply.
+    const double keyboard = program.nonTranspose
+                                ? static_cast<double>(rootKey) - static_cast<double>(note)
+                                : static_cast<double>(program.transposeSemis);
+    const double detune = keyboard + static_cast<double>(program.coarseTuneSemis)
+                        + static_cast<double>(program.fineTuneCents) / 100.0
+                        + (edits_[lane] != nullptr ? static_cast<double>(edits_[lane]->coarseSemis) : 0.0);
+    if (detune == 0.0 || baseInc_[lane] == 0) return;
+    double ratio = std::exp2(detune / 12.0);
+    if (!(ratio > 0.0)) ratio = 1.0;
+    double scaled = static_cast<double>(baseInc_[lane]) * ratio;
+    const double ceiling = kMaxPlaybackRatio * kPhaseOne;
+    if (scaled > ceiling) scaled = ceiling;
+    baseInc_[lane] = static_cast<std::uint64_t>(scaled + 0.5);
+    if (baseInc_[lane] == 0) baseInc_[lane] = 1;
+    inc_[lane] = baseInc_[lane];
+}
+
+template <int Lanes>
+void VoiceGroup<Lanes>::startGlide(int lane, float fromSemitones) noexcept {
+    glideAt_[lane] = glideLength_[lane] = 0;
+    glideFrom_[lane] = fromSemitones;
+    if (program_[lane] == nullptr || fromSemitones == 0.0f || program_[lane]->nonTranspose) return;
+    float perOctave = program_[lane]->glideSecondsPerOctave;
+    if (const float mod = cordSum(lane, ModDest::Glide); mod != 0.0f)
+        perOctave = glideSecondsFromRate(glideRateFromSeconds(perOctave) + 127.0f * mod);
+    const double samples = static_cast<double>(perOctave) * std::fabs(static_cast<double>(fromSemitones))
+                         / 12.0 * sampleRate_;
+    glideLength_[lane] = static_cast<int>(samples < 1.0e9 ? samples : 1.0e9);
+}
+
+template <int Lanes>
+void VoiceGroup<Lanes>::legato(int lane, const SampleRef* sample, std::uint8_t rootKey,
+                               std::uint8_t note, bool glide) noexcept {
+    if (!active_[lane] || program_[lane] == nullptr) return;
+    const float from = soundingKey(lane) - static_cast<float>(note);
+    const bool  same = sample == sample_[lane] && looping_[lane];
+    const std::uint64_t phase = phase_[lane];
+    const bool wrapped = wrapped_[lane];
+
+    silent_[lane]  = !bindSample(lane, sample, rootKey, note);
+    ended_[lane]   = false;
+    wrapped_[lane] = false;
+    if (same) { phase_[lane] = phase; wrapped_[lane] = wrapped; }
+    else if (looping_[lane]) phase_[lane] = static_cast<std::uint64_t>(loopStart_[lane]) << 32;
+    applyLayerTuning(lane, rootKey, note);
+
+    noteNumber_[lane] = note;
+    mod_.setPolarityGroup(lane, ModSource::KeyPlus, static_cast<float>(note) * (1.0f / 127.0f));
+    startGlide(lane, glide ? from : 0.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -309,26 +372,8 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     laneFreq01_[lane] = presetFreq01;
     basePan_[lane]    = static_cast<float>(program->pan) + panTrim_[lane];
 
-    // Pitch. Transpose moves the keyboard, so a layer the keyboard does not control ignores it, along
-    // with the key. Coarse and fine tune the sample itself and always apply.
-    const double keyboard = program->nonTranspose
-                                ? static_cast<double>(rootKey) - static_cast<double>(note)
-                                : static_cast<double>(program->transposeSemis);
-    const double detune = keyboard + static_cast<double>(program->coarseTuneSemis)
-                        + static_cast<double>(program->fineTuneCents) / 100.0
-                        + (edits != nullptr ? static_cast<double>(edits->coarseSemis) : 0.0);
-    if (detune != 0.0 && baseInc_[lane] != 0) {
-        double ratio = std::exp2(detune / 12.0);
-        if (!(ratio > 0.0)) ratio = 1.0;
-        double scaled = static_cast<double>(baseInc_[lane]) * ratio;
-        const double ceiling = kMaxPlaybackRatio * kPhaseOne;
-        if (scaled > ceiling) scaled = ceiling;
-        baseInc_[lane] = static_cast<std::uint64_t>(scaled + 0.5);
-        if (baseInc_[lane] == 0) baseInc_[lane] = 1;
-        inc_[lane] = baseInc_[lane];
-    }
-
     program_[lane]     = program;
+    applyLayerTuning(lane, rootKey, note);
     fallbackEnv_[lane] = fallbackEnv;
     editGain_[lane]    = edits != nullptr ? (edits->enable < 0 ? 0.0f : edits->gain) : 1.0f;
     anyModulated_      = true;
@@ -369,12 +414,24 @@ void VoiceGroup<Lanes>::beginSounding(int lane) noexcept {
     }
 
     applyNoteOnModulation(lane, program);
+    startGlide(lane, glideFrom_[lane]);
 
     // The envelopes start LAST, because their rates are modulation destinations: "Attack" and
     // "Dcy/Rls" are knobs on most factory presets and velocity into attack is common.
     env_.noteOn(lane, shapeFor(lane, program, 0));
     filtEnv_.noteOn(lane, shapeFor(lane, program, 1));
     auxEnv_.noteOn(lane, shapeFor(lane, program, 2));
+}
+
+template <int Lanes>
+float VoiceGroup<Lanes>::cordSum(int lane, ModDest dest) const noexcept {
+    float sum = 0.0f;
+    for (std::size_t i = 0; i < mod_.cordCount(lane); ++i) {
+        const ModCord& c = mod_.cord(lane, i);
+        if (c.dest == dest && c.source != ModSource::Off)
+            sum += mod_.sourceValue(lane, c.source) * mod_.effectiveAmount(lane, i);
+    }
+    return sum;
 }
 
 template <int Lanes>
@@ -387,16 +444,6 @@ EnvShape VoiceGroup<Lanes>::shapeFor(int lane, const LayerProgram& program,
     const float* rates = stock ? kStockRates : program.envRate01[slot];
     EnvShape shape = stock ? fallbackEnv_[lane] : program.env[slot];
 
-    // What the cords add to one destination, from the sources as they stand at note-on.
-    const auto cordSum = [&](ModDest dest) {
-        float sum = 0.0f;
-        for (std::size_t i = 0; i < mod_.cordCount(lane); ++i) {
-            const ModCord& c = mod_.cord(lane, i);
-            if (c.dest == dest && c.source != ModSource::Off)
-                sum += mod_.sourceValue(lane, c.source) * mod_.effectiveAmount(lane, i);
-        }
-        return sum;
-    };
     static constexpr ModDest kRates[3][4] = {
         { ModDest::VolEnvRates, ModDest::VolEnvAttack, ModDest::VolEnvDecay, ModDest::VolEnvRelease },
         { ModDest::FilEnvRates, ModDest::FilEnvAttack, ModDest::FilEnvDecay, ModDest::FilEnvRelease },
@@ -405,9 +452,9 @@ EnvShape VoiceGroup<Lanes>::shapeFor(int lane, const LayerProgram& program,
     // The cord moves the RATE, so a positive amount is FASTER and the stored number, where larger
     // is slower, goes down. That is the only reading under which the factory "Attack" knob does
     // anything: it is patched negative, and the attacks it is patched to are mostly already zero.
-    const float all = stock ? 0.0f : cordSum(kRates[slot][0]);
+    const float all = stock ? 0.0f : cordSum(lane, kRates[slot][0]);
     float byStage[3] = {};
-    for (int p = 0; p < 3 && !stock; ++p) byStage[p] = all + cordSum(kRates[slot][p + 1]);
+    for (int p = 0; p < 3 && !stock; ++p) byStage[p] = all + cordSum(lane, kRates[slot][p + 1]);
 
     // The layer's own page and the performance strip, added together.
     float edit[5] = {};
@@ -439,6 +486,34 @@ EnvShape VoiceGroup<Lanes>::shapeFor(int lane, const LayerProgram& program,
                                                  ladderForStage(slot, 2));
     }
     return shape;
+}
+
+template <int Lanes>
+void VoiceGroup<Lanes>::setClockSources(int lane) noexcept {
+    // Octal whole note down to sixteenth, in the order the sources are declared. High for the first half.
+    double beats = 32.0;
+    for (int i = 0; i < 8; ++i, beats *= 0.5) {
+        const double at = beat_ / beats;
+        mod_.setSource(lane, static_cast<ModSource>(static_cast<int>(ModSource::ClockOctalWhole) + i),
+                       at - std::floor(at) < 0.5 ? 1.0f : 0.0f);
+    }
+}
+
+template <int Lanes>
+void VoiceGroup<Lanes>::fireTriggers(int lane) noexcept {
+    for (int t = 0; t < kNumTriggers; ++t) {
+        const bool high = cordSum(lane, kTriggers[t]) > 0.0f;
+        const bool rose = high && !triggerHigh_[t][lane], fell = !high && triggerHigh_[t][lane];
+        triggerHigh_[t][lane] = high;
+        const LayerProgram& program = *program_[lane];
+        switch (t) {
+            case 0: if (rose) { phase_[lane] = 0; wrapped_[lane] = false; } break;
+            case 1: if (rose && !env_.released(lane)) filtEnv_.noteOn(lane, shapeFor(lane, program, 1)); break;
+            case 2: if (rose && !env_.released(lane)) auxEnv_.noteOn(lane, shapeFor(lane, program, 2)); break;
+            case 3: if (fell) lfo1_.retrigger(lane); break;
+            case 4: if (fell) lfo2_.retrigger(lane); break;
+        }
+    }
 }
 
 template <int Lanes>
@@ -481,6 +556,7 @@ void VoiceGroup<Lanes>::applyNoteOnModulation(int lane, const LayerProgram& prog
     mod_.setSource(lane, ModSource::KeyRandom1, 2.0f * nextRandom01() - 1.0f);
     mod_.setSource(lane, ModSource::KeyRandom2, 2.0f * nextRandom01() - 1.0f);
     setControllerSources(lane);
+    setClockSources(lane);
 
     // The envelopes and LFOs are at their starting values, which is what a cord from one of them
     // into a latched destination sees. That is the hardware's behaviour too: a filter envelope
@@ -503,6 +579,17 @@ void VoiceGroup<Lanes>::applyNoteOnModulation(int lane, const LayerProgram& prog
     } else {
         mod_.noteOn(lane, program.cords);
     }
+
+    usesClock_[lane] = usesTriggers_[lane] = false;
+    for (std::size_t i = 0; i < mod_.cordCount(lane); ++i) {
+        const ModCord& c = mod_.cord(lane, i);
+        usesClock_[lane] = usesClock_[lane] || (c.source >= ModSource::ClockOctalWhole
+                                                && c.source <= ModSource::ClockSixteenth);
+        for (const ModDest t : kTriggers) usesTriggers_[lane] = usesTriggers_[lane] || c.dest == t;
+    }
+    // Whatever is high already has just happened: it is the note starting.
+    for (int t = 0; t < kNumTriggers; ++t)
+        triggerHigh_[t][lane] = usesTriggers_[lane] && cordSum(lane, kTriggers[t]) > 0.0f;
 
     // FILTER RESONANCE IS THE LATCH. It is summed once, here, into the Q the filter already took
     // at `start()`, and `updateModulation` can never reach it because it writes only the live
@@ -771,6 +858,8 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         mod_.setSource(l, ModSource::Pink, 0.95f * mod_.sourceValue(l, ModSource::Pink)
                                                + 0.3f * noise);
         setControllerSources(l);
+        mod_.setSource(l, ModSource::KeyGlide, soundingKey(l) * (1.0f / 127.0f));
+        if (usesClock_[l]) setClockSources(l);
     }
 
     // The patch-cord page's amounts, under a held note.
@@ -787,6 +876,8 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
     }
 
     mod_.updateBlock();
+    for (int l = 0; l < Lanes; ++l)
+        if (usesTriggers_[l] && waitSamples_[l] <= 0 && program_[l] != nullptr) fireTriggers(l);
 
     // THE MATRIX VALUE PLUS THE MACRO KNOBS. Every read below goes through this instead of
     // `mod_.value` directly, so a macro lands on every layer of the patch at once and does not
@@ -813,7 +904,12 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
                           + modv(l, ModDest::FinePitch)
                                 * modscale::kFinePitchCentsAtFullScale * 0.01f
                           + bendSemis
-                          + (edits_[l] != nullptr ? edits_[l]->fineCents * 0.01f : 0.0f);
+                          + (edits_[l] != nullptr ? edits_[l]->fineCents * 0.01f : 0.0f)
+                          + glideOffset(l);
+        if (glideLength_[l] > 0 && waitSamples_[l] <= 0) {
+            glideAt_[l] += len;
+            if (glideAt_[l] >= glideLength_[l]) glideAt_[l] = glideLength_[l] = 0;
+        }
         if (semis != 0.0f && baseInc_[l] != 0) {
             double ratio = std::exp2(static_cast<double>(semis) / 12.0);
             if (!(ratio > 0.0)) ratio = 1.0;

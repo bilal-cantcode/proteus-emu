@@ -659,12 +659,9 @@ the second.
    reference render; see `docs/02-dsp-spec.md`.
 3. **Filter type code to filter name.** 54 codes, 50 names, strong structural hints
    (§6), no mapping.
-4. **The oscillator's remaining named parameters**: Sound Start Offset, Delay,
-   Non-transpose, Solo Mode, Assign Group, Glide Curve. Two 0..8 fields and two percentages
-   are confirmed real and unnamed.
-5. **LFO shape index order.** 16 of the manual's 17 shapes are used; the index-to-name
-   assignment is the manual's drawing order and is unverified.
-6. **`E5LF+4`** — rate-like, [0, 21.7], not Variation.
+4. **Assign Group and the sample-loop switch.** The rest of the oscillator is settled; see §8.
+5. **The real-time crossfade window.** Read, and not applied.
+6. **The function generators.** No factory preset uses one.
 7. **`E5MP`, `E5Vs`, `E5E1`, `ERmp`, `EXPs`, `ECCw`, `EXEd`.** All either near-constant
    across the corpus or absent from the manual. `E5MP` is the only one used widely enough
    to matter (45,522 layers, two floats, usually 4.0 and 7.0).

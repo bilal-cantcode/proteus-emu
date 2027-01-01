@@ -4905,6 +4905,42 @@ void checkPresetEdits(Report& report, const Options& opt)
     const bool backSameBank   = comesBack(opt.bankDir);
     const bool backFreshStart = comesBack(juce::File{});
 
+    // --- a session from before the layers could be edited apart -----------------------------------------
+    // Layer 1's filter and envelope knobs moved every layer then, and nothing read the cords, which sat at
+    // Off. Loaded now, the one must still reach every layer and the other must not count as edits.
+    bool oldSession = false;
+    {
+        proc.setPartPreset(0, places[1].empty() ? 0 : places[1].front().preset);
+        rig.setParam("part1_l1_volenv_attack", rig.getParam("part1_l1_volenv_attack") + 0.25f);
+        juce::MemoryBlock block;
+        proc.getStateInformation(block);
+        auto xml = juce::AudioProcessor::getXmlFromBinary(block.getData(), static_cast<int>(block.getSize()));
+        if (xml != nullptr) {
+            xml->setAttribute("stateVersion", 3);
+            if (auto* tree = xml->getChildByName("params"))
+                for (int i = tree->getNumChildElements(); --i >= 0;) {
+                    auto* p = tree->getChildElement(i);
+                    const auto id = p->getStringAttribute("id");
+                    if (id.startsWith("rt_ampenv_") || id.startsWith("rt_filtenv_")) tree->removeChildElement(p, true);
+                    else if (id.contains("_cord")) p->setAttribute("value", 0.0);
+                }
+            juce::MemoryBlock old;
+            juce::AudioProcessor::copyXmlToBinary(*xml, old);
+            Rig other{ opt.bankDir };
+            juce::String m;
+            if (other.waitForBank(60000, m)) {
+                other.setParamValue("rt_ampenv_decay", 50.0f);      // left over from the session before
+                other.processor().setStateInformation(old.getData(), static_cast<int>(old.getSize()));
+                other.prepare(48000.0, 256);
+                other.renderBlocks(2);
+                const auto& e = other.processor().playerEditsForTest();
+                oldSession = e.all == none.all;
+                for (int l = 0; l < 2; ++l)
+                    oldSession = oldSession && e.layer[l].env[0][0] > 0.2f && !e.layer[l].anyCord;
+            }
+        }
+    }
+
     std::string detail = std::to_string(controls) + " controls and " + std::to_string(rows)
         + " cord rows turned over L1 to L4, each against an untouched run; weakest "
         + weakestName + " at " + juce::String(100.0 * weakest, 1).toStdString() + "%. "
@@ -4916,10 +4952,11 @@ void checkPresetEdits(Report& report, const Options& opt)
                ? std::string("A saved session restores its edits.")
                : std::string("A SAVED SESSION LOST ITS EDITS (bank open: ") + (backSameBank ? "ok" : "lost")
                      + ", fresh start: " + (backFreshStart ? "ok)." : "lost)."));
+    detail += oldSession ? " An older session still does what it did." : " AN OLDER SESSION LOADED WRONG.";
     if (!dead.empty()) detail = "dead: [" + dead + "]. " + detail;
     if (!stripDead.empty()) detail = "dead on the strip: [" + stripDead + "]. " + detail;
     if (!dead.empty() || !stripDead.empty() || leaked > 0 || !ends || !backSameBank || !backFreshStart
-        || ownHeard * 3 < own * 2)
+        || !oldSession || ownHeard * 3 < own * 2)
         report.fail("preset-edits", detail);
     else
         report.pass("preset-edits", detail);
@@ -5061,6 +5098,63 @@ void checkSustain(Report& report, const Options& opt)
     // Some presets leave the pedal unpatched or end on their own, so most is the bar and not all.
     if (stranded > 0 || letGo != tried || held * 2 < tried || !arpOk) report.fail("sustain-pedal", detail);
     else report.pass("sustain-pedal", detail);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Glide, through the processor: the second of two notes slides from the first when the layer glides.
+// ---------------------------------------------------------------------------------------------
+void checkGlide(Report& report, const Options& opt)
+{
+    if (!opt.realBank) { report.pending("glide", "needs PROTEUS_RIG_BANK"); return; }
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("glide", "no audible bank: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+    const int presets = static_cast<int>(proc.getPresetTree().presetCount());
+    // Two notes, the first one quiet and short, with or without a cord that turns every layer's glide on.
+    const auto play = [&](int preset, int first, float amount) {
+        proc.setPartPreset(0, preset);
+        proc.setArpEnabled(false);
+        for (int l = 1; l <= params::kNumLayers; ++l) {
+            const auto set = [&](const char* end, float v) {
+                rig.setParamValue(proteus::ui::cordParamId(1, l, 24, end), v);
+            };
+            set("source", static_cast<float>(proteus::ModSource::DC));
+            set("dest",   static_cast<float>(proteus::ModDest::Glide));
+            set("amount", amount);
+        }
+        rig.prepare(rig.sampleRate(), rig.blockSize());
+        rig.noteOn(first, 30);
+        rig.renderBlocks(1);
+        rig.noteOff(first);
+        std::vector<float> out;
+        rig.capture = &out;
+        rig.noteOn(60, 100);
+        rig.renderBlocks(60);
+        rig.capture = nullptr;
+        rig.noteOff(60);
+        return out;
+    };
+    int tried = 0, slid = 0, restrikes = 0;
+    for (int i = 0; i < presets && tried < 24; i += std::max(1, presets / 60)) {
+        const auto plain = play(i, 48, 0.0f);
+        if (EditBench::level(plain) < 0.005) continue;
+        // The cord reaches the four tabs, so leave out presets with more layers.
+        if (proc.editableLayerCount() > params::kNumLayers) continue;
+        ++tried;
+        // The first note is the same in both, so the cord is the only difference.
+        if (EditBench::apart(plain, play(i, 48, 50.0f)) > 0.05) ++slid;
+        // And striking the same key twice has nowhere to slide from.
+        if (EditBench::apart(play(i, 60, 0.0f), play(i, 60, 50.0f)) > 1.0e-6) ++restrikes;
+    }
+    const std::string detail = std::to_string(slid) + " of " + std::to_string(tried)
+        + " presets slide into a note an octave up once a cord turns their glide on, and "
+        + std::to_string(restrikes) + " do when the same key is struck twice";
+    if (tried == 0 || slid * 4 < tried * 3 || restrikes > 0) report.fail("glide", detail);
+    else report.pass("glide", detail);
 }
 
 // ---------------------------------------------------------------------------------------------

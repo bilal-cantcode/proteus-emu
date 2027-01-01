@@ -271,6 +271,10 @@ public:
         for (auto& g : groups_) g.setBeatSeconds(60.0 / bpm);
     }
 
+    /// Where the host's song is, in quarter notes, at the start of the next render. Without one the clock
+    /// runs on from where it was, so the clock sources move whether or not anything is playing.
+    void setSongPosition(double beats) noexcept { beat_ = beats; }
+
     int   filterType() const noexcept { return filterType_; }
     float filterQ01() const noexcept { return filterQ01_; }
     float filterFreq01() const noexcept { return filterFreq01_; }
@@ -310,6 +314,10 @@ public:
     int activeVoiceCount() const noexcept;
     /// Voices not yet released: under a key, or under the pedal. Parked notes count.
     int heldVoiceCount() const noexcept;
+    /// The key holding voice `v`, when it is a held voice of this layer, else -1. For tests.
+    int heldKeyForTest(int v, const LayerProgram* lp) const noexcept {
+        return group(v).held(laneOf(v)) && group(v).program(laneOf(v)) == lp ? played_[v] : -1;
+    }
     int pendingVoiceCount() const noexcept;
     unsigned long long stealCount() const noexcept { return steals_; }
     unsigned long long droppedNoteCount() const noexcept { return dropped_; }
@@ -363,6 +371,8 @@ private:
         std::uint8_t played{0};   ///< the key as it arrived, before the part's transpose
         bool keyUp{false};        ///< the key came up during the fade, and the pedal is holding the note
         bool pedalWired{false};
+        std::uint32_t layer{0};   ///< which of the preset's layers, 0-based
+        float glideFrom{0.0f};    ///< semitones away from the note, 0 for no glide
         const LayerEdits*       edits{nullptr};
         const PerformanceEdits* allEdits{nullptr};
         float panTrim{0.0f};
@@ -386,6 +396,20 @@ private:
 
     void startVoice(int voice, const Pending& note) noexcept;
 
+    // --- solo modes: one note at a time, per layer ------------------------------------------------
+    //
+    // A layer's Solo Mode decides which of the held keys it plays, whether a new one takes the sounding
+    // voice over or starts another, and what letting go does. The keys are the part's, as played.
+
+    /// The lowest or highest key held in the layer's window, other than `except`; -1 when there is none.
+    [[nodiscard]] int heldSoloKey(int part, const LayerProgram& lp, bool highest, int except) const noexcept;
+    /// Moves the layer's sounding voices to `played` without restarting them. False when it has none
+    /// that are still held, or nothing to play on that key.
+    bool soloLegato(int part, const PresetSelection& sel, std::uint32_t layer, int played,
+                    std::uint8_t velocity) noexcept;
+    /// Ends whatever the layer is sounding, quickly and without a click, to make way for a new note.
+    void soloCut(int part, const LayerProgram* lp) noexcept;
+
     /// Is the pedal holding this layer's notes right now?
     ///
     /// On the instrument the pedal is a patch cord, foot switch 1 to Key Sustain, and 92,176 of the
@@ -402,6 +426,12 @@ private:
 
     double sampleRate_ = 48000.0;
     double bpm_        = 120.0;
+    double beat_       = 0.0;
+    /// Hands every group the song position and moves it on by what is about to be rendered.
+    void advanceClock(int samples) noexcept {
+        for (auto& g : groups_) g.setBeat(beat_);
+        beat_ += samples * bpm_ / (60.0 * sampleRate_);
+    }
 
     VoiceGroup<kLanes> groups_[kNumGroups]{};
 
@@ -438,6 +468,11 @@ private:
     std::uint8_t  played_[kMaxVoices]{};    ///< the key that started it, which its key-up will name
     bool          keyUp_[kMaxVoices]{};     ///< key up, held by the pedal
     bool          pedalWired_[kMaxVoices]{};
+    std::uint32_t layer_[kMaxVoices]{};     ///< the preset layer it came from
+    /// The velocity of every key that is down, 0 when it is up. What a solo layer goes back to.
+    std::uint8_t  keyDown_[kNumParts][128]{};
+    /// The last note each part played, which is where the next one glides from. -1 before the first.
+    int           lastKey_[kNumParts] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
     const LayerEdits* voiceEdits_[kMaxVoices]{};
     std::uint8_t  part_[kMaxVoices]{};      ///< which part owns the voice in this slot
     std::uint64_t order_[kMaxVoices]{};     ///< note-on sequence number; 0 == never used
