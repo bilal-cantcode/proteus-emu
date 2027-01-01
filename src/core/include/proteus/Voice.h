@@ -192,6 +192,12 @@ public:
 
     bool  active(int lane)   const noexcept { return active_[lane]; }
     bool  released(int lane) const noexcept { return env_.released(lane); }
+    /// Sounding, or waiting to, with no key-up yet. Not simply "not released": a voice whose release has
+    /// no length is finished at once and is neither.
+    bool  held(int lane)     const noexcept {
+        const EnvStage s = env_.stage(lane);
+        return active_[lane] && s >= EnvStage::Atk1 && s <= EnvStage::Sustain;
+    }
     float level(int lane)    const noexcept { return env_.level(lane); }
     /// The two modulation envelopes' current levels, for tests and telemetry.
     float filterEnvLevel(int lane) const noexcept { return filtEnv_.level(lane); }
@@ -286,6 +292,8 @@ private:
     void beginSounding(int lane) noexcept;
     /// Applies one lane's note-on-latched destinations while the voice is being started.
     void applyNoteOnModulation(int lane, const LayerProgram& program) noexcept;
+    /// The part's wheels, pedals and switches onto their sources.
+    void setControllerSources(int lane) noexcept;
     /// The auxiliary envelope's level onto its three sources, scaled by the page's Amount.
     void setAuxSources(int lane) noexcept;
     /// One envelope as this note plays it: the preset's, moved by its cords and the player.

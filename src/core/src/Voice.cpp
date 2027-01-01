@@ -442,6 +442,23 @@ EnvShape VoiceGroup<Lanes>::shapeFor(int lane, const LayerProgram& program,
 }
 
 template <int Lanes>
+void VoiceGroup<Lanes>::setControllerSources(int lane) noexcept {
+    const PartControllers* c = controls_[lane];
+    if (c == nullptr) return;
+    mod_.setSource(lane, ModSource::PitchWheel, c->pitchWheel);
+    mod_.setSource(lane, ModSource::ModWheel, c->modWheel);
+    mod_.setSource(lane, ModSource::Pressure, c->pressure);
+    mod_.setSource(lane, ModSource::Pedal, c->pedal);
+    mod_.setSource(lane, ModSource::MidiVolume, c->volume);
+    mod_.setSource(lane, ModSource::MidiPan, c->pan);
+    for (int i = 0; i < 3; ++i) {
+        mod_.setSource(lane, static_cast<ModSource>(static_cast<int>(ModSource::FootSwitch1) + i), c->foot[i]);
+        mod_.setSource(lane, static_cast<ModSource>(static_cast<int>(ModSource::FootSwitchFlipFlop1) + i),
+                       c->footFlip[i]);
+    }
+}
+
+template <int Lanes>
 void VoiceGroup<Lanes>::setAuxSources(int lane) noexcept {
     mod_.setPolarityGroup(lane, ModSource::AuxEnvPlus, auxEnv_.level(lane));
     if (edits_[lane] == nullptr || edits_[lane]->auxEnvAmount == 0.0f) return;
@@ -463,11 +480,7 @@ void VoiceGroup<Lanes>::applyNoteOnModulation(int lane, const LayerProgram& prog
     mod_.setSource(lane, ModSource::CrossfadeRandom, nextRandom01());
     mod_.setSource(lane, ModSource::KeyRandom1, 2.0f * nextRandom01() - 1.0f);
     mod_.setSource(lane, ModSource::KeyRandom2, 2.0f * nextRandom01() - 1.0f);
-    if (const PartControllers* c = controls_[lane]) {
-        mod_.setSource(lane, ModSource::PitchWheel, c->pitchWheel);
-        mod_.setSource(lane, ModSource::ModWheel, c->modWheel);
-        mod_.setSource(lane, ModSource::Pressure, c->pressure);
-    }
+    setControllerSources(lane);
 
     // The envelopes and LFOs are at their starting values, which is what a cord from one of them
     // into a latched destination sees. That is the hardware's behaviour too: a filter envelope
@@ -528,6 +541,7 @@ void VoiceGroup<Lanes>::release(int lane) noexcept {
     // until the voice ended, so a programmed filter release was never heard.
     filtEnv_.noteOff(lane);
     auxEnv_.noteOff(lane);
+    mod_.setSource(lane, ModSource::Gate, 0.0f);
 }
 
 template <int Lanes>
@@ -756,11 +770,7 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         mod_.setSource(l, ModSource::White, noise);
         mod_.setSource(l, ModSource::Pink, 0.95f * mod_.sourceValue(l, ModSource::Pink)
                                                + 0.3f * noise);
-        if (const PartControllers* c = controls_[l]) {
-            mod_.setSource(l, ModSource::PitchWheel, c->pitchWheel);
-            mod_.setSource(l, ModSource::ModWheel, c->modWheel);
-            mod_.setSource(l, ModSource::Pressure, c->pressure);
-        }
+        setControllerSources(l);
     }
 
     // The patch-cord page's amounts, under a held note.

@@ -255,10 +255,11 @@ public:
         edits_[editSlot_] = PlayerEdits{};
     }
     [[nodiscard]] const PlayerEdits& playerEdits() const noexcept { return edits_[editSlot_]; }
-    /// One part's wheels and pressure. Audio thread; a held note follows them.
-    void setPartControllers(int part, const PartControllers& c) noexcept {
-        if (part >= 0 && part < kNumParts) controllers_[part] = c;
-    }
+    /// One part's wheels, pedals and pressure. Audio thread; a held note follows them.
+    ///
+    /// THE SUSTAIN PEDAL IS IN HERE, as foot switch 1. While a voice's layer is sustained its key-up is
+    /// remembered instead of acted on, and the call that lifts the pedal releases every such voice.
+    void setPartControllers(int part, const PartControllers& c) noexcept;
     [[nodiscard]] PartControllers partControllers(int part) const noexcept {
         return part >= 0 && part < kNumParts ? controllers_[part] : PartControllers{};
     }
@@ -307,6 +308,8 @@ public:
 
     // ---------------- diagnostics, not on the audio path ----------------
     int activeVoiceCount() const noexcept;
+    /// Voices not yet released: under a key, or under the pedal. Parked notes count.
+    int heldVoiceCount() const noexcept;
     int pendingVoiceCount() const noexcept;
     unsigned long long stealCount() const noexcept { return steals_; }
     unsigned long long droppedNoteCount() const noexcept { return dropped_; }
@@ -333,6 +336,8 @@ private:
         /// `Bank::Preset::trimGain`, copied in with the rest of the selection so the audio
         /// thread reads one cache line and never walks back into the Bank for a level.
         float         trimGain{1.0f};
+        /// Some layer of this preset has a cord to Key Sustain. See `sustained`.
+        bool          pedalWired{false};
     };
 
     /// WHICH BANK EACH PART NAMES, readable from another thread without touching `slots_`.
@@ -355,7 +360,11 @@ private:
         std::uint8_t velocity{0};
         std::uint8_t part{0};
         std::uint8_t bus{0};
-        std::uint32_t layer{0};   ///< which of the preset's layers, 0-based
+        std::uint8_t played{0};   ///< the key as it arrived, before the part's transpose
+        bool keyUp{false};        ///< the key came up during the fade, and the pedal is holding the note
+        bool pedalWired{false};
+        const LayerEdits*       edits{nullptr};
+        const PerformanceEdits* allEdits{nullptr};
         float panTrim{0.0f};
         float gain{0.0f};
         bool valid{false};
@@ -375,9 +384,16 @@ private:
     /// Voices currently sounding or fading for `part`.
     int  voicesHeldBy(int part) const noexcept;
 
-    void startVoice(int voice, int part, const SampleRef* sample, std::uint8_t rootKey,
-                    std::uint8_t note, std::uint8_t velocity, float gain,
-                    const LayerProgram* program, std::uint32_t layer) noexcept;
+    void startVoice(int voice, const Pending& note) noexcept;
+
+    /// Is the pedal holding this layer's notes right now?
+    ///
+    /// On the instrument the pedal is a patch cord, foot switch 1 to Key Sustain, and 92,176 of the
+    /// library's 104,329 layers carry it at +100. So a layer with the cord sustains, and a layer without
+    /// it in a preset where others have it was left out on purpose. A preset with no such cord anywhere
+    /// sustains on controller 64 directly, because a pedal that does nothing reads as a broken pedal.
+    [[nodiscard]] bool sustained(int part, const LayerProgram* program, const LayerEdits* edits,
+                                 bool pedalWired) const noexcept;
     void launchPending() noexcept;
 
     VoiceGroup<kLanes>& group(int voice) noexcept { return groups_[voice / kLanes]; }
@@ -408,25 +424,21 @@ private:
     PlayerEdits     edits_[kEditSlots]{};
     int             editSlot_ = 0;
     PartControllers controllers_[kNumParts]{};
-    /// Everything a lane has to be pointed at before its note starts. ONE function, called from
-    /// both places a voice starts: the macros used to be wired in only one of them, the one that
-    /// runs after a voice is stolen, so on an ordinary note the macro knobs did nothing.
-    ///
     /// The Synth page's four tabs are the preset's first four layers. Layers past the fourth, which
     /// only kits have, answer the performance strip and have no page of their own.
-    void attachLane(int voice, int part, std::uint32_t layer) noexcept {
-        const PlayerEdits& e = edits_[editSlot_];
-        group(voice).setLaneMacroOffsets(laneOf(voice), macroOffsets_[part]);
-        group(voice).setLaneContext(laneOf(voice),
-                                    part == 0 && layer < kEditLayers ? &e.layer[layer] : nullptr,
-                                    part == 0 ? &e.all : nullptr, &controllers_[part]);
+    [[nodiscard]] const LayerEdits* layerEditsFor(int part, std::uint32_t layer) const noexcept {
+        return part == 0 && layer < static_cast<std::uint32_t>(kEditLayers)
+                   ? &edits_[editSlot_].layer[layer] : nullptr;
     }
     float macroValue_[kNumMacros]{};
     /// The part the knobs reach, or -1 for every part. Defaults to part 0, which is the only
     /// part a session without an editor can be playing on its own.
     int   macroScopePart_ = 0;
 
-    std::uint8_t  note_[kMaxVoices]{};
+    std::uint8_t  played_[kMaxVoices]{};    ///< the key that started it, which its key-up will name
+    bool          keyUp_[kMaxVoices]{};     ///< key up, held by the pedal
+    bool          pedalWired_[kMaxVoices]{};
+    const LayerEdits* voiceEdits_[kMaxVoices]{};
     std::uint8_t  part_[kMaxVoices]{};      ///< which part owns the voice in this slot
     std::uint64_t order_[kMaxVoices]{};     ///< note-on sequence number; 0 == never used
     Pending       pending_[kMaxVoices]{};

@@ -91,6 +91,14 @@ struct PartControllers {
     float pitchWheel{0.0f};      ///< -1..1
     float modWheel{0.0f};        ///< 0..1
     float pressure{0.0f};        ///< 0..1
+    float pedal{0.0f};           ///< the continuous pedal, controller 4, 0..1
+    float volume{1.0f};          ///< controller 7
+    float pan{0.5f};             ///< controller 10
+    /// Foot switches 1 to 3, which the instrument takes from controllers 64, 65 and 66: 0 or 1. The
+    /// first is the sustain pedal.
+    float foot[3]{};
+    /// The same three as flip-flops: each press turns it over.
+    float footFlip[3]{};
 };
 
 

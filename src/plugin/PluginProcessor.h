@@ -96,6 +96,10 @@ public:
         return engine.playerEdits();
     }
 
+    /// Voices whose key is down, or held by the pedal. For the host rig: once every key and the pedal are
+    /// up this is zero, or a note is stuck.
+    [[nodiscard]] int heldVoicesForTest() const noexcept { return engine.heldVoiceCount(); }
+
     std::function<void()> onPatternChanged;
 
     /// How many layers part 1's preset has, and so how many of the Synth page's tabs have something
@@ -462,6 +466,17 @@ private:
     /// note hangs for the rest of the session. Selecting a preset whose patch turns the arp on is
     /// enough to reach it, which is the ordinary way a player meets this.
     void releaseAllPlayedKeys() noexcept;
+    /// The same for one part, its pedal included. For a part that has just left its MIDI channel, whose
+    /// key-ups and pedal release will now never reach it. Audio thread.
+    void releasePart(int part) noexcept;
+    /// The sustain pedal came up while the arpeggiator has the keys. Audio thread.
+    void liftArpPedal(int offset) noexcept;
+    /// Each part's channel as of the last block, -1 before the first. Audio thread only.
+    std::array<int, proteus::VoiceEngine::kNumParts> lastChannel{};
+    /// While the arpeggiator has the keys, the pedal holds them for it: keys let go with the pedal down
+    /// stay in the arp until it lifts. Audio thread only.
+    bool arpPedalDown{ false };
+    std::array<bool, 128> arpKeysOnPedal{};
     /// Renders `count` samples. `right` is null on a mono host. Audio thread.
     void renderSpan(float* left, float* right, int count) noexcept;
 

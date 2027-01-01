@@ -63,10 +63,14 @@ void VoiceEngine::clearMacros() noexcept {
 void VoiceEngine::reset() noexcept {
     for (int g = 0; g < kNumGroups; ++g) groups_[g].reset();
     for (int v = 0; v < kMaxVoices; ++v) {
-        note_[v]  = 0;
-        order_[v] = 0;
+        played_[v] = 0;
+        keyUp_[v]  = false;
+        order_[v]  = 0;
         pending_[v] = Pending{};
     }
+    // A pedal whose release was never delivered must not outlive a restart.
+    for (auto& c : controllers_)
+        for (float& f : c.foot) f = 0.0f;
     nextOrder_ = 1;
 }
 
@@ -116,6 +120,13 @@ bool VoiceEngine::publishPreset(int part, const Bank* bank, std::uint16_t preset
     slot.layerCount  = p.layerCount;
     slot.presetIndex = presetIndex;
     slot.trimGain    = p.trimGain > 0.0f ? p.trimGain : 1.0f;
+    slot.pedalWired  = false;
+    for (std::uint32_t i = 0; i < p.layerCount && !slot.pedalWired; ++i) {
+        const LayerProgram* lp = bank->layerProgram(p.firstLayer + i);
+        for (std::size_t k = 0; lp != nullptr && lp->valid && k < lp->cords.count; ++k)
+            slot.pedalWired = slot.pedalWired || (lp->cords.cord[k].dest == ModDest::KeySustain
+                                                  && lp->cords.cord[k].source != ModSource::Off);
+    }
 
     // The mirror goes up BEFORE the selection, and comes down AFTER it, so a reclaimer that sees
     // "not referenced" can never be looking at a part that is about to start using this bank.
@@ -222,7 +233,8 @@ int VoiceEngine::chooseVictim(int preferPart) const noexcept {
         const int owner = part_[v];
         const bool prot = (owner != preferPart) && (held[owner] <= kPartVoiceFloor);
         const bool foreign = owner != preferPart;
-        const bool voiceHeld = !group(v).released(lane);
+        // A note only the pedal is holding goes before one under a finger.
+        const bool voiceHeld = !group(v).released(lane) && !keyUp_[v];
         const float level = group(v).level(lane);
         const bool parked = pending_[v].valid;
 
@@ -247,42 +259,82 @@ int VoiceEngine::chooseVictim(int preferPart) const noexcept {
     return best;
 }
 
-void VoiceEngine::startVoice(int voice, int part, const SampleRef* sample, std::uint8_t rootKey,
-                             std::uint8_t note, std::uint8_t velocity, float gain,
-                             const LayerProgram* program, std::uint32_t layer) noexcept {
-    note_[voice]  = note;
-    part_[voice]  = static_cast<std::uint8_t>(part);
-    order_[voice] = nextOrder_++;
-    pending_[voice] = Pending{};
-    // Routing and pan are latched into the lane BEFORE the note starts, because startModulated()
-    // reads both while it builds the voice. A part re-routed mid-note therefore finishes where it
-    // began rather than jumping bus under the player, which is the same rule the filter's type
-    // and Q already follow.
-    group(voice).setLaneBus(laneOf(voice), parts_[part].outputBus);
-    group(voice).setLanePanTrim(laneOf(voice), parts_[part].pan);
-    attachLane(voice, part, layer);
-    group(voice).startModulated(laneOf(voice), sample, rootKey, note, velocity, gain, program,
-                                defaultEnv_);
+void VoiceEngine::startVoice(int voice, const Pending& n) noexcept {
+    const int lane = laneOf(voice);
+    auto&     g    = group(voice);
+    played_[voice]     = n.played;
+    part_[voice]       = n.part;
+    keyUp_[voice]      = n.keyUp;
+    pedalWired_[voice] = n.pedalWired;
+    voiceEdits_[voice] = n.edits;
+    order_[voice]      = nextOrder_++;
+    pending_[voice]    = Pending{};
+    // Everything a lane has to be pointed at is set BEFORE the note starts, because startModulated()
+    // reads it while it builds the voice. The bus and pan are those the part had when the note was
+    // PLAYED, not when a stolen voice's fade happened to finish, and a part re-routed mid-note finishes
+    // where it began, which is the rule the filter's type and Q already follow.
+    g.setLaneBus(lane, n.bus);
+    g.setLanePanTrim(lane, n.panTrim);
+    g.setLaneMacroOffsets(lane, macroOffsets_[n.part]);
+    g.setLaneContext(lane, n.edits, n.allEdits, &controllers_[n.part]);
+    g.startModulated(lane, n.sample, n.rootKey, n.note, n.velocity, n.gain, n.program, n.env);
 }
 
 void VoiceEngine::launchPending() noexcept {
     for (int v = 0; v < kMaxVoices; ++v) {
         if (!pending_[v].valid) continue;
         if (group(v).active(laneOf(v))) continue;   // still fading
-
         const Pending p = pending_[v];
-        pending_[v] = Pending{};
-        note_[v]  = p.note;
-        part_[v]  = p.part;
-        order_[v] = nextOrder_++;
-        // The bus and pan the part had WHEN THE NOTE WAS PLAYED, not when its fade happened to
-        // finish. Re-reading parts_[] here would let a part re-routed during the 4 ms steal fade
-        // move a note the player has already committed to.
-        group(v).setLaneBus(laneOf(v), p.bus);
-        group(v).setLanePanTrim(laneOf(v), p.panTrim);
-        attachLane(v, p.part, p.layer);
-        group(v).startModulated(laneOf(v), p.sample, p.rootKey, p.note, p.velocity, p.gain,
-                                p.program, p.env);
+        startVoice(v, p);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The sustain pedal
+// ---------------------------------------------------------------------------
+
+bool VoiceEngine::sustained(int part, const LayerProgram* program, const LayerEdits* edits,
+                            bool pedalWired) const noexcept {
+    const PartControllers& c = controllers_[part];
+    if (program == nullptr || !pedalWired) return c.foot[0] >= 0.5f;
+
+    float sum = 0.0f;
+    for (std::size_t i = 0; i < kMaxCords; ++i) {
+        ModCord cord = i < program->cords.count ? program->cords.cord[i] : ModCord{};
+        if (edits != nullptr && edits->anyCord && i < static_cast<std::size_t>(kUserCordCount))
+            cord = editedCord(cord, edits->cord[i]);
+        if (cord.dest != ModDest::KeySustain) continue;
+        const int src = static_cast<int>(cord.source);
+        float v = 0.0f;
+        if (src >= static_cast<int>(ModSource::FootSwitch1) && src <= static_cast<int>(ModSource::FootSwitch3))
+            v = c.foot[src - static_cast<int>(ModSource::FootSwitch1)];
+        else if (src >= static_cast<int>(ModSource::FootSwitchFlipFlop1)
+                 && src <= static_cast<int>(ModSource::FootSwitchFlipFlop3))
+            v = c.footFlip[src - static_cast<int>(ModSource::FootSwitchFlipFlop1)];
+        else if (cord.source == ModSource::ModWheel) v = c.modWheel;
+        else if (cord.source == ModSource::Pedal)    v = c.pedal;
+        else if (cord.source == ModSource::Pressure) v = c.pressure;
+        // No other source can hold a key. A constant one would hold it for ever, and a stuck note is
+        // graded with a crash (docs/11).
+        sum += v * cord.amount01;
+    }
+    return sum > 0.0f;
+}
+
+void VoiceEngine::setPartControllers(int part, const PartControllers& c) noexcept {
+    if (part < 0 || part >= kNumParts) return;
+    controllers_[part] = c;
+    for (int v = 0; v < kMaxVoices; ++v) {
+        const int lane = laneOf(v);
+        Pending& p = pending_[v];
+        if (p.valid && p.keyUp && p.part == part && !sustained(part, p.program, p.edits, p.pedalWired)) {
+            p = Pending{};
+            ++dropped_;
+        }
+        if (!keyUp_[v] || part_[v] != part || !group(v).active(lane)) continue;
+        if (sustained(part, group(v).program(lane), voiceEdits_[v], pedalWired_[v])) continue;
+        keyUp_[v] = false;
+        if (!group(v).released(lane)) group(v).release(lane);
     }
 }
 
@@ -302,7 +354,8 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
     if (note < ps.keyLow || note > ps.keyHigh) return;
     if (velocity < ps.velLow || velocity > ps.velHigh) return;
 
-    int shifted = static_cast<int>(note) + ps.transpose;
+    const std::uint8_t played = note;
+    const int shifted = static_cast<int>(note) + ps.transpose;
     if (shifted < 0 || shifted > 127) return;   // transposed off the keyboard: no voice, no note
     note = static_cast<std::uint8_t>(shifted);
 
@@ -332,7 +385,8 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
         if (layer.firstZone + layer.zoneCount > zones.size()) continue;
 
         // The Synth page's On switch. Off costs no voice and no zone slot.
-        const int enable = part == 0 && li < kEditLayers ? edits_[editSlot_].layer[li].enable : 0;
+        const LayerEdits* const edits = layerEditsFor(part, li);
+        const int enable = edits != nullptr ? edits->enable : 0;
         if (enable < 0) continue;
 
         // The layer's Transpose slides the keyboard under its instrument, so it chooses which zone is
@@ -399,29 +453,34 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
                                         ? kVoiceHeadroom * partGain
                                         : gain;
 
+            Pending p{};
+            p.sample   = zone.sample;
+            p.program  = program;
+            p.env      = defaultEnv_;
+            p.rootKey  = zone.rootKey;
+            p.note     = note;
+            p.played   = played;
+            p.velocity = velocity;
+            p.part     = static_cast<std::uint8_t>(part);
+            p.bus      = ps.outputBus;
+            p.panTrim  = ps.pan;
+            p.gain     = voiceGain;
+            p.edits    = edits;
+            p.allEdits = part == 0 ? &edits_[editSlot_].all : nullptr;
+            p.pedalWired = sel->pedalWired;
+            p.valid    = true;
+
             int voice = allocateVoice();
             if (voice >= 0) {
-                startVoice(voice, part, zone.sample, zone.rootKey, note, velocity, voiceGain,
-                           program, li);
+                startVoice(voice, p);
             } else {
                 voice = chooseVictim(part);
                 if (pending_[voice].valid) ++dropped_;
                 ++steals_;
                 // Fade the victim, park the new note, start it when the fade ends.
                 group(voice).fadeOut(laneOf(voice), kStealFadeSeconds);
-                Pending& p = pending_[voice];
-                p.sample   = zone.sample;
-                p.env      = defaultEnv_;
-                p.rootKey  = zone.rootKey;
-                p.note     = note;
-                p.velocity = velocity;
-                p.part     = static_cast<std::uint8_t>(part);
-                p.bus      = ps.outputBus;
-                p.panTrim  = ps.pan;
-                p.gain     = voiceGain;
-                p.program  = program;
-                p.layer    = li;
-                p.valid    = true;
+                keyUp_[voice]   = false;
+                pending_[voice] = p;
             }
             ++started;
         }
@@ -431,42 +490,37 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
 void VoiceEngine::noteOff(int part, std::uint8_t note) noexcept {
     if (part < 0 || part >= kNumParts) return;
 
-    // Transpose again, the same way noteOn() did, so the key-up finds the note the key-down
-    // actually started. Without this a part with a non-zero transpose holds every note forever,
-    // which docs/11 grades with a crash.
-    const int shifted = static_cast<int>(note) + parts_[part].transpose;
-    if (shifted < 0 || shifted > 127) return;
-    note = static_cast<std::uint8_t>(shifted);
-
+    // Matched on the key as it was PLAYED, so a part whose transpose moved while the key was down still
+    // releases the note that key started.
     for (int v = 0; v < kMaxVoices; ++v) {
         const int lane = laneOf(v);
-        if (part_[v] != part) continue;
-        if (pending_[v].valid && pending_[v].note == note) {
-            // Released before its fade finished: it never sounds. Dropping it is the
-            // only alternative to a note that starts after its own key is up.
-            pending_[v] = Pending{};
-            ++dropped_;
+        Pending& p = pending_[v];
+        if (p.valid && p.part == part && p.played == note && !p.keyUp) {
+            // Released before its fade finished. Unless the pedal has it, it never sounds: the only
+            // alternative is a note that starts after its own key is up.
+            if (sustained(part, p.program, p.edits, p.pedalWired)) p.keyUp = true;
+            else { p = Pending{}; ++dropped_; }
         }
-        if (group(v).active(lane) && note_[v] == note && !group(v).released(lane))
-            group(v).release(lane);
+        if (part_[v] != part || played_[v] != note || keyUp_[v]) continue;
+        if (!group(v).active(lane) || group(v).released(lane)) continue;
+        if (sustained(part, group(v).program(lane), voiceEdits_[v], pedalWired_[v])) keyUp_[v] = true;
+        else group(v).release(lane);
     }
 }
 
 void VoiceEngine::allNotesOff() noexcept {
-    for (int v = 0; v < kMaxVoices; ++v) {
-        group(v).kill(laneOf(v));
-        pending_[v] = Pending{};
-        note_[v] = 0;
-    }
+    for (int part = 0; part < kNumParts; ++part) allNotesOff(part);
 }
 
 void VoiceEngine::allNotesOff(int part) noexcept {
     if (part < 0 || part >= kNumParts) return;
     for (int v = 0; v < kMaxVoices; ++v) {
+        // Two questions, not one: a parked note and the voice it stole can belong to different parts.
+        if (pending_[v].valid && pending_[v].part == part) pending_[v] = Pending{};
         if (part_[v] != part) continue;
         group(v).kill(laneOf(v));
-        pending_[v] = Pending{};
-        note_[v] = 0;
+        keyUp_[v]  = false;
+        played_[v] = 0;
     }
 }
 
@@ -522,6 +576,13 @@ int VoiceEngine::activeVoiceCount() const noexcept {
     int n = 0;
     for (int v = 0; v < kMaxVoices; ++v)
         if (group(v).active(laneOf(v))) ++n;
+    return n;
+}
+
+int VoiceEngine::heldVoiceCount() const noexcept {
+    int n = 0;
+    for (int v = 0; v < kMaxVoices; ++v)
+        if (pending_[v].valid || group(v).held(laneOf(v))) ++n;
     return n;
 }
 

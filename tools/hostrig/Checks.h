@@ -121,6 +121,10 @@ void checkLibrary(Report&, const Options&);
 /// edit must end with the preset it was made to, and a saved session must bring it back.
 void checkPresetEdits(Report&, const Options&);
 
+/// The sustain pedal: holds, lets go, strands nothing under random playing, and holds the arp's keys
+/// rather than its notes.
+void checkSustain(Report&, const Options&);
+
 /// A hash of what every sampled preset sounds like with nothing touched, for comparing two builds.
 void checkFingerprint(Report&, const Options&);
 

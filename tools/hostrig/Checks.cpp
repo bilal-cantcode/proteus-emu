@@ -4926,6 +4926,144 @@ void checkPresetEdits(Report& report, const Options& opt)
 }
 
 // ---------------------------------------------------------------------------------------------
+// The sustain pedal, through the processor: it holds, it lets go, and it never strands a note.
+// ---------------------------------------------------------------------------------------------
+void checkSustain(Report& report, const Options& opt)
+{
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("sustain-pedal", "no audible bank: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+    proc.setArpEnabled(false);
+    const int presets = static_cast<int>(proc.getPresetTree().presetCount());
+
+    // --- held, and released by the pedal, on a spread of presets --------------------------------------
+    // A preset whose voices end by themselves, as a drum's do, has nothing for the pedal to hold, so what
+    // counts is that the pedal keeps more sounding than the same notes without it.
+    int tried = 0, held = 0, letGo = 0;
+    for (int i = 0; i < presets; i += std::max(1, presets / 40)) {
+        proc.setPartPreset(0, i);
+        proc.setArpEnabled(false);
+        const auto after = [&](bool pedal) {
+            rig.cc(120, 0);
+            rig.renderBlocks(2);
+            if (pedal) rig.cc(64, 127);
+            rig.chordOn(55, 4);
+            rig.renderBlocks(20);
+            rig.chordOff(55, 4);
+            // Long enough for a release to finish, or nearly: the slow ones are compared like with like.
+            rig.renderBlocks(300);
+            return rig.activeVoices();
+        };
+        const int without = after(false), with = after(true);
+        if (with == 0 && without == 0) continue;
+        ++tried;
+        if (with > without) ++held;
+        rig.cc(64, 0);
+        rig.renderBlocks(300);
+        if (rig.activeVoices() <= without) ++letGo;
+    }
+
+    // --- nothing is ever stranded --------------------------------------------------------------------
+    // Random playing with the pedal, both transposes and the part's channel moving, more notes than
+    // voices, and the arp cutting in and out. Then every key and the pedal come up, and it must go quiet.
+    std::mt19937 rng{ 20270101u };
+    const auto roll = [&rng](int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); };
+    int rounds = 0, stranded = 0;
+    std::string where;
+    for (int round = 0; round < 60; ++round) {
+        proc.setPartPreset(0, roll(std::max(1, presets)));
+        const bool arp = round % 3 == 2;
+        std::array<std::array<bool, 128>, 2> down{};
+        for (int step = 0; step < 120; ++step) {
+            const int part = roll(2), key = 24 + roll(72), ch = part + 1;
+            switch (roll(12)) {
+                case 0: rig.ccCh(ch, 64, 127); break;
+                case 1: rig.ccCh(ch, 64, 0); break;
+                case 2: rig.setParamValue("part" + juce::String(ch) + "_setup_transpose",
+                                          static_cast<float>(roll(25) - 12)); break;
+                case 3: rig.setParamValue("global_master_transpose", static_cast<float>(roll(25) - 12)); break;
+                case 4: if (arp) proc.setArpEnabled(roll(2) == 0); break;
+                case 5: if (roll(8) == 0) rig.setParamValue("part2_setup_channel", static_cast<float>(1 + roll(3)));
+                        break;
+                default: {
+                    bool& isDown = down[static_cast<std::size_t>(part)][static_cast<std::size_t>(key)];
+                    if (isDown) rig.noteOffCh(ch, key); else rig.noteOnCh(ch, key, 60 + roll(60));
+                    isDown = !isDown;
+                }
+            }
+            rig.renderBlocks(1 + roll(3));
+        }
+        for (int part = 0; part < 2; ++part) {
+            for (int key = 0; key < 128; ++key)
+                if (down[static_cast<std::size_t>(part)][static_cast<std::size_t>(key)])
+                    rig.noteOffCh(part + 1, key);
+            rig.ccCh(part + 1, 64, 0);
+        }
+        rig.renderBlocks(1);
+        proc.setArpEnabled(false);
+        ++rounds;
+        // Nothing may still be HELD. A long release is allowed to ring, so ask the engine which.
+        rig.renderBlocks(4);
+        if (const int stuck = proc.heldVoicesForTest(); stuck > 0) {
+            ++stranded;
+            if (where.empty()) where = " (first in round " + std::to_string(round) + ", "
+                                     + std::to_string(stuck) + " voices)";
+        }
+        rig.cc(120, 0);
+        rig.ccCh(2, 120, 0);
+        rig.setParamValue("part2_setup_channel", 2.0f);
+        rig.setParamValue("part1_setup_transpose", 0.0f);
+        rig.setParamValue("part2_setup_transpose", 0.0f);
+        rig.setParamValue("global_master_transpose", 0.0f);
+        rig.renderBlocks(2);
+    }
+
+    // --- the pedal holds the arp's keys, not its notes ---------------------------------------------------
+    std::string arpText = "arp not checked: no pattern here";
+    bool arpOk = true;
+    {
+        proc.setPartPreset(0, 0);
+        rig.setParamValue("seq_arp_mode", 1.0f);            // Up, so no pattern library is needed
+        rig.setParamValue("seq_feel_hold", 0.0f);
+        rig.setParamValue("seq_sync_midi_channel", 1.0f);
+        proc.setArpEnabled(true);
+        rig.renderBlocks(2);
+        rig.chordOn(60, 3);
+        rig.renderBlocks(4);
+        rig.cc(64, 127);
+        rig.renderBlocks(1);
+        rig.chordOff(60, 3);
+        int most = 0;
+        for (int b = 0; b < 400; ++b) { rig.renderBlocks(1); most = std::max(most, proc.heldVoicesForTest()); }
+        int still = 0;
+        for (int b = 0; b < 200; ++b) { rig.renderBlocks(1); still = std::max(still, proc.heldVoicesForTest()); }
+        rig.cc(64, 0);
+        rig.renderBlocks(300);
+        const int afterwards = proc.heldVoicesForTest();
+        proc.setArpEnabled(false);
+        rig.renderBlocks(4);
+        // Three keys, so at most a note or two at a time; with the pedal reaching the engine it was all
+        // of them, for ever.
+        arpOk = still > 0 && most <= 16 && afterwards == 0 && proc.heldVoicesForTest() == 0;
+        arpText = "arp with the keys let go under the pedal: still playing, " + std::to_string(most)
+                + " voices held at most, " + std::to_string(afterwards) + " after the pedal lifts";
+        if (still == 0) arpText = "THE ARP STOPPED when the keys were let go under the pedal";
+    }
+
+    const std::string detail = std::to_string(held) + " of " + std::to_string(tried)
+        + " presets sound longer with the pedal down, and " + std::to_string(letGo)
+        + " let go when it lifts; " + std::to_string(stranded) + " of " + std::to_string(rounds)
+        + " rounds of random playing left a note held" + where + "; " + arpText;
+    // Some presets leave the pedal unpatched or end on their own, so most is the bar and not all.
+    if (stranded > 0 || letGo != tried || held * 2 < tried || !arpOk) report.fail("sustain-pedal", detail);
+    else report.pass("sustain-pedal", detail);
+}
+
+// ---------------------------------------------------------------------------------------------
 // One number for "what the plugin sounds like with nothing touched". Two builds that print the same
 // number render every sampled preset bit for bit alike, which is how a change that claims to alter
 // nothing proves it. Not a verdict: it reports, and the reader compares.

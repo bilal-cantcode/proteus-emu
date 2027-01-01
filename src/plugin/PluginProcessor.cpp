@@ -148,6 +148,7 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     viewState.setProperty("arpField", 0, nullptr);
 
     partPreset.fill(-1);
+    lastChannel.fill(-1);
     for (auto& part : sounding) part.fill(kNotSounding);
 
     // Parameter pointers are resolved once, here. `getRawParameterValue` hashes a string, which
@@ -353,6 +354,8 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     // behind at the old rate.
     engine.allNotesOff();
     for (auto& part : sounding) part.fill(kNotSounding);
+    arpPedalDown = false;
+    arpKeysOnPedal.fill(false);
     lastEnvRates.fill(-1.0f);   // forces the envelope to be rebuilt on the first block
     lastFilterType = -1;     // ...and the filter type to be pushed again at the new rate
 
@@ -459,6 +462,11 @@ void ProteusEmuProcessor::latchParameters() noexcept
         // the channel number. Defaults to the part number (see ParameterLayout.cpp), which is
         // what makes the out-of-the-box map "part N answers channel N" with nothing configured.
         const int channel = juce::jlimit(0, 16, readInt(pp.channel, part + 1));
+        // A part that has just changed channel will never hear its keys or its pedal come up.
+        if (channel != lastChannel[static_cast<std::size_t>(part)]) {
+            if (lastChannel[static_cast<std::size_t>(part)] >= 0) releasePart(part);
+            lastChannel[static_cast<std::size_t>(part)] = channel;
+        }
         if (channel > 0)
             channelParts[static_cast<std::size_t>(channel - 1)] |=
                 static_cast<std::uint16_t>(1u << static_cast<unsigned>(part));
@@ -734,6 +742,22 @@ void ProteusEmuProcessor::handleMidiForPart(int part, const std::uint8_t* data,
                     engine.setPartControllers(part, c);
                     return;
                 }
+                case 4: case 7: case 10: {
+                    auto c = engine.partControllers(part);
+                    const float v = static_cast<float>(data[2] & 0x7F) / 127.0f;
+                    (data[1] == 4 ? c.pedal : data[1] == 7 ? c.volume : c.pan) = v;
+                    engine.setPartControllers(part, c);
+                    return;
+                }
+                case 64: case 65: case 66: {  // foot switches 1 to 3, and 64 is the sustain pedal
+                    auto c = engine.partControllers(part);
+                    const int n   = (data[1] & 0x7F) - 64;
+                    const float v = (data[2] & 0x7F) >= 64 ? 1.0f : 0.0f;
+                    if (v > c.foot[n]) c.footFlip[n] = 1.0f - c.footFlip[n];
+                    c.foot[n] = v;
+                    engine.setPartControllers(part, c);
+                    return;
+                }
                 case 120:  // All Sound Off
                 case 121:  // Reset All Controllers
                 case 123:  // All Notes Off
@@ -784,15 +808,30 @@ void ProteusEmuProcessor::releaseKey(int part, int playedNote) noexcept
     engine.noteOff(part, sounded);
 }
 
+void ProteusEmuProcessor::releasePart(int part) noexcept
+{
+    for (std::uint8_t& slot : sounding[static_cast<std::size_t>(part)]) {
+        if (slot == kNotSounding) continue;
+        engine.noteOff(part, slot);
+        slot = kNotSounding;
+    }
+    // After the keys, so that what the pedal was holding goes with them.
+    auto c = engine.partControllers(part);
+    for (float& f : c.foot) f = 0.0f;
+    engine.setPartControllers(part, c);
+}
+
 void ProteusEmuProcessor::releaseAllPlayedKeys() noexcept
 {
-    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
-        for (std::size_t key = 0; key < sounding[static_cast<std::size_t>(part)].size(); ++key) {
-            std::uint8_t& slot = sounding[static_cast<std::size_t>(part)][key];
-            if (slot == kNotSounding) continue;
-            engine.noteOff(part, slot);
-            slot = kNotSounding;
-        }
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) releasePart(part);
+}
+
+void ProteusEmuProcessor::liftArpPedal(int offset) noexcept
+{
+    arpPedalDown = false;
+    for (std::size_t key = 0; key < arpKeysOnPedal.size(); ++key)
+        if (arpKeysOnPedal[key]) arpPlayer.noteOff(static_cast<int>(key), offset);
+    arpKeysOnPedal.fill(false);
 }
 
 void ProteusEmuProcessor::renderSpan(float* left, float* right, int count) noexcept
@@ -2199,6 +2238,7 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
             arpSink.out = &arpScratch;
             arpPlayer.allNotesOff(0, arpSink);
             arpPlayer.reset();
+            liftArpPedal(0);
             arpSink.out = nullptr;
             midi.addEvents(arpScratch, 0, numSamples, 0);
             arpWasEnabled = false;
@@ -2222,6 +2262,7 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
             arpScratch.clear();
             arpSink.out = &arpScratch;
             arpPlayer.allNotesOff(0, arpSink);
+            liftArpPedal(0);
             arpSink.out = nullptr;
             midi.addEvents(arpScratch, 0, numSamples, 0);
         }
@@ -2235,19 +2276,38 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
         // that key's key-up is about to be swallowed -- so it would never stop, and every note
         // played afterwards would pile on top of it. Release them here instead, while the key-up
         // path still works, and the arp starts from silence as the hardware's does.
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+            arpPedalDown = arpPedalDown || engine.partControllers(part).foot[0] >= 0.5f;
         releaseAllPlayedKeys();
     }
     arpWasEnabled = true;
 
     // The player's keys drive the arp instead of the engine. Everything else -- CCs, panic,
     // program change -- passes straight through untouched.
+    //
+    // EXCEPT THE SUSTAIN PEDAL, which holds the player's KEYS down and not the notes the pattern makes
+    // from them. Left to reach the engine it would hold every step the arp plays, and the riff would
+    // pile up into one chord until the voices ran out.
     arpScratch.clear();
     for (const juce::MidiMessageMetadata m : midi) {
         const juce::MidiMessage msg = m.getMessage();
         const int at = juce::jlimit(0, numSamples, m.samplePosition);
-        if (msg.isNoteOn())        arpPlayer.noteOn(msg.getNoteNumber(), msg.getVelocity(), at);
-        else if (msg.isNoteOff())  arpPlayer.noteOff(msg.getNoteNumber(), at);
-        else                       arpScratch.addEvent(msg, at);
+        const auto key = static_cast<std::size_t>(juce::jlimit(0, 127, msg.getNoteNumber()));
+        if (msg.isNoteOn()) {
+            if (arpKeysOnPedal[key]) arpKeysOnPedal[key] = false;     // it never went up, to the arp
+            else                     arpPlayer.noteOn(msg.getNoteNumber(), msg.getVelocity(), at);
+        } else if (msg.isNoteOff()) {
+            if (arpPedalDown) arpKeysOnPedal[key] = true;
+            else              arpPlayer.noteOff(msg.getNoteNumber(), at);
+        } else if (msg.isController() && msg.getControllerNumber() == 64) {
+            if (msg.getControllerValue() >= 64) arpPedalDown = true;
+            else                                liftArpPedal(at);
+        } else {
+            if (msg.isController() && (msg.getControllerNumber() == 120 || msg.getControllerNumber() == 121
+                                       || msg.getControllerNumber() == 123))
+                liftArpPedal(at);
+            arpScratch.addEvent(msg, at);
+        }
     }
 
     arpSink.out     = &arpScratch;

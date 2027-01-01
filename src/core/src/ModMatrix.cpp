@@ -219,17 +219,8 @@ bool isNoteOnSource(ModSource s) noexcept {
 bool isModSourceLive(ModSource s) noexcept {
     switch (s) {
         case ModSource::ReleaseVelocity:
-        case ModSource::Pedal:
         case ModSource::PresetLagOut:
         case ModSource::PresetRampOut:
-        case ModSource::FootSwitch1:
-        case ModSource::FootSwitch2:
-        case ModSource::FootSwitch3:
-        case ModSource::FootSwitchFlipFlop1:
-        case ModSource::FootSwitchFlipFlop2:
-        case ModSource::FootSwitchFlipFlop3:
-        case ModSource::MidiVolume:
-        case ModSource::MidiPan:
         case ModSource::KeyGlide:
         case ModSource::ClockOctalWhole:
         case ModSource::ClockQuadWhole:
@@ -248,7 +239,6 @@ bool isModSourceLive(ModSource s) noexcept {
 
 bool isModDestLive(ModDest d) noexcept {
     switch (d) {
-        case ModDest::KeySustain:
         case ModDest::Glide:
         case ModDest::ChorusAmount:
         case ModDest::SampleLoop:
