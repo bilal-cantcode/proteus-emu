@@ -1,0 +1,349 @@
+// The effects rack. Nothing here compares with the instrument: there is no recording of it.
+// These pin the promises the audio thread needs: bounded, click-free, silent when it should be.
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+#include <vector>
+
+#include "proteus/Effects.h"
+#include "proteus/ParameterIds.h"
+
+using namespace proteus;
+
+namespace {
+
+struct Noise {
+    std::uint32_t state{0x9E3779B9u};
+    float next() noexcept
+    {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return static_cast<float>(state) * (2.0f / 4294967295.0f) - 1.0f;
+    }
+};
+
+struct Stereo {
+    std::vector<float> l, r;
+    explicit Stereo(std::size_t n) : l(n, 0.0f), r(n, 0.0f) {}
+};
+
+/// Runs a mono signal into the chosen sends and returns what the rack added to silence.
+Stereo render(EffectsRack& rack, const std::vector<float>& in, bool toA, bool toB, int block = 256)
+{
+    Stereo out(in.size());
+    for (std::size_t at = 0; at < in.size(); at += static_cast<std::size_t>(block)) {
+        const int n = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(block), in.size() - at));
+        const float* x = in.data() + at;
+        rack.process(nullptr, nullptr, toA ? x : nullptr, toA ? x : nullptr, toB ? x : nullptr,
+                     toB ? x : nullptr, out.l.data() + at, out.r.data() + at, n);
+    }
+    return out;
+}
+
+/// Reverberation time from the backward-integrated impulse response, fitted from -5 to -35 dB.
+double measuredRt60(const Stereo& h, double sampleRate)
+{
+    std::vector<double> energy(h.l.size());
+    double sum = 0.0;
+    for (std::size_t i = h.l.size(); i-- > 0;) {
+        sum += static_cast<double>(h.l[i]) * h.l[i] + static_cast<double>(h.r[i]) * h.r[i];
+        energy[i] = sum;
+    }
+    std::size_t from = 0, to = 0;
+    for (std::size_t i = 0; i < energy.size(); ++i) {
+        const double db = 10.0 * std::log10(energy[i] / sum + 1.0e-30);
+        if (from == 0 && db < -5.0) from = i;
+        if (db < -35.0) { to = i; break; }
+    }
+    return 2.0 * static_cast<double>(to - from) / sampleRate;
+}
+
+/// Seconds to the last sample within 60 dB of the loudest.
+double lastAudible(const Stereo& h, double sampleRate)
+{
+    float top = 0.0f;
+    for (std::size_t i = 0; i < h.l.size(); ++i) top = std::max({ top, std::fabs(h.l[i]), std::fabs(h.r[i]) });
+    for (std::size_t i = h.l.size(); i-- > 0;)
+        if (std::max(std::fabs(h.l[i]), std::fabs(h.r[i])) > top * 0.001f) return static_cast<double>(i) / sampleRate;
+    return 0.0;
+}
+
+bool isPlainReverb(int a) { return (a >= 1 && a <= 6) || (a >= 13 && a <= 27) || (a >= 31 && a <= 35); }
+bool isEcho(int a) { return a == 7 || a == 8 || a >= 36; }
+bool isGate(int a) { return a == 29 || a == 30; }
+
+}  // namespace
+
+TEST_CASE("effects: each A algorithm's impulse response lasts about as long as asked", "[effects]")
+{
+    constexpr double sr = 48000.0;
+    EffectsRack rack;
+    rack.prepare(sr, 256);
+    for (int algorithm = 1; algorithm <= kFxAlgorithmCountA; ++algorithm) {
+        for (int decay : { 20, 60 }) {
+            EffectsSettings s;
+            s.algorithmA = algorithm;
+            s.decay = decay;
+            s.hfDamp = 0;
+            rack.setSettings(s);
+            rack.reset();
+            const double asked = EffectsRack::decaySeconds(algorithm, decay);
+            std::vector<float> impulse(static_cast<std::size_t>(sr * (asked * 2.0 + 1.5)), 0.0f);
+            if (isGate(algorithm))  // a gate needs a sound to follow: a 20 ms burst
+                std::fill(impulse.begin(), impulse.begin() + 960, 0.5f);
+            else
+                impulse[0] = 1.0f;
+            const Stereo h = render(rack, impulse, true, false);
+            INFO("algorithm " << algorithm << " decay " << decay << " asked " << asked);
+            if (isPlainReverb(algorithm)) {
+                const double got = measuredRt60(h, sr);
+                INFO("measured RT60 " << got);
+                CHECK(got > asked * 0.6);
+                CHECK(got < asked * 1.5);
+            } else if (isEcho(algorithm)) {
+                // The last echo inside -60 dB falls within a step of the asked time.
+                const double got = lastAudible(h, sr);
+                INFO("last audible " << got);
+                CHECK(got > asked * 0.5);
+                CHECK(got < asked * 1.6 + 0.7);
+            } else if (isGate(algorithm)) {
+                const double got = lastAudible(h, sr);
+                INFO("last audible " << got);
+                CHECK(got > asked * 0.7);
+                CHECK(got < asked + 0.2);
+            } else {  // taps and reverse
+                const double got = lastAudible(h, sr);
+                INFO("last audible " << got);
+                CHECK(got > asked * 0.7);
+                CHECK(got < asked * 1.2 + 0.02);
+            }
+        }
+    }
+}
+
+TEST_CASE("effects: every algorithm pair is finite and bounded at every rate", "[effects]")
+{
+    float loudest = 0.0f;
+    bool finite = true;
+    for (double sr : { 44100.0, 48000.0, 96000.0 }) {
+        EffectsRack rack;
+        rack.prepare(sr, 512);
+        EffectsAdjust wild;
+        wild.reverbMix = 100.0f;
+        wild.reverbTime = 20.0f;
+        wild.reverbDamping = 0.0f;
+        wild.delayMix = 100.0f;
+        wild.delayFeedback = 95.0f;
+        wild.delayHfDamp = 0.0f;
+        wild.chorusMix = 100.0f;
+        wild.chorusDepth = 100.0f;
+        wild.chorusRate = 10.0f;
+        wild.chorusFeedback = -95.0f;
+
+        Noise noise;
+        std::vector<float> in(512), l(512), r(512);
+        auto run = [&](int blocks) {
+            for (int b = 0; b < blocks; ++b) {
+                for (auto& v : in) v = noise.next() >= 0.0f ? 1.0f : -1.0f;  // full-scale
+                l = in;
+                r = in;
+                rack.process(l.data(), r.data(), in.data(), in.data(), in.data(), in.data(), l.data(), r.data(), 512);
+                for (int i = 0; i < 512; ++i) {
+                    const float wetL = l[static_cast<std::size_t>(i)] - in[static_cast<std::size_t>(i)];
+                    const float wetR = r[static_cast<std::size_t>(i)] - in[static_cast<std::size_t>(i)];
+                    finite = finite && std::isfinite(wetL) && std::isfinite(wetR);
+                    loudest = std::max({ loudest, std::fabs(wetL), std::fabs(wetR) });
+                }
+            }
+        };
+
+        rack.setAdjust(wild);
+        for (int a = 0; a <= kFxAlgorithmCountA; ++a) {
+            for (int b = 0; b <= kFxAlgorithmCountB; ++b) {
+                const int delay = (a + b) % 2 == 0 ? 127 : -13;
+                rack.setSettings({ a, 90, 0, 127, b, 127, 127, delay });
+                run(4);
+            }
+        }
+        // Feedback builds slowly, so give each algorithm a few seconds of its own.
+        for (int i = 1; i <= kFxAlgorithmCountA; ++i) {
+            rack.setSettings({ i, 90, 0, 127, 1 + (i - 1) % kFxAlgorithmCountB, 127, 127, 1 });
+            run(static_cast<int>(sr * 3.0 / 512.0));
+        }
+    }
+    std::printf("[effects] loudest wet sample with everything at worst case: %.2f\n", static_cast<double>(loudest));
+    CHECK(finite);
+    CHECK(loudest < 24.0f);
+}
+
+TEST_CASE("effects: a distortion algorithm does not blow the level up", "[effects]")
+{
+    EffectsRack rack;
+    rack.prepare(48000.0, 256);
+    Noise noise;
+    std::vector<float> in(48000);
+    for (auto& v : in) v = noise.next();
+    for (int b = 28; b <= 32; ++b) {
+        rack.setSettings({ 1, 0, 0, 0, b, 127, 3, 0 });
+        rack.reset();
+        const Stereo out = render(rack, in, false, true);
+        float top = 0.0f;
+        for (float v : out.l) top = std::max(top, std::fabs(v));
+        INFO("algorithm B " << b);
+        CHECK(top < 1.0f);
+        CHECK(top > 0.01f);
+    }
+}
+
+TEST_CASE("effects: changing algorithm under a held note does not click", "[effects]")
+{
+    constexpr double sr = 48000.0;
+    constexpr int block = 128;
+    EffectsRack rack;
+    rack.prepare(sr, block);
+    std::vector<float> in(block), l(block), r(block);
+    double phase = 0.0;
+    float previous = 0.0f, steady = 0.0f, switching = 0.0f;
+
+    auto run = [&](int blocks, float& worst) {
+        for (int b = 0; b < blocks; ++b) {
+            for (auto& v : in) {
+                v = 0.25f * static_cast<float>(std::sin(phase));
+                phase += 2.0 * 3.14159265358979 * 220.0 / sr;
+            }
+            std::fill(l.begin(), l.end(), 0.0f);
+            std::fill(r.begin(), r.end(), 0.0f);
+            rack.process(nullptr, nullptr, in.data(), in.data(), in.data(), in.data(), l.data(), r.data(), block);
+            for (float v : l) {
+                worst = std::max(worst, std::fabs(v - previous));
+                previous = v;
+            }
+        }
+    };
+
+    // Step once through every algorithm, off the distortions, whose own waveform is steep. Each
+    // is given time for its first echoes, so a click played back late is counted too.
+    for (int i = 0; i < 88; ++i) {
+        const int a = 1 + i % kFxAlgorithmCountA;
+        const int b = 1 + i % 27;
+        rack.setSettings({ a, 50, 64, 40, b, 40, 10, 0 });
+        run(8, switching);   // the fade and the fade in
+        run(240, steady);    // 640 ms: past the longest echo a preset can ask of B
+    }
+    std::printf("[effects] largest sample-to-sample step: settled %.4f, switching %.4f\n",
+                static_cast<double>(steady), static_cast<double>(switching));
+    // A 220 Hz sine at 0.25 itself moves 0.0072 per sample.
+    CHECK(switching < 0.04f);
+}
+
+TEST_CASE("effects: tails end in exact silence and the rack goes idle", "[effects]")
+{
+    constexpr double sr = 48000.0;
+    EffectsRack rack;
+    rack.prepare(sr, 512);
+    for (int a : { 6, 7, 25, 35, 44 }) {
+        rack.setSettings({ a, 90, 0, 127, 21, 100, 3, 127 });
+        rack.reset();
+        std::vector<float> burst(4800, 0.5f);
+        render(rack, burst, true, true);
+        CHECK_FALSE(rack.idle());
+        std::vector<float> silence(512, 0.0f);
+        int blocks = 0;
+        while (!rack.idle() && blocks < static_cast<int>(sr * 90.0 / 512.0)) {
+            render(rack, silence, true, true, 512);
+            ++blocks;
+        }
+        INFO("algorithm " << a << " idle after " << blocks * 512.0 / sr << " s");
+        REQUIRE(rack.idle());
+        const Stereo after = render(rack, silence, true, true, 512);
+        for (float v : after.l) REQUIRE(v == 0.0f);
+        for (float v : after.r) REQUIRE(v == 0.0f);
+    }
+}
+
+TEST_CASE("effects: with nothing sent, the dry signal is untouched to the bit", "[effects]")
+{
+    EffectsRack rack;
+    rack.prepare(48000.0, 512);
+    Noise noise;
+    std::vector<float> dry(4096), send(4096);
+    for (auto& v : dry) v = noise.next();
+    for (auto& v : send) v = noise.next();
+    dry[7] = -0.0f;
+
+    auto untouched = [&](const float* sendA) {
+        std::vector<float> l = dry, r = dry;
+        rack.process(l.data(), r.data(), sendA, sendA, nullptr, nullptr, l.data(), r.data(), 4096);
+        return std::memcmp(l.data(), dry.data(), 4096 * sizeof(float)) == 0
+            && std::memcmp(r.data(), dry.data(), 4096 * sizeof(float)) == 0;
+    };
+    CHECK(untouched(nullptr));
+    CHECK(rack.idle());
+
+    EffectsAdjust off;
+    off.reverbMix = 0.0f;
+    rack.setAdjust(off);
+    rack.reset();
+    CHECK(untouched(send.data()));
+}
+
+TEST_CASE("effects: the player's controls are neutral at the parameters' defaults", "[effects]")
+{
+    const EffectsAdjust a;
+    auto def = [](const char* group, const char* name) {
+        for (const auto& s : params::kFxSpecs)
+            if (std::string_view(s.section) == group && std::string_view(s.control) == name) return s.defaultValue;
+        return -1.0e9f;
+    };
+    CHECK(a.reverbMix == def("reverb", "mix"));
+    CHECK(a.reverbTime == def("reverb", "time"));
+    CHECK(a.reverbDamping == def("reverb", "damping"));
+    CHECK(a.reverbPredelay == def("reverb", "predelay"));
+    CHECK(a.delayMix == def("delay", "mix"));
+    CHECK(a.delayTime == def("delay", "time"));
+    CHECK(a.delayFeedback == def("delay", "feedback"));
+    CHECK(a.delayHfDamp == def("delay", "hf_damp"));
+    CHECK(a.chorusMix == def("chorus", "mix"));
+    CHECK(a.chorusRate == def("chorus", "rate"));
+    CHECK(a.chorusDepth == def("chorus", "depth"));
+    CHECK(a.chorusFeedback == def("chorus", "feedback"));
+
+    CHECK(EffectsRack::playerSend(0.3f, 25.0f, 25.0f) == 0.3f);
+    CHECK(EffectsRack::playerSend(0.3f, 0.0f, 25.0f) == 0.0f);
+    CHECK(EffectsRack::playerSend(0.3f, 100.0f, 25.0f) == 1.0f);
+    CHECK(EffectsRack::playerSend(0.3f, 0.0f, 0.0f) == 0.3f);
+}
+
+TEST_CASE("effects: CPU cost of both processors at 48 kHz", "[effects][cpu]")
+{
+    constexpr double sr = 48000.0;
+    constexpr int block = 256, blocks = static_cast<int>(sr * 5.0) / block;
+    EffectsRack rack;
+    rack.prepare(sr, block);
+    Noise noise;
+    std::vector<float> in(block), l(block), r(block);
+    for (auto& v : in) v = 0.3f * noise.next();
+
+    auto cost = [&](const EffectsSettings& s, bool fed) {
+        rack.setSettings(s);
+        rack.reset();
+        const float* x = fed ? in.data() : nullptr;
+        const auto start = std::chrono::steady_clock::now();
+        for (int b = 0; b < blocks; ++b)
+            rack.process(nullptr, nullptr, x, x, x, x, l.data(), r.data(), block);
+        const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
+        return 100.0 * took.count() / (blocks * block / sr);
+    };
+    const double typical = cost({ 14, 48, 64, 0, 1, 0, 3, 0 }, true);
+    const double heavy = cost({ 44, 90, 0, 127, 32, 127, 127, 127 }, true);
+    const double idle = cost({}, false);
+    std::printf("[effects] %% of one core at 48 kHz: Warm Room + Chorus %.3f, heaviest %.3f, idle %.4f\n",
+                typical, heavy, idle);
+    CHECK(heavy < 50.0);  // loose: debug and sanitiser builds run this too
+}
