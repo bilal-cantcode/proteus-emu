@@ -347,3 +347,27 @@ TEST_CASE("effects: CPU cost of both processors at 48 kHz", "[effects][cpu]")
                 typical, heavy, idle);
     CHECK(heavy < 50.0);  // loose: debug and sanitiser builds run this too
 }
+
+TEST_CASE("effects: a gated reverb opens at a low send, and still closes", "[effects]")
+{
+    constexpr double sr = 48000.0;
+    for (int algorithm : { 29, 30 }) {
+        for (float send : { 0.04f, 0.004f }) {
+            EffectsRack rack;
+            rack.prepare(sr, 256);
+            rack.setSettings({ algorithm, 54, 64, 0, 1, 0, 3, 0 });
+            std::vector<float> in(static_cast<std::size_t>(sr * 3.0), 0.0f);
+            for (std::size_t i = 0; i < 14400; ++i)  // 0.3 s of a note peaking at 0.2
+                in[i] = send * 0.2f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 220.0 * static_cast<double>(i) / sr));
+            const Stereo out = render(rack, in, true, false);
+            float top = 0.0f;
+            for (float v : out.l) top = std::max(top, std::fabs(v));
+            INFO("algorithm " << algorithm << " send " << send);
+            CHECK(top > send * 0.2f * 0.1f);
+            // Shut within the hold time of the note ending, not left ringing like a hall.
+            const double shut = 0.3 + EffectsRack::decaySeconds(algorithm, 54) + 0.2;
+            for (std::size_t i = static_cast<std::size_t>(sr * shut); i < out.l.size(); ++i)
+                REQUIRE(std::fabs(out.l[i]) < top * 0.001f);
+        }
+    }
+}

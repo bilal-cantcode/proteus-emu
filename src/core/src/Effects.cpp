@@ -28,6 +28,8 @@ std::size_t samples(float ms, float sampleRate) noexcept
 
 constexpr float kLineMs[8] = { 29.7f, 37.1f, 41.1f, 43.7f, 53.0f, 59.9f, 67.7f, 73.1f };
 constexpr float kDiffuserMs[2][2] = { { 5.1f, 12.7f }, { 6.3f, 11.3f } };
+// What opens a gate: -80 dB. The input is already scaled by the send, which can be a few percent.
+constexpr float kGateThreshold = 1.0e-4f;
 constexpr float kMaxSize = 2.5f, kMaxPredelayMs = 400.0f, kMaxEchoMs = 2000.0f;
 
 }  // namespace
@@ -191,7 +193,7 @@ void ReverbUnit::process(const float* inL, const float* inR, float* outL, float*
 
         if (hold > 0.0f) {
             // Open while the sound is there, then for the hold time after it drops away.
-            if (std::max(std::fabs(inL[s]), std::fabs(inR[s])) > 0.01f) gateAge_ = 0;
+            if (std::max(std::fabs(inL[s]), std::fabs(inR[s])) > kGateThreshold) gateAge_ = 0;
             const bool isOpen = static_cast<float>(gateAge_) < hold;
             if (gateAge_ < (1u << 30)) ++gateAge_;
             gate_ = tiny(gate_ + (isOpen ? open : close) * ((isOpen ? 1.0f : 0.0f) - gate_));
