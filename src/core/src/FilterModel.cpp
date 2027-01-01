@@ -127,6 +127,20 @@ constexpr Stub kStubs[kNumFilterTypes] = {
 void applyConventional(FilterModel& m) {
     m.refHz        = 1000.0f;
     m.freqSpanOct  = 10.0f;     // ~31 Hz .. 32 kHz, clamped to 0.45*fs
+    // 0.5 KEEPS THE RANGE OVER THE AUDIO BAND, AND THAT IS WHY IT STAYS. Fitting this against
+    // the two XL-1 renders in `reference/audio/ours` wants it at 0.0 -- `syn:Super Saw` stores
+    // Freq 0.380, which at 0.5 is a 435 Hz cutoff against that render's 4,265 Hz centroid, and
+    // at 0.0 it comes out at 1,919 Hz, far closer. The `[freqfit]` test in test_voice.cpp prints
+    // the sweep. IT IS STILL WRONG TO MOVE IT, because with the centre at 0 the axis spans
+    // refHz .. refHz*2^10, so the filter cannot be asked for any cutoff below 1 kHz at all --
+    // `freq01ForHz` has no answer for 300 Hz, and three DSP tests fail on exactly that. A synth
+    // filter that cannot go below 1 kHz is broken in a way no preset mapping makes up for.
+    //
+    // So the fit is evidence that something in the Freq path is an octave or two out, and NOT
+    // evidence that this is the constant to move. The honest reading is that `refHz`,
+    // `freqSpanOct` and `freqCenter01` have never been measured as a set, and one of them cannot
+    // be fitted alone. Closing it needs a cutoff sweep rendered off the hardware at known Freq
+    // values -- docs/WORKING-LOG.md O.12.
     m.freqCenter01 = 0.5f;
     m.morphOffset  = 0.0f;
     m.morphDepth   = 0.0f;      // Freq is a plain cutoff: no morph, by design

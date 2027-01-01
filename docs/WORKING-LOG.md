@@ -1281,3 +1281,294 @@ split it exactly where you would expect: mixing across all parts, sound-shaping 
   corpus contains.
 - The in-plugin feedback button, dropped from today by the owner's own re-prioritisation.
 - Filter-code mapping via VX: `kKnownNames[256]` is still empty; 9 codes cover 94% of layers.
+
+## O.7 2027-01-01: the filter-code measurement, and exactly where it stops
+
+**Everything up to the last step now works, and none of it has to be rediscovered.**
+
+* Wine and the Proteus VX install still exist, in a Claude scratchpad rather than anywhere
+  obvious: `/private/tmp/claude-501/s/680077796101/scratchpad/{wine,wineprefix}`. Find it again
+  with `find /private/tmp/claude-501 -maxdepth 6 -type d -name drive_c`. **Do not try to install
+  Wine from Homebrew**: `wine-stable`, `wine@staging` and `wine@devel` were all disabled on
+  2026-09-01 for failing the macOS Gatekeeper check, and `brew install` refuses outright.
+* The binary to run is `Wine Staging.app/Contents/Resources/wine/bin/wine`, **not**
+  `Contents/MacOS/wine` — the latter is the .app launcher and answers any argument with
+  "Application could not be started".
+* VX starts, raises one modal "The audio system could not be initialized" (no audio device under
+  Wine; harmless, it is not needed to read names), and opens with `Xtreme Lead-1.exb` already
+  loaded. Its preset tree reads back in bank order, so tree position == our preset index.
+* `tools/codemap` is new and is the other half: for one `.exb` it lists which presets carry which
+  stored filter code, preferring **single-layer** presets so that whatever the reference screen
+  shows can only be that layer's filter. Targets already picked out of Xtreme Lead-1:
+  code 0 -> preset 9 `led:Wet`, code 1 -> preset 21 `syn:Synthex 80's`.
+
+**Where it stops, and it is the same wall as M.4.** Double-clicking a preset opens its editor on
+the **Preset Globals** page — `Equal Temperament`, the transpose fields, and the sixteen
+controller slots (`Filter 127`, `Filter Q 0`, `Shape 64`, `Image 0`). Those are controller
+ASSIGNMENTS, not the voice's filter. The filter type name is on the voice page, and three ways in
+were tried and closed:
+
+1. **Screenshot the window** — `winctl shot` returns an all-black bitmap. VX renders through
+   Wine's Metal/Vulkan backend and `BitBlt` sees nothing. There is no picture to click against.
+2. **Drive the menus** — `winctl` grew a `menu` command for this (and a `cmd` to post
+   `WM_COMMAND`). `GetMenu` returns NULL on the frame, the MDI frame, the MDI client and the
+   editor alike: VX is fully skinned and has no Win32 menu bar at all.
+3. **Expand the preset in the tree** — presets have no children. The left panel's other two
+   trees are a file browser (the import tab) and an empty one.
+
+What is left is the owner-drawn page switcher inside the editor, which has to be found among the
+`Afx:...:83:`/`:8b:` controls by position and clicked blind, since there is no usable screenshot.
+That is the next session's first job, and it is the ONLY thing between here and the mapping.
+
+**`preset-filter` is a new host-rig check and it measures the whole library, not one ROM.**
+17 ROMs, 104,329 layers: 0 resolve to a model, 51,648 are bypass, **52,681 (50%) play unfiltered
+because their stored code has no model**. 53 distinct codes unresolved; codes 0, 1 and 18 alone
+are 43,189 layers. Worst ROM is SP-1200 at 100%. It fails today by design and goes green when the
+mapping closes. An earlier draft of this check asserted on `Rig::getParam`, which returns the
+NORMALISED value — it read 1.0 as "shut" when 1.0 is fully open, and reported a failure that was
+not there. Measure the stored codes, not a knob.
+
+**Still true, and the reason this must not be half-landed:** the names and the Freq axis are one
+piece of work. Switching codes on alone made a factory preset 26x quieter, because the median
+stored `frequency01` for code 0 is 0.000 and `ZPlaneFilter` reads 0 as a closed cutoff.
+
+## O.8 The VX manual corroborates the code structure — a hypothesis, still not a measurement
+
+The Proteus VX installer ships E-MU's own manual (`Manual/English/Manual.pdf`). Its filter table
+lists the types with GENERIC names -- `2-pole Lowpass`, `4-pole Lowpass`, `6-pole Lowpass`,
+`2-pole Highpass`, `4-pole Highpass`, `2-pole Bandpass`, `4-pole Bandpass`, `Contrary Band pass`,
+the SweptEQs -- where the XL-7 manual gives the same filters their marketing names (`Smooth`,
+`Classic`, `Steeper`, `Shallow`, `Deeper`, `Band-pass1`, `Band-pass2`, `ContraBand`). Two
+documents, independently written, ordering and grouping the same set.
+
+Put the family SIZES from the manuals beside the codes the corpus actually uses:
+
+| family | members, per both manuals | codes observed in 17 ROMs |
+|---|---|---|
+| LPF | 8 (Smooth .. BassBox-303) | 0, 1, 2 |
+| HPF | **2** (Shallow, Deeper) | **8, 9** |
+| BPF | **3** (Band-pass1, Band-pass2, ContraBand) | **16, 17, 18** |
+| EQ+ | first three are the 6-pole Swept set | 32, 33, 34 |
+
+The high-pass family has exactly two members and exactly two codes, and it starts at 8 -- which is
+where it lands if the low-pass family reserves eight slots. Band-pass has exactly three members
+and exactly three codes. That is the low bits indexing WITHIN a family, and it reads
+`0 = Smooth`, `1 = Classic`, `2 = Steeper`, `8 = Shallow`, `9 = Deeper`, `16 = Band-pass1`.
+
+**This is stronger than ADR 0003 §1's argument, and it is still not ground truth.** §1 split the
+codes on their top two bits and got 11/9/33; this splits them on family and the member counts
+match two independent sources. But the family BASES are 0, 8, 16, 32, 64, 72, 80, and no clean
+rule produces that sequence -- 16 to 32 skips sixteen for a family of three, 32 to 64 skips
+thirty-two for a family of nine. Until that is explained or measured, a base that is one step out
+puts every filter in that family one row out, which ADR 0003 rightly calls worse than selecting
+none. NOTHING HAS BEEN WRITTEN INTO `kKnownNames`.
+
+**The one test that would settle it, and it needs no screen reading.** Drive VX backwards: set a
+layer's filter to a named type, save the bank, and read the stored byte with `tools/codemap`.
+Set `Smooth`, see whether 0 comes back. That is pure black box, it confirms or kills the table in
+one step, and repeated fifty times it closes the whole mapping rather than three families. VX has
+no menu bar, but it is MFC: `winctl`'s new `cmd` command posts `WM_COMMAND`, and Save is the
+standard id 57603, so saving needs no click. The only missing piece is still reaching the page
+where the filter is set (O.7).
+
+**Reverse engineering the VX binary was considered and rejected on both counts.** It is against
+the project's clean-room rule, which is what keeps this repo publishable under GPLv3; and it
+would not answer the question anyway -- a string table gives fifty names in some order, not the
+sparse bit-fielded code that indexes them. Getting that needs the lookup table and the code
+around it, which is the part the rule exists to forbid.
+
+## O.9 Cracking the skinned UI: what is now possible, and what still is not
+
+**New capability, and it is the real gain: VX's command ids are readable.** It has no menu bar,
+but it has three standard `ToolbarWindow32` controls, and a toolbar will name its buttons'
+command ids. `winctl` grew `tb <hwnd>` (TB_BUTTONCOUNT / TB_GETBUTTON through the same
+`VirtualAllocEx` path the tree reader uses) and `cmd <hwnd> <id>` (posts `WM_COMMAND`). The main
+toolbar `ToolbarWindow32` under the ReBar holds 27 buttons:
+
+```
+32784 32782 32783 | 32809 32810 32811 | 57635 57634 57637 | 57643 57644
+| 32922* 32923 32924 | 59409 59408 59410 59411 | 32988 | 57667
+```
+
+`32922/32923/32924` and `32948/32949/32950` (second toolbar) are TBSTYLE_CHECK radio groups with
+the first of each checked. The `576xx` ids are standard MFC. **`32784` opens the File > Open
+dialog** -- learned by posting it, which is also the lesson below.
+
+**Three more routes closed, so nobody tries them again.**
+
+1. **`PrintWindow` does not help.** `shot` already calls `PrintWindow(h, mdc, PW_RENDERFULLCONTENT)`
+   with a `PrintWindow(h, mdc, 0)` fallback before `GetDIBits`. It still returns an all-black
+   bitmap. Wine's Mac driver does not render this window into a DC by any route available here.
+   There is no picture of VX to be had from inside the prefix.
+2. **Neither radio group switches the editor's page.** Posted with a preset editor open; the
+   window tree is unchanged and no filter name appears anywhere in it at any depth.
+3. **Depth was not the problem.** The earlier dumps defaulted to two levels; re-dumped at twelve
+   (1,532 windows with no editor, 1,010 with one) and the voice page is not present-but-hidden.
+   It is not instantiated until something navigates to it.
+
+**The mistake worth recording.** Sweeping unknown command ids into a running app with a file open
+is not exploration, it is a random edit. It opened a File dialog and two more windows, left VX in
+a state where `tvdbl` stopped opening editors, and rewrote `Xtreme Lead-1.exb`'s timestamp --
+which looked exactly like a truncated save and was not: the bank re-loads with 512 presets,
+1372/1372 samples and byte-identical render RMS on four presets. No data was lost, but only by
+luck. **Do not post an id you have not identified while a bank is loaded.** Identify it first
+against a scratch copy, or not at all.
+
+**What is left.** The page switcher is drawn inside the editor's client area rather than being a
+child window, so it answers mouse position, not a command. Reaching it needs `winctl` to post
+`WM_LBUTTONDOWN/UP` with a real `lParam` position (today `lclick` sends 0,0) and then a grid
+probe -- blind, because there is no screenshot. That is worth doing only against a COPY of a bank
+in a throwaway prefix, never the library.
+
+## O.10 The blocker is not the code mapping. It is one hand-designed constant.
+
+**The filter chunk decodes correctly.** Raw `E5Fl` payload, confirmed against 1,146 chunks in
+Xtreme Lead-1:
+
+```
+00 00 00 01 | 01 | 3f 2a aa ab | 00 00 00 00
+version       code  Freq float    Q float
+```
+
+`PresetParams::decodeFilter` reads exactly those offsets, and the values are exactly n/255
+(0.235294 = 60/255, 0.047059 = 12/255), matching the manual's 0..255 Freq range. Nothing is
+misaligned and nothing is dead data. 400 of 1,146 layers sweep Freq; 746 sit at 0.
+
+**And 741 of those 746 have a LIVE filter code, not bypass.** Only 5 are code 127. So on real
+hardware, 741 layers of one ROM play through a live filter with Freq at 0 -- and they are plainly
+not silent on the machine. **Freq 0 is not a closed cutoff.**
+
+**What our engine does with Freq 0:** `FilterModel.cpp applyConventional` sets
+`refHz = 1000, freqSpanOct = 10, freqCenter01 = 0.5`, and `ZPlaneFilter` computes
+`base = refHz * 2^(freqSpanOct * (f01 - freqCenter01))`. At f01 = 0 that is
+`1000 * 2^-5 = 31 Hz`. A lowpass at 31 Hz is silence. **That is the entire "routing eight codes
+made one preset 26x quieter" result**, and it has nothing to do with which model a code names.
+Those three constants carry `Provenance::HandDesigned` -- they were never measured.
+
+**This overturns O.8.** That section argued from two manuals that code 0 = Smooth (2-pole LPF),
+code 1 = Classic (4-pole LPF). If that were right, 455 layers in this one ROM would ship with a
+lowpass shut. Far more likely: **code 0 is a second way of writing "no filter"**, alongside 127 --
+a default that was never set, rather than a selection. The manual argument only ever constrained
+the GROUPING; it said nothing about which code is the group's zero, and I read more into it than
+it carries. O.8's table should be treated as unproven, not as a near-miss.
+
+**What this changes about the work.** The next step is no longer "read names off Proteus VX". It
+is:
+
+1. Decide what Freq 0 means for a live filter, which is a question about `freqCenter01` /
+   `freqSpanOct` / `refHz` and is answerable by measurement against a reference render -- step 4,
+   not the code mapping.
+2. Establish whether code 0 is a filter at all, which the Freq distribution can probably settle
+   on its own: compare the Freq distribution of code 0 against code 127's, and against codes that
+   are unambiguously live.
+
+Both are pure data and DSP work in this repo. Neither needs the VX UI cracked. `preset-filter`
+stays failing and stays honest; it measures the code mapping, which is still unclosed, but the
+mapping is no longer the first thing in the way.
+
+## O.11 — Code 0 IS a filter. The hypothesis in O.10 is dead, its conclusion stands.
+
+O.10 guessed that code 0 might be a second way of writing "no filter", alongside 127. The Freq
+distribution across all 17 ROMs (104,329 layers) says no, and says it clearly.
+
+```
+ code   layers   zero%  <0.05%  median    mean    max  distinct
+  127    51648     0.2     0.2   1.000   0.969  1.000        53   <- bypass
+    0    23160    82.5    82.8   0.000   0.096  1.000       199
+    1    18658    14.8    15.1   0.541   0.589  1.000       522
+   18     1371     2.1     2.2   0.757   0.699  1.000        69
+    2     1122    61.9    64.3   0.000   0.104  1.000        72
+```
+
+**Bypass does not look like zero. Bypass looks like ONE.** Where the filter is bypassed the Freq
+field is parked wide open: median 1.000, mean 0.969, and only 0.2% of 51,648 layers hold a zero.
+That is the opposite end of the axis from code 0, which sits at zero 82.5% of the time. The two are
+not the same convention, so code 0 is not a bypass alias. Code 0 also carries 199 distinct Freq
+values (code 1 carries 522) — a do-nothing code would not be written to that precisely.
+
+So the ground established in O.10 is unchanged and is now the whole problem:
+
+**Freq 0 is a live, audible setting, and we render it as silence.**
+
+`FilterModel.cpp applyConventional` treats Freq as a plain cutoff over a 10-octave span centred at
+`freqCenter01 = 0.5`, with `morphDepth = 0.0f` and the comment "Freq is a plain cutoff: no morph, by
+design". That comment contradicts this repo's own research: `docs/05-zplane-research.md:5` —
+"There is no Morph parameter. `Freq` IS the morph axis." A morph axis at 0 is one end of a usable
+path. A cutoff at 0 under these constants is 31 Hz.
+
+Not measured, but worth recording as the first thing to test, because the bypass convention
+corroborates it: with `freqCenter01` near 0 instead of 0.5, Freq 0 lands at `refHz` (1 kHz, a sane
+neutral) and Freq 1.0 clamps wide open — which is exactly what bypass parking Freq at 1.000 means.
+Under `freqCenter01 = 0.5` the same 1.000 also reads open, but 0 reads as silence, and 23,160
+layers disagree.
+
+Two families are visible in the data and should not be flattened: zero-heavy codes
+(0, 2, 33, 133, 148, 151, 142) and swept codes (1, 18, 17, 34, 135). Whatever replaces
+`applyConventional` has to leave both audible at their commonest stored value.
+
+Status: the `preset-filter` check still fails by design. The blocker is three constants in our own
+DSP (`refHz`, `freqSpanOct`, `freqCenter01`), not the code->model mapping, and not anything in
+Proteus VX. Script kept at scratchpad `q2/dist.py`; `proteus-codemap --dist` covers one ROM.
+
+## O.12 — The filter is switched on. 96% of layers now carry their own.
+
+Three days of this log are investigation. This entry is the change, and the first thing to record
+is that **the answer was already written down**: `FilterTypeCode.cpp`'s own comment stated the
+group structure, the five confirmed absence predictions, the 26x regression and its cause. O.7
+through O.11 rediscovered it from outside. Read the file before measuring the world.
+
+### What landed
+
+1. **The code->model table**, sixteen rows (`FilterTypeCode.cpp`). A row exists only where the
+   group structure pins the class AND the model has designed frames. With bypass that is 100,377
+   of 104,329 layers, **96.2%**. `preset-filter` went from FAIL at 50% unfiltered to PASS at 4%.
+2. **The open-filter guard** (`Voice::start`). A layer storing Freq 0 with nothing active patched
+   into Filter Frequency gets an OPEN filter, not a shut one.
+3. **`hasFilterEnvelope`** (`LayerProgram.cpp`). An E5En record with no time in any of its six
+   segments was never written; pinned at full scale it dragged every NEGATIVE cord into Filter
+   Frequency down with it. `syn:Super Saw` patches FilEnvPlus at -0.860 against exactly such a
+   record. Now inert, as the volume envelope's equivalent guard has always been.
+4. **`playerFilterOverride_`** (`Voice.h`). Resolving the codes silently took the filter knobs
+   away: every note-on re-latched the preset's values over whatever the player had just dialled
+   in. The preset owns the filter on load; the player owns it after. `publishPreset` resets it.
+5. **Three macro pages** (`PerformanceStrip`): Macros, Amp Env, Filter Env, tabs in the heading
+   row so the knobs keep the 56 px of cell that `ParamKnob` needs to draw its caption.
+
+### The measurements, and the one that says stop
+
+`reference/audio/ours` holds XL-1 hardware renders of two presets. Measured centroids:
+
+| | hardware | ours, unfiltered |
+|---|---|---|
+| p004 `arp:X-light` | 5,993 Hz | 4,470 Hz |
+| `syn:Super Saw` | 4,265 Hz | 3,051 Hz |
+
+**We were already darker than the hardware with no filter in the circuit at all.** That is what
+makes the open-filter guard evidence rather than preference: a shut filter on these layers is not
+an approximation of the machine, it is the wrong direction.
+
+Fitting `freqCenter01` against those two renders wants 0.0 (Super Saw 1,919 Hz vs 131 Hz at 0.5;
+the `[freqfit]` test prints the sweep). **It was tried and reverted.** At centre 0 the axis spans
+refHz..refHz*2^10, so the filter cannot be asked for any cutoff below 1 kHz, `freq01ForHz` has no
+answer for 300 Hz, and three DSP tests fail on exactly that. A synth filter that cannot go below
+1 kHz is broken in a way no preset mapping makes up for. So the fit is evidence that something in
+the Freq path is an octave or two out; it is NOT evidence that this is the constant to move.
+`refHz`, `freqSpanOct` and `freqCenter01` have never been measured as a set and cannot be fitted
+one at a time. That needs a cutoff sweep rendered at known Freq values.
+
+### Verified
+
+Full preflight green with corpus tests on (323/323, 1 pending). Rig: `preset-filter` PASS 96%,
+`partpresets` PASS with four distinct levels and none silent, `arp-takeover`, `layer-key-window`,
+`parts`, `state`, `panic` all PASS. **`macros` now measures 5.2-5.3% RMS change against 0.5-0.8%
+before** -- macro 1 is the morph axis, and it finally has a filter to move.
+
+### Open
+
+* **Mo'Phatt renders quiet** on `partpresets` (`str:Section` RMS 0.000789). Its layers store Freq
+  0 with no active cord, so the guard opens them and the filter is NOT the cause. Not diagnosed,
+  and NOT caused by this change as far as the data shows -- Xtreme Lead-1 passes on the same check.
+* **3,952 layers (4%) still unfiltered**: codes whose class the structure pins but whose model has
+  no frames -- EQ+, PHA, FLG, REZ. That is model design work (docs/07 Tier B/C), not mapping.
+* **The Freq axis**, above. The largest remaining fidelity gap and the next real measurement.
+* `midi-panic-sequencer` is still PENDING on a message that is now stale.

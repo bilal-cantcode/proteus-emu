@@ -624,6 +624,17 @@ void ProteusEmuProcessor::releaseKey(int part, int playedNote) noexcept
     engine.noteOff(part, sounded);
 }
 
+void ProteusEmuProcessor::releaseAllPlayedKeys() noexcept
+{
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+        for (std::size_t key = 0; key < sounding[static_cast<std::size_t>(part)].size(); ++key) {
+            std::uint8_t& slot = sounding[static_cast<std::size_t>(part)][key];
+            if (slot == kNotSounding) continue;
+            engine.noteOff(part, slot);
+            slot = kNotSounding;
+        }
+}
+
 void ProteusEmuProcessor::renderSpan(float* left, float* right, int count) noexcept
 {
     if (count <= 0) return;
@@ -1701,7 +1712,20 @@ void ProteusEmuProcessor::publishPresetToParameters(int presetIndex)
         // handing that 0 to a live Z-plane model as a cutoff near-mutes them. The knobs showing
         // a value we cannot attribute is the same error as the engine playing one.
         const proteus::FilterTypeInfo info = proteus::filterTypeForCode(lp->filterTypeCode);
-        if (info.bypass || info.known) {
+        if (info.bypass) {
+            // A BYPASSED FILTER PASSES EVERYTHING, so the panel has to say so: wide open.
+            //
+            // The paragraph above stops the record's dead Freq reaching a LIVE model. It did not
+            // stop it reaching the PANEL, and the panel's Filter Freq is spent on every voice of
+            // the instrument -- so a patch parking Freq at 0.000 behind a bypassed filter shut
+            // the filter on everything, and on every patch chosen after it, because the next
+            // patch's own code often resolves to nothing and leaves the knob where it was. Whole
+            // ROMs came out dull and alike: all 32 presets sampled across Mo'Phatt pinned it at
+            // 1 of 255. Bypass means no filtering, and the honest panel value for no filtering
+            // is fully open -- not the number the record happens to store behind it.
+            set(ui::layerParamId(kDeepEditPart, layerId, "filter", "freq"), 255.0f);
+            set(ui::layerParamId(kDeepEditPart, layerId, "filter", "q"), 0.0f);
+        } else if (info.known) {
             set(ui::layerParamId(kDeepEditPart, layerId, "filter", "freq"),
                 lp->filterFreq01 * 255.0f);
             set(ui::layerParamId(kDeepEditPart, layerId, "filter", "q"),
@@ -1973,6 +1997,15 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
         }
         arpWasEnabled = false;
         return;
+    }
+    if (!arpWasEnabled) {
+        // THE EDGE WHERE NOTES USED TO HANG. From the next line on, this function eats every
+        // note-off in the buffer and the engine only ever hears what the pattern emits. Anything
+        // the engine is sounding right now was started by a key the player is still holding, and
+        // that key's key-up is about to be swallowed -- so it would never stop, and every note
+        // played afterwards would pile on top of it. Release them here instead, while the key-up
+        // path still works, and the arp starts from silence as the hardware's does.
+        releaseAllPlayedKeys();
     }
     arpWasEnabled = true;
 

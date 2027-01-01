@@ -125,6 +125,24 @@ struct LayerProgram {
     /// back is the right answer rather than a guess.
     bool hasVolumeEnvelope{false};
 
+    /// True when this layer's FILTER envelope record was actually written.
+    ///
+    /// THE SAME TEST AS `hasVolumeEnvelope`'S SECOND HALF, AND IT MATTERS MORE HERE. An E5En
+    /// record whose rate bytes were never written reads as levels with no time in any of its six
+    /// segments: a step that reaches its sustain before the first sample and waits there for the
+    /// whole note. On the volume envelope that is silence and is already guarded. On the filter
+    /// envelope it is worse than silence, because the filter envelope is not heard directly --
+    /// it is heard through a PatchCord, and those cords are OFTEN NEGATIVE (the manual says the
+    /// levels can be, xl7.txt:13684). `syn:Super Saw` patches FilEnvPlus to Filter Frequency at
+    /// -0.860 against exactly such a record, so an unwritten envelope pinned at full scale drives
+    /// the cutoff to the bottom and holds it there for every note. The real XL-1 render of that
+    /// preset has a 4,265 Hz spectral centroid, so the hardware plainly does not do this.
+    ///
+    /// A layer without one gets an INERT filter envelope rather than a default-shaped one: zero,
+    /// so a cord from it contributes nothing and the layer plays at its stored Freq. Defaulting
+    /// it to a shape instead would be choosing a modulation curve the preset never asked for.
+    bool hasFilterEnvelope{false};
+
     /// False for a default-constructed program. A voice given one of these behaves exactly as a
     /// voice with no program at all, which is what keeps an unparsed bank playable.
     bool valid{false};

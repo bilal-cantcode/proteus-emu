@@ -15,6 +15,7 @@
 //   denormals      denormals flushed per block (§2)
 //   cpu            worst-case CPU (§2, §5)
 //   keywindow      one key plays one layer of a key map, not every layer at once
+//   arptakeover    a key held when the arp switches on is released, not stranded
 //   soak           the long run: note storms, preset changes, transport (§4, §5)
 //   ui             nothing blocking the UI thread on IO (§3)
 //   write-fixture  mint a state fixture for the current (or a given) schema version
@@ -45,7 +46,7 @@ namespace {
 int usage()
 {
     std::printf("usage: proteus_hostrig <all|rates|device|state|buses|fuzz|panic|denormals|cpu|"
-                "parts|partpresets|keywindow|soak|ui|write-fixture> [options]\n"
+                "parts|partpresets|keywindow|arptakeover|presetfilter|soak|ui|write-fixture> [options]\n"
                 "       see the comment at the top of tools/hostrig/main.cpp\n");
     return 2;
 }
@@ -184,6 +185,8 @@ int main(int argc, char** argv)
     if (want("parts"))     proteus::rig::checkMultitimbralParts(report, opt);
     if (want("partpresets")) proteus::rig::checkMultitimbralPresets(report, opt);
     if (want("keywindow")) proteus::rig::checkLayerKeyWindows(report, opt);
+    if (want("arptakeover")) proteus::rig::checkArpTakeover(report, opt);
+    if (want("presetfilter")) proteus::rig::checkPresetFilter(report, opt);
     if (want("cpu"))       proteus::rig::checkWorstCaseCpu(report, opt);
     if (want("ui"))        proteus::rig::checkUiNonBlocking(report, opt);
     if (want("soak"))      proteus::rig::checkSoak(report, opt);

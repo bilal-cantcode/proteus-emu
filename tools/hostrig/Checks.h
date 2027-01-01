@@ -96,6 +96,18 @@ void checkUiNonBlocking(Report&, const Options&);
 /// writes no layer parameter chunks and so has no windows to honour.
 void checkLayerKeyWindows(Report&, const Options&);
 
+/// The edge where the arpeggiator takes the keys over. A note started before the arp was on has
+/// its key-up swallowed by `runArp` from that block on, so without a release at the edge it hangs
+/// for the rest of the session and everything played afterwards piles on top of it. Selecting a
+/// preset whose patch switches the arp on is enough to reach it.
+void checkArpTakeover(Report&, const Options&);
+
+/// Does choosing one preset after another leave the instrument sounding like those presets, or
+/// like one filter setting? Selecting a patch rewrites the panel's layer knobs from the record,
+/// and the panel's Filter Freq is applied to EVERY voice -- so a record whose stored Freq is dead
+/// data behind a bypassed filter near-mutes the whole instrument and every patch after it.
+void checkPresetFilter(Report&, const Options&);
+
 /// Writes a state fixture for the given version into `file`. Not a check: how a new version's
 /// fixture is minted when the schema is bumped.
 bool writeStateFixture(const juce::File& file, int version);

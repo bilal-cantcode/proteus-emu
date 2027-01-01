@@ -66,6 +66,7 @@ void VoiceGroup<Lanes>::prepare(double sampleRate) noexcept {
     // The filter's own prepare() parks every lane mid-range; push the group's Freq so
     // the two agree before a note is ever started.
     setFilterFreq01(filterFreq01_);
+    playerFilterOverride_ = false;   // prepare() is not the player touching the filter
 }
 
 template <int Lanes>
@@ -94,19 +95,39 @@ void VoiceGroup<Lanes>::reset() noexcept {
 template <int Lanes>
 void VoiceGroup<Lanes>::setFilterType(int modelIndex) noexcept {
     filterType_ = (modelIndex < 0 || modelIndex > kNumFilterTypes) ? 0 : modelIndex;
+    playerFilterOverride_ = true;
 }
 
 template <int Lanes>
 void VoiceGroup<Lanes>::setFilterQ01(float q01) noexcept {
     if (!(q01 > 0.0f)) q01 = 0.0f;              // also catches NaN
     filterQ01_ = q01 > 1.0f ? 1.0f : q01;
+    playerFilterOverride_ = true;
 }
+
+namespace {
+
+/// Does anything in this layer modulate the filter's cutoff?
+///
+/// WHY A VOICE HAS TO ASK. A stored Freq of 0 is the commonest value in the library, and on the
+/// hardware Freq winds down to silence (`reference/manuals/xl7.txt:19094`). A layer that stores 0
+/// therefore only makes a sound if something OPENS the filter, and the only thing that can is a
+/// PatchCord into Filter Frequency (xl7.txt:13684). So "Freq is 0" and "nothing moves Freq" are
+/// one question, not two, and the answer decides whether the preset plays or disappears.
+[[nodiscard]] bool anythingReachesFilterFreq(const LayerCords& cords) noexcept {
+    for (std::size_t i = 0; i < cords.count; ++i)
+        if (cords.cord[i].dest == ModDest::FilterFreq && cords.cord[i].isActive()) return true;
+    return false;
+}
+
+}  // namespace
 
 template <int Lanes>
 void VoiceGroup<Lanes>::setFilterFreq01(float freq01) noexcept {
     if (!(freq01 > 0.0f)) freq01 = 0.0f;        // also catches NaN
     if (freq01 > 1.0f) freq01 = 1.0f;
     filterFreq01_ = freq01;
+    playerFilterOverride_ = true;
     for (int l = 0; l < Lanes; ++l) {
         filtL_.setFreq01(l, freq01);
         filtR_.setFreq01(l, freq01);
@@ -273,8 +294,11 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     //     know which of the fifty this is, so your selection stands". The preset's Freq and Q
     //     apply either way, and both of those are PROVEN.
     const FilterTypeInfo type = filterTypeForCode(program->filterTypeCode);
-    if (type.bypass) filterType_ = 0;
-    else if (type.known) filterType_ = type.modelIndex;
+    const bool presetOwnsFilter = !playerFilterOverride_;
+    if (presetOwnsFilter) {
+        if (type.bypass) filterType_ = 0;
+        else if (type.known) filterType_ = type.modelIndex;
+    }
     // else: leave filterType_ as the engine set it.
 
     // AND LEAVE FREQ AND Q STANDING TOO, for the same reason the type is left standing.
@@ -300,9 +324,33 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     // nothing about the stored value says "closed". Resolving the codes and the Freq axis is one
     // piece of work and the same measurement; until it lands, a layer we cannot identify keeps
     // the player's own filter settings, whole.
-    if (type.bypass || type.known) {
-        filterQ01_    = program->filterQ01;
-        filterFreq01_ = program->filterFreq01;
+    // THE OPEN-FILTER GUARD. Measured, not assumed: `reference/audio/ours` holds renders of two
+    // presets from the real XL-1, and on both of them the HARDWARE IS BRIGHTER THAN OUR
+    // UNFILTERED OUTPUT -- p004 'arp:X-light' 5,993 Hz spectral centroid against our 4,470, and
+    // 'syn:Super Saw' 4,265 against our 3,051. Those were measured with this table empty, so no
+    // filter of ours was running at all. Whatever the hardware does with Freq, it cannot be
+    // shutting these layers: we are already too dark with the filter out of the circuit.
+    //
+    // So a layer that stores Freq 0 AND has nothing patched into Filter Frequency gets an OPEN
+    // filter, not a shut one. It still gets its resolved MODEL and its Q, so presets differ from
+    // one another by filter character as they should -- what it does not get is a cutoff of zero,
+    // which is the one value the hardware renders prove wrong.
+    //
+    // This is a GUARD, not the Freq axis. It is deliberately the conservative half of the
+    // unknown: it can only ever make a layer brighter, never silent, and silence is the failure
+    // a player cannot work around. It comes out the day the axis is calibrated against a render
+    // -- see docs/WORKING-LOG.md O.12 for the two points already in hand.
+    //
+    // It also explains why switching this table on has twice looked like a 26x regression: of
+    // ORiON's four layers, every one stores Freq 0, every cord that reaches Filter Frequency has
+    // amount 0.000, and TEN MORE CORDS PER LAYER WERE DROPPED for an unrecognised source or
+    // destination byte. One of those ten may well be what opens it on the hardware. Until the
+    // cord map is complete, dropping a cord must not be allowed to mute a preset.
+    if (presetOwnsFilter && (type.bypass || type.known)) {
+        filterQ01_ = program->filterQ01;
+        const bool shutWithNothingToOpenIt =
+            !(program->filterFreq01 > 0.0f) && !anythingReachesFilterFreq(program->cords);
+        filterFreq01_ = shutWithNothingToOpenIt ? 1.0f : program->filterFreq01;
     }
 
     // The amplitude envelope is the preset's volume envelope; the layer's own volume and the
@@ -326,9 +374,16 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     // `filtL_.setFreq01(l, baseFreq01_[l] + mod)`. The stored 0 arrived one control block later
     // by a second road, so the measured levels did not move by a single sample. Measured over
     // 7,331 presets: with the latch guarded alone, mean peak 1.068; with this guarded too, 1.449.
-    if (type.bypass || type.known) {
-        baseFreq01_[lane] = program->filterFreq01;
-        laneFreq01_[lane] = program->filterFreq01;
+    if (presetOwnsFilter && (type.bypass || type.known)) {
+        // Same guard as above, and it has to be repeated here for the reason the comment above
+        // this block gives: `start()` latched the player's Freq and these two lines hand the
+        // stored one back, from where the first `updateModulation()` pushes it into the live
+        // filter. Guarding one road and not the other moved the measured levels by nothing.
+        const bool shutWithNothingToOpenIt =
+            !(program->filterFreq01 > 0.0f) && !anythingReachesFilterFreq(program->cords);
+        const float freq = shutWithNothingToOpenIt ? 1.0f : program->filterFreq01;
+        baseFreq01_[lane] = freq;
+        laneFreq01_[lane] = freq;
     }
     basePan_[lane]    = static_cast<float>(program->pan) + panTrim_[lane];
 
@@ -348,7 +403,13 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     }
 
     // The two modulation envelopes start with the voice.
-    filtEnv_.noteOn(lane, program->env[static_cast<int>(ProgramEnv::Filter)]);
+    // An unwritten filter-envelope record drives nothing. See `LayerProgram::hasFilterEnvelope`:
+    // pinned at full scale it would pull every negative cord into Filter Frequency down with it.
+    static constexpr EnvShape kInertEnv{ {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+                                         {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f} };
+    filtEnv_.noteOn(lane, program->hasFilterEnvelope
+                              ? program->env[static_cast<int>(ProgramEnv::Filter)]
+                              : kInertEnv);
     auxEnv_.noteOn(lane, program->env[static_cast<int>(ProgramEnv::Auxiliary)]);
     lfo1_.noteOn(lane, program->lfo[0]);
     lfo2_.noteOn(lane, program->lfo[1]);

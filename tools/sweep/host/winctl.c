@@ -215,6 +215,67 @@ static void tvDblClick(HWND h, HTREEITEM it) {
     remoteClose(&r);
 }
 
+
+/* ---- the menu bar -------------------------------------------------------------------
+ *
+ * Added for ADR 0003 part 1. Proteus VX's preset editor opens on its Globals page and the
+ * FILTER TYPE NAME -- the one thing the filter-code mapping needs -- is on a page reached
+ * through the app's own menus. Its window renders through Wine's Metal backend, so BitBlt
+ * returns a black bitmap and there is nothing to look at; the menu is the only handle on
+ * navigation that does not need a picture of the screen.
+ */
+static void menuDump(HMENU m, int depth) {
+    if (m == NULL) return;
+    const int n = GetMenuItemCount(m);
+    for (int i = 0; i < n; ++i) {
+        char txt[256] = {0};
+        GetMenuStringA(m, (UINT)i, txt, (int)sizeof txt - 1, MF_BYPOSITION);
+        const UINT id = GetMenuItemID(m, i);
+        HMENU sub = GetSubMenu(m, i);
+        for (int d = 0; d < depth; ++d) p("  ");
+        if (sub != NULL) p("[sub] \"%s\"\n", txt);
+        else             p("id=%-6u \"%s\"\n", id, txt);
+        if (sub != NULL && depth < 3) menuDump(sub, depth + 1);
+    }
+}
+
+
+/* ---- toolbars -----------------------------------------------------------------------
+ *
+ * Proteus VX has no menu bar -- it is skinned -- but its view switching runs through a
+ * standard ToolbarWindow32, and a toolbar will tell you its buttons' command ids. Those
+ * ids are what `cmd` posts, which is how a skinned app is navigated without a picture of
+ * its screen to click on. Same cross-process trick as the tree and list readers: the
+ * TBBUTTON has to be allocated inside the owning process.
+ */
+static void tbDump(HWND h) {
+    const int n = (int)SendMessageA(h, TB_BUTTONCOUNT, 0, 0);
+    p("buttons=%d\n", n);
+    if (n <= 0) return;
+    Remote r;
+    if (!remoteOpen(h, &r, sizeof(TBBUTTON) + 512)) { p("FAIL remote\n"); return; }
+    for (int i = 0; i < n; ++i) {
+        TBBUTTON b;
+        memset(&b, 0, sizeof b);
+        if (SendMessageA(h, TB_GETBUTTON, (WPARAM)i, (LPARAM)r.mem)) {
+            SIZE_T got = 0;
+            ReadProcessMemory(r.proc, r.mem, &b, sizeof b, &got);
+        }
+        char txt[256] = {0};
+        /* TB_GETBUTTONTEXTA writes into the caller's buffer, so it needs the remote one too. */
+        void *tbuf = (char *)r.mem + sizeof(TBBUTTON);
+        const int len = (int)SendMessageA(h, TB_GETBUTTONTEXTA, (WPARAM)b.idCommand, (LPARAM)tbuf);
+        if (len > 0 && len < 250) {
+            SIZE_T got = 0;
+            ReadProcessMemory(r.proc, tbuf, txt, (SIZE_T)len, &got);
+            txt[len] = 0;
+        }
+        p("[%d] id=%-6d state=%02X style=%02X \"%s\"\n",
+          i, (int)b.idCommand, (unsigned)b.fsState, (unsigned)b.fsStyle, txt);
+    }
+    remoteClose(&r);
+}
+
 int main(void) {
     char line[1024];
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -225,6 +286,12 @@ int main(void) {
         HWND h = (HWND)(UINT_PTR)hv;
         if (!strcmp(cmd, "quit")) break;
         else if (!strcmp(cmd, "tree")) { EnumWindows(top, 0); p("ok\n"); }
+        else if (!strcmp(cmd, "menu")) { menuDump(GetMenu(h), 0); p("ok\n"); }
+        else if (!strcmp(cmd, "tb")) { tbDump(h); p("ok\n"); }
+        else if (!strcmp(cmd, "cmd")) {
+            PostMessageA(h, WM_COMMAND, (WPARAM)strtoul(arg, 0, 10), 0);
+            p("ok cmd %s\n", arg);
+        }
         else if (!strcmp(cmd, "kids")) {
             gDepth = (n >= 3) ? atoi(arg) : 2;
             if (gDepth < 1) gDepth = 1;

@@ -691,20 +691,22 @@ void ModMatrixPanel::resized()
 PerformanceStrip::PerformanceStrip(juce::AudioProcessorValueTreeState& s)
     : Panel("Performance"), state(s)
 {
+    // ---- page 0: the six macros -------------------------------------------------------------
+    pages[0].name = "Macros";
     for (int m = 1; m <= p::kNumMacros; ++m) {
         // Named for what the knob actually does, not for its number.
         auto k = std::make_unique<ParamKnob>(state, scopeParamId(p::Scope::Macro, "knob", "value", m),
                                             juce::String(proteus::VoiceEngine::kMacroName[m - 1]),
                                             true);   // bipolar: 64 is the centre and is neutral
         addAndMakeVisible(*k);
-        knobs.push_back(std::move(k));
+        pages[0].knobs.push_back(std::move(k));
 
         auto label = std::make_unique<juce::Label>();
         label->setJustificationType(juce::Justification::centred);
         label->setColour(juce::Label::textColourId, t::textDim);
         label->setInterceptsMouseClicks(false, false);
         addAndMakeVisible(*label);
-        ccLabels.push_back(std::move(label));
+        pages[0].subLabels.push_back(std::move(label));
 
         const auto ccId = scopeParamId(p::Scope::Macro, "knob", "cc", m);
         auto* ccParam = state.getParameter(ccId);
@@ -715,44 +717,137 @@ PerformanceStrip::PerformanceStrip(juce::AudioProcessorValueTreeState& s)
                 [this, slot](float v) {
                     const int cc = juce::roundToInt(v);
                     ccValues[slot].store(cc, std::memory_order_relaxed);
-                    ccLabels[slot]->setText(cc == 0 ? juce::String::fromUTF8("\xe2\x80\x94")
-                                                   : "CC " + juce::String(cc),
-                                            juce::dontSendNotification);
+                    pages[0].subLabels[slot]->setText(
+                        cc == 0 ? juce::String::fromUTF8("\xe2\x80\x94") : "CC " + juce::String(cc),
+                        juce::dontSendNotification);
                 },
                 nullptr);
             watch->sendInitialUpdate();
             ccWatches.push_back(std::move(watch));
         }
     }
+
+    // ---- pages 1 and 2: the envelopes -------------------------------------------------------
+    //
+    // PART 1, LAYER 1 -- the same scope the Synth page's own envelope panels use, so the two
+    // always show the same numbers. Parts are 1-BASED here: `SynthPage` builds every one of its
+    // LayerPanels with part 1, and `layerParamId` hands an out-of-range part straight back as an
+    // empty id, which `ParamKnob` attaches to nothing. A knob built that way still draws -- arc,
+    // caption and all -- and is simply dead, which is how this got as far as a screenshot.
+    struct Stage { const char* control; const char* caption; bool bipolar; };
+    static constexpr Stage kEnvStages[] = {
+        { "attack",  "Attack",  false },
+        { "hold",    "Hold",    false },
+        { "decay",   "Decay",   false },
+        { "sustain", "Sustain", false },
+        { "release", "Release", false },
+    };
+
+    const auto buildEnvPage = [this](int index, juce::String name, const char* section,
+                                     bool withAmount) {
+        pages[static_cast<std::size_t>(index)].name = std::move(name);
+        for (const auto& st : kEnvStages) {
+            auto k = std::make_unique<ParamKnob>(state, layerParamId(1, 1, section, st.control),
+                                                 st.caption, st.bipolar);
+            addChildComponent(*k);              // hidden until its page is selected
+            pages[static_cast<std::size_t>(index)].knobs.push_back(std::move(k));
+        }
+        if (withAmount) {
+            // The filter envelope is not heard directly -- it is heard through a PatchCord into
+            // Filter Frequency, and Amount is how far that cord opens or closes the filter. It is
+            // signed, so this one is the page's only bipolar knob. Without it the other five do
+            // nothing audible, which is why the filter page gets six knobs and the amp page five.
+            auto k = std::make_unique<ParamKnob>(state, layerParamId(1, 1, section, "amount"),
+                                                 "Amount", true);
+            addChildComponent(*k);
+            pages[static_cast<std::size_t>(index)].knobs.push_back(std::move(k));
+        }
+    };
+    buildEnvPage(1, "Amp Env", "volenv", false);
+    buildEnvPage(2, "Filter Env", "filtenv", true);
+
+    // ---- the tabs ----------------------------------------------------------------------------
+    for (int i = 0; i < 3; ++i) {
+        auto b = std::make_unique<juce::TextButton>(pages[static_cast<std::size_t>(i)].name);
+        b->setClickingTogglesState(false);
+        b->setConnectedEdges(juce::Button::ConnectedOnLeft | juce::Button::ConnectedOnRight);
+        b->onClick = [this, i] { setPage(i); };
+        addAndMakeVisible(*b);
+        tabs[static_cast<std::size_t>(i)] = std::move(b);
+    }
+    setPage(0);
+}
+
+void PerformanceStrip::setPage(int pageIndex)
+{
+    if (pageIndex < 0 || pageIndex >= static_cast<int>(pages.size())) return;
+    activePage = pageIndex;
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        const bool on = static_cast<int>(i) == activePage;
+        for (auto& k : pages[i].knobs) k->setVisible(on);
+        for (auto& l : pages[i].subLabels) l->setVisible(on);
+        if (tabs[i] != nullptr) {
+            tabs[i]->setColour(juce::TextButton::buttonColourId, on ? t::accent : t::panel);
+            tabs[i]->setColour(juce::TextButton::textColourOffId, on ? t::text : t::textDim);
+        }
+    }
+    resized();
+    repaint();
 }
 
 void PerformanceStrip::setUiScale(float s)
 {
     uiScale = s;
-    for (auto& k : knobs) k->setUiScale(s);
-    for (auto& l : ccLabels) l->setFont(t::valueFont(t::fontSize(9.5f, s, 8.5f)));
+    for (auto& page : pages) {
+        for (auto& k : page.knobs) k->setUiScale(s);
+        for (auto& l : page.subLabels) l->setFont(t::valueFont(t::fontSize(9.5f, s, 8.5f)));
+    }
     resized();
     repaint();
 }
 
-void PerformanceStrip::resized()
+int PerformanceStrip::tabStripWidth() const
 {
-    auto area = contentArea();
-    if (area.isEmpty() || knobs.empty()) return;
+    return juce::jmax(34, juce::roundToInt(56.0f * uiScale)) * 3;
+}
 
-    const int ccH = juce::roundToInt(t::fontSize(9.5f, uiScale, 8.5f) + 3.0f);
+void PerformanceStrip::layOutPage(Page& page, juce::Rectangle<int> area)
+{
+    if (area.isEmpty() || page.knobs.empty()) return;
+
+    const int ccH = page.subLabels.empty()
+                        ? 0
+                        : juce::roundToInt(t::fontSize(9.5f, uiScale, 8.5f) + 3.0f);
     const int gap = juce::jmax(2, juce::roundToInt(6.0f * uiScale));
-    const int n = static_cast<int>(knobs.size());
+    const int n = static_cast<int>(page.knobs.size());
     const int w = (area.getWidth() - gap * (n - 1)) / n;
 
     int x = area.getX();
     for (int i = 0; i < n; ++i) {
         const int width = (i == n - 1) ? area.getRight() - x : w;
         auto cell = juce::Rectangle<int>(x, area.getY(), width, area.getHeight());
-        ccLabels[static_cast<std::size_t>(i)]->setBounds(cell.removeFromBottom(ccH));
-        knobs[static_cast<std::size_t>(i)]->setBounds(cell);
+        if (ccH > 0 && static_cast<std::size_t>(i) < page.subLabels.size())
+            page.subLabels[static_cast<std::size_t>(i)]->setBounds(cell.removeFromBottom(ccH));
+        page.knobs[static_cast<std::size_t>(i)]->setBounds(cell);
         x += width + gap;
     }
+}
+
+void PerformanceStrip::resized()
+{
+    // The tabs ride in the heading row, right-aligned, so the knobs keep the whole content area.
+    auto heading = getLocalBounds().removeFromTop(headingHeight());
+    const int tabW = tabStripWidth() / 3;
+    const int tabH = juce::jmax(12, heading.getHeight() - 2);
+    int x = heading.getRight() - juce::roundToInt(4.0f * uiScale) - tabW * 3;
+    for (auto& b : tabs) {
+        if (b != nullptr) {
+            b->setBounds(x, heading.getY() + (heading.getHeight() - tabH) / 2, tabW, tabH);
+        }
+        x += tabW;
+    }
+
+    layOutPage(pages[static_cast<std::size_t>(activePage)], contentArea());
 }
 
 void PerformanceStrip::paint(juce::Graphics& g)
@@ -761,12 +856,20 @@ void PerformanceStrip::paint(juce::Graphics& g)
 
     // The CC numbers are what make this strip usable from a controller keyboard, so the heading
     // says what they are for rather than leaving six bare numbers under six knobs.
+    // Only on the macro page, and only in the room the tabs leave. The hint is about CC numbers
+    // and the envelope pages have none, so on those it would be telling the player to route a
+    // control that is not on screen. It is also right-aligned into the same corner the tabs now
+    // occupy, so it has to stop where they start or it reads as a clipped word.
+    if (activePage != 0) return;
     g.setColour(t::textDim.withAlpha(0.7f));
     g.setFont(t::uiFont(t::fontSize(9.5f, uiScale, 8.5f)));
     auto r = getLocalBounds().reduced(juce::roundToInt(8.0f * uiScale),
                                       juce::roundToInt(5.0f * uiScale));
-    g.drawText("incoming CC" + kDot + "route in Patch Cords as RT Knob N",
-               r.removeFromTop(headingHeight()), juce::Justification::centredRight, false);
+    auto row = r.removeFromTop(headingHeight());
+    row.removeFromRight(tabStripWidth() + juce::roundToInt(6.0f * uiScale));
+    if (row.getWidth() > juce::roundToInt(120.0f * uiScale))
+        g.drawText("incoming CC" + kDot + "route in Patch Cords as RT Knob N",
+                   row, juce::Justification::centredRight, false);
 }
 
 }  // namespace proteus::ui

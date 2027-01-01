@@ -119,6 +119,11 @@ bool VoiceEngine::publishPreset(int part, const Bank* bank, std::uint16_t preset
 
     // The mirror goes up BEFORE the selection, and comes down AFTER it, so a reclaimer that sees
     // "not referenced" can never be looking at a part that is about to start using this bank.
+    // A NEWLY LOADED PRESET OWNS ITS FILTER AGAIN. Whatever the player dialled in applied to the
+    // preset they were playing, exactly as the hardware's filter page edits the loaded preset; it
+    // must not follow them into the next one, or choosing a preset would stop changing the sound.
+    for (int g = 0; g < kNumGroups; ++g) groups_[g].clearPlayerFilterOverride();
+
     partBank_[part].store(bank, std::memory_order_release);
     live_[part].store(&slot, std::memory_order_release);
     return true;

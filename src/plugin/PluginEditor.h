@@ -13,6 +13,7 @@
 // MidiKeyboardComponent in namespace juce", which reads like a missing library.
 #include <juce_audio_utils/juce_audio_utils.h>
 
+#include "gui/Panels.h"
 #include "gui/PresetTreePanel.h"
 #include "gui/ArpPage.h"
 #include "gui/ProteusLookAndFeel.h"
@@ -123,6 +124,9 @@ private:
     std::unique_ptr<ParamKnob> masterVolume;
     std::unique_ptr<juce::FileChooser> fileChooser;
 
+    /// The six macro knobs. Editor furniture rather than a page's, so they are reachable from
+    /// the Synth page and the Arp page alike: this is the row a player turns mid-song.
+    PerformanceStrip performance;
     SynthPage synthPage;
     ArpPage arpPage;
 

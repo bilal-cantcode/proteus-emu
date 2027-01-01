@@ -383,6 +383,14 @@ private:
     /// Key-up for a played note number on one part, releasing whatever it is actually sounding.
     /// Audio thread.
     void releaseKey(int part, int playedNote) noexcept;
+    /// Key-up for EVERY played key on every part, whatever it is sounding. Audio thread.
+    ///
+    /// This exists for one moment: the instant the arpeggiator takes the keys over. From that
+    /// block on, `runArp` swallows note-offs and re-emits only what the pattern makes, so the
+    /// key-up for anything already sounding is destroyed before it can reach the engine and that
+    /// note hangs for the rest of the session. Selecting a preset whose patch turns the arp on is
+    /// enough to reach it, which is the ordinary way a player meets this.
+    void releaseAllPlayedKeys() noexcept;
     /// Renders `count` samples. `right` is null on a mono host. Audio thread.
     void renderSpan(float* left, float* right, int count) noexcept;
 

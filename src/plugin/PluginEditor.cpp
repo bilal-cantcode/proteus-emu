@@ -8,7 +8,7 @@ namespace t = theme;
 namespace p = params;
 
 ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
-    : AudioProcessorEditor(&proc), proteus(proc), synthPage(proc), arpPage(proc)
+    : AudioProcessorEditor(&proc), proteus(proc), performance(proc.getState()), synthPage(proc), arpPage(proc)
 {
     setLookAndFeel(&lookAndFeel);
 
@@ -144,6 +144,7 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
     addAndMakeVisible(*masterVolume);
 
     // --- pages -------------------------------------------------------------------------
+    addAndMakeVisible(performance);
     addChildComponent(synthPage);
     addChildComponent(arpPage);
 
@@ -452,6 +453,7 @@ void ProteusEmuEditor::applyScale()
     meter.setUiScale(uiScale);
     if (masterVolume) masterVolume->setUiScale(uiScale);
     if (patchVolume) patchVolume->setUiScale(uiScale);
+    performance.setUiScale(uiScale);
     synthPage.setUiScale(uiScale);
     arpPage.setUiScale(uiScale);
 
@@ -576,6 +578,20 @@ void ProteusEmuEditor::resized()
     // The keyboard gets a fixed strip at the bottom, across the whole width: it is the thing a
     // player reaches for and it should not move when pages change.
     keyboard.setBounds(r.removeFromBottom(juce::jmax(56, juce::roundToInt(72.0f * uiScale))));
+    r.removeFromBottom(gap);
+
+    // The macro knobs, directly above the keys and below both pages, so they are on screen
+    // whichever page is showing.
+    //
+    // 104 AND NOT 90, WHICH IS WHAT MAKES THE KNOBS SAY WHAT THEY DO. `ParamKnob::resized` drops
+    // its caption below kMinKnobSize + two text rows, and this strip spends a heading, a 7px
+    // inset and a CC row before the knob gets anything: at 90 the cell came out at about 48
+    // against the 56 it needs, so all six rendered as a bare arc over a number. Six unlabelled
+    // knobs is not a macro row -- it is six knobs nobody can tell apart, which is exactly how
+    // this was found. The compact height and the floor are untouched, so the 800x480 Pi layout
+    // still sheds the captions, where there genuinely is no room for them.
+    performance.setBounds(r.removeFromBottom(
+        juce::jmax(72, juce::roundToInt((compact ? 74.0f : 104.0f) * uiScale))));
     r.removeFromBottom(gap);
 
     // The picker takes a column on the left at a usable width, and is hidden entirely at the

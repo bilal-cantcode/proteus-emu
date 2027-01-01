@@ -12,6 +12,7 @@
 //     routings at an amount of exactly 0.00 for a knob to drive, so multiplying would make those
 //     patches permanently silent.
 #include "proteus/CordMap.h"
+#include "proteus/FilterModel.h"
 #include "proteus/FilterTypeCode.h"
 #include "proteus/LayerProgram.h"
 #include "proteus/Lfo.h"
@@ -553,13 +554,33 @@ TEST_CASE("the filter type code is carried and the name may answer unknown", "[f
     REQUIRE(std::string(describeFilterTypeCode(kFilterBypassCode, buf, sizeof buf)) == "Bypass");
     REQUIRE(bypass.corpusLayers == 51648);
 
-    // Every other code the corpus contains is honestly unknown, and says so WITH THE CODE IN IT,
-    // so a player reporting "this one sounds wrong" hands back the number that identifies it.
-    const FilterTypeInfo unknown = filterTypeForCode(131);
+    // The sixteen codes the group structure pins AND whose model has frames now resolve. 131 is
+    // the first of the 33 contiguous twelve-pole codes, so it is MegaSweepz, docs/07's first
+    // twelve-pole filter.
+    const FilterTypeInfo known = filterTypeForCode(131);
+    REQUIRE(known.known);
+    REQUIRE_FALSE(known.bypass);
+    REQUIRE(known.modelIndex == 4);
+    REQUIRE(std::string(describeFilterTypeCode(131, buf, sizeof buf)) == "MegaSweepz");
+    REQUIRE(filterModelImplemented(known.modelIndex));
+
+    // A code whose group is pinned but whose model has no frames stays out, and says so WITH THE
+    // CODE IN IT, so a player reporting "this one sounds wrong" hands back the number that
+    // identifies it. 66 is the VOW group's third code, which would have to be 27 MultiQVox.
+    const FilterTypeInfo unknown = filterTypeForCode(66);
     REQUIRE_FALSE(unknown.known);
     REQUIRE(unknown.modelIndex == 0);
     REQUIRE(unknown.name == nullptr);
-    REQUIRE(std::string(describeFilterTypeCode(131, buf, sizeof buf)) == "Unknown (code 131)");
+    REQUIRE(std::string(describeFilterTypeCode(66, buf, sizeof buf)) == "Unknown (code 66)");
+
+    // Every resolved code points at a model the voice filter can actually select.
+    for (int code = 0; code < 256; ++code) {
+        const auto info = filterTypeForCode(static_cast<std::uint8_t>(code));
+        if (info.known && !info.bypass) {
+            INFO("code " << code);
+            REQUIRE(filterModelImplemented(info.modelIndex));
+        }
+    }
 
     // Total: all 256 byte values get an answer and none of them throws or reads out of range.
     for (int code = 0; code < 256; ++code) {

@@ -8,6 +8,8 @@
 #include "SyntheticBank.h"
 
 #include <algorithm>
+#include <map>
+#include <utility>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -353,6 +355,7 @@ LoadOutcome loadStateAndRender(Rig& rig, const juce::MemoryBlock& block)
 }
 
 }  // namespace
+
 
 bool writeStateFixture(const juce::File& file, int version)
 {
@@ -4333,6 +4336,211 @@ void checkLayerKeyWindows(Report& report, const Options& opt)
         return;
     }
     report.pass("layer-key-window", detail);
+}
+
+// -------------------------------------------------------------------------------------------
+// The arp takeover edge
+// -------------------------------------------------------------------------------------------
+void checkArpTakeover(Report& report, const Options& opt)
+{
+    auto dir = opt.corpusRoot.getChildFile("stock-arp");
+    dir.createDirectory();
+    const StockArpCorpus corpus{ dir };
+
+    Rig rig{ dir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("arp-takeover",
+                       "the stock-arp fixture did not play: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+
+    // The library scans on its own thread and publishes through an AsyncUpdater, so pump.
+    std::shared_ptr<const proteus::ui::PatternIndex> index;
+    for (int waited = 0; waited < 150; ++waited) {
+        index = proc.getArpLibrary().getIndex();
+        if (index != nullptr && index->presetsScanned > 0 && index->entries.size() >= 2) break;
+        Rig::pump(100);
+    }
+    if (index == nullptr || index->presetsScanned == 0) {
+        report.pending("arp-takeover", "the scanner read no preset dumps from the fixture");
+        return;
+    }
+    if (!proc.setPartPreset(0, 0)) {
+        report.pending("arp-takeover", "could not select preset 0 of the fixture");
+        return;
+    }
+    Rig::pump(200);   // let the preset's own pattern publish
+
+    // The arp OFF, explicitly: `setArpEnabled(false)` also clears the patch's claim, so selecting
+    // a preset whose patch switches the arp on cannot leave it on behind this check's back.
+    proc.setArpEnabled(false);
+    rig.renderBlocks(2);
+
+    // 1. A key down while the arp is off. This is the note that used to hang.
+    rig.noteOn(60, 100);
+    rig.renderBlocks(4);
+    const int beforeTakeover = rig.activeVoices();
+    if (beforeTakeover <= 0) {
+        report.pending("arp-takeover",
+                       "the key started no voice with the arp off, so there is nothing for the "
+                       "takeover to strand");
+        return;
+    }
+
+    // 2. The arp takes over, exactly as selecting an arpeggiated preset does.
+    proc.setArpEnabled(true);
+    rig.renderBlocks(8);
+
+    // 3. The key comes up. `runArp` eats this note-off: it never reaches the engine.
+    rig.noteOff(60);
+    rig.renderBlocks(4);
+
+    // 4. Arp off again so nothing new is emitted, then a long tail. Anything still sounding was
+    //    never released and never will be.
+    proc.setArpEnabled(false);
+    rig.renderBlocks(static_cast<int>(48000.0 * 2.0 / 256.0));
+
+    const int left = rig.activeVoices();
+    if (left != 0) {
+        report.fail("arp-takeover",
+                    "a key held when the arpeggiator took over never stopped: "
+                        + std::to_string(left)
+                        + " voice(s) still sounding two seconds after the key came up and the arp "
+                          "was switched off. Its key-up was swallowed by runArp, so the engine was "
+                          "never told, and every note played afterwards stacks on top of it.");
+        return;
+    }
+
+    report.pass("arp-takeover",
+                "a key held across the arpeggiator switching on is released at the takeover "
+                "(" + std::to_string(beforeTakeover)
+                    + " voice(s) before, 0 two seconds after the key came up)");
+}
+
+// -------------------------------------------------------------------------------------------
+// Does any preset, in any ROM, get its own filter?
+// -------------------------------------------------------------------------------------------
+//
+// THE MEASUREMENT, NOT THE SYMPTOM. A player's report of this is "every preset sounds the same"
+// and "the macros do nothing", and neither is testable by listening in a check. The cause is:
+// every layer stores a filter TYPE CODE, `FilterTypeCode.cpp` resolves 1 of the 54 codes, and a
+// layer whose code does not resolve plays with no filter at all. The filter is most of what
+// separates one Proteus patch from the next, and macro 1 is the morph axis of a filter that is
+// not there -- so both reports are this one number.
+//
+// It walks EVERY ROM rather than one. A mapping closed against one bank's codes says nothing
+// about a bank built from different ones, and the codes are not evenly spread: Xtreme Lead-1
+// uses 18 of the 54, Proteus X Composer a different 18.
+void checkPresetFilter(Report& report, const Options& opt)
+{
+    if (!opt.realBank) {
+        report.pending("preset-filter",
+                       "needs real preset data -- point PROTEUS_RIG_BANK at a folder holding "
+                       "exb/. The synthetic corpus writes no filter parameter chunks.");
+        return;
+    }
+
+    // Every .exb under the bank root, which is how a player's whole library is laid out.
+    juce::Array<juce::File> banks;
+    juce::File root = opt.bankDir;
+    if (root.getChildFile("exb").isDirectory()) root = root.getChildFile("exb");
+    root.findChildFiles(banks, juce::File::findFiles, true, "*.exb");
+    if (banks.isEmpty() && opt.bankDir.existsAsFile()) banks.add(opt.bankDir);
+    if (banks.isEmpty()) {
+        report.pending("preset-filter", "no .exb found under " + root.getFullPathName().toStdString());
+        return;
+    }
+
+    std::size_t totalLayers = 0, resolved = 0, bypass = 0, unresolved = 0;
+    std::map<int, std::size_t> unresolvedByCode;
+    int romsRead = 0;
+    std::string worstRom;
+    double worstShare = -1.0;
+
+    for (const juce::File& f : banks) {
+        proteus::Bank bank;
+        std::string error;
+        if (!bank.load(f.getFullPathName().toStdString(), error)) continue;
+        ++romsRead;
+
+        std::size_t romLayers = 0, romUnresolved = 0;
+        for (const auto& lp : bank.layerPrograms()) {
+            if (!lp.valid) continue;
+            ++totalLayers;
+            ++romLayers;
+            const auto info = proteus::filterTypeForCode(lp.filterTypeCode);
+            if (info.bypass)      ++bypass;            // settled: this layer really has no filter
+            else if (info.known)  ++resolved;          // a model the engine can select
+            else {
+                ++unresolved;
+                ++romUnresolved;
+                ++unresolvedByCode[lp.filterTypeCode];
+            }
+        }
+        if (romLayers > 0) {
+            const double share = static_cast<double>(romUnresolved) / static_cast<double>(romLayers);
+            if (share > worstShare) { worstShare = share; worstRom = bank.name(); }
+        }
+    }
+
+    if (romsRead == 0 || totalLayers == 0) {
+        report.pending("preset-filter", "no ROM could be read");
+        return;
+    }
+
+    // The codes that would buy the most, so whoever closes this knows where to start.
+    std::vector<std::pair<std::size_t, int>> ranked;
+    ranked.reserve(unresolvedByCode.size());
+    for (const auto& [code, n] : unresolvedByCode) ranked.emplace_back(n, code);
+    std::sort(ranked.begin(), ranked.end(), std::greater<>());
+
+    std::string top;
+    std::size_t running = 0;
+    for (std::size_t i = 0; i < ranked.size() && i < 3; ++i) {
+        running += ranked[i].first;
+        top += (i ? ", " : "") + std::string("code ") + std::to_string(ranked[i].second) + " ("
+               + std::to_string(ranked[i].first) + ")";
+    }
+
+    const double pct = 100.0 * static_cast<double>(unresolved) / static_cast<double>(totalLayers);
+    std::string detail =
+        std::to_string(romsRead) + " ROMs, " + std::to_string(totalLayers) + " layers: "
+        + std::to_string(resolved) + " resolve to a model, " + std::to_string(bypass)
+        + " are bypass (settled), " + std::to_string(unresolved) + " ("
+        + std::to_string(static_cast<int>(pct + 0.5)) + "%) play UNFILTERED because their stored "
+          "code has no model. " + std::to_string(unresolvedByCode.size())
+        + " distinct codes unresolved; commonest " + top + " = "
+        + std::to_string(running) + " layers. Worst ROM: " + worstRom + " at "
+        + std::to_string(static_cast<int>(100.0 * worstShare + 0.5)) + "%.";
+
+    // THE BAR IS COVERAGE, NOT PERFECTION. Every layer resolving would mean all fifty models
+    // designed, and the ones still missing are whole classes (EQ+, PHA, FLG, REZ) whose frames
+    // are Tier B/C design work in docs/07, not a mapping question. What a player actually hears
+    // is the SHARE: below roughly nine layers in ten carrying their own filter, presets blur into
+    // each other and the macros have nothing to act on. So fail under 90% and name what is left.
+    const double covered = static_cast<double>(resolved + bypass) / static_cast<double>(totalLayers);
+    if (covered < 0.90) {
+        report.fail("preset-filter",
+                    "most layers still do not apply their own filter. " + detail
+                        + " This is ADR 0003 part 1 and it is what a player hears as \"every "
+                          "preset sounds the same\".");
+        return;
+    }
+    if (unresolved > 0) {
+        report.pass("preset-filter",
+                    std::to_string(static_cast<int>(100.0 * covered + 0.5))
+                        + "% of layers carry their own filter. " + detail
+                        + " The remainder are codes whose CLASS the group structure pins but "
+                          "whose model has no designed frames yet, so they are deliberately left "
+                          "unresolved rather than pointed at a filter that does not exist: a "
+                          "layer with no model plays unfiltered, which is audible and "
+                          "describable, where a layer pointed at an empty model is neither.");
+        return;
+    }
+
+    report.pass("preset-filter", "every layer's stored filter code resolves. " + detail);
 }
 
 }  // namespace proteus::rig

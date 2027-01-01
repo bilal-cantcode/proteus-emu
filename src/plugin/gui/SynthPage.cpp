@@ -112,8 +112,7 @@ SynthPage::SynthPage(ProteusEmuProcessor& proc)
       lfo1(proc.getState(), 1, 1),
       lfo2(proc.getState(), 1, 2),
       matrix(proc.getState(), 1),
-      arpStrip(proc),
-      performance(proc.getState())
+      arpStrip(proc)
 {
     layerTabs.setHeading("Layer");
     layerTabs.onChange = [this](int index) {
@@ -142,7 +141,6 @@ SynthPage::SynthPage(ProteusEmuProcessor& proc)
     addChildComponent(deepEditNotice);
 
     addAndMakeVisible(arpStrip);
-    addAndMakeVisible(performance);
 }
 
 void SynthPage::setDeepEditEnabled(bool enabled, int selectedPart1Based)
@@ -196,7 +194,6 @@ void SynthPage::setUiScale(float s)
     lfo2.setUiScale(s);
     matrix.setUiScale(s);
     arpStrip.setUiScale(s);
-    performance.setUiScale(s);
     resized();
 }
 
@@ -236,15 +233,12 @@ void SynthPage::resized()
     const int gap = juce::jmax(3, juce::roundToInt(7.0f * uiScale));
     const bool compact = getWidth() < t::kCompactWidth;
 
-    // Bottom up: the performance strip and the arp strip are fixed furniture, and the sound-design
-    // panels take whatever is left. That ordering is deliberate — the two strips are what a player
-    // touches during a song, so they never shrink to make room for an envelope.
-    // Floor of 64: the six macro knobs are the fast path a player reaches for during a song, so
-    // this strip never gives up height to a panel behind it.
-    performance.setBounds(r.removeFromBottom(
-        juce::jmax(64, juce::roundToInt((compact ? 66.0f : 82.0f) * uiScale))));
-    r.removeFromBottom(gap);
-
+    // Bottom up: the arp strip is fixed furniture and the sound-design panels take whatever is
+    // left, so a strip a player touches during a song never shrinks to make room for an envelope.
+    // The macro knobs used to sit below this one. They now belong to the editor, above the
+    // keyboard, where they are on screen whichever page is showing -- on the hardware the Quick
+    // Edit knobs are always under your hand, and a macro row you have to find a page for is a
+    // macro row nobody turns.
     // "About 150px" at the reference width, scaled, with a floor that keeps the 16 bars hittable.
     arpStrip.setBounds(r.removeFromBottom(
         juce::jmax(112, juce::roundToInt((compact ? 128.0f : 150.0f) * uiScale))));

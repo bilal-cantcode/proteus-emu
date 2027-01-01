@@ -173,6 +173,11 @@ public:
     void setFilterQ01(float q01) noexcept;         ///< latched at the next note-on
     void setFilterFreq01(float freq01) noexcept;   ///< live, every lane, per block
 
+    /// Hands the filter back to the next preset. Called by `publishPreset`: loading a preset is
+    /// the one event that means "the player has not touched this one yet".
+    void clearPlayerFilterOverride() noexcept { playerFilterOverride_ = false; }
+    [[nodiscard]] bool playerFilterOverride() const noexcept { return playerFilterOverride_; }
+
     int   filterType() const noexcept { return filterType_; }
     float filterQ01() const noexcept { return filterQ01_; }
     float filterFreq01() const noexcept { return filterFreq01_; }
@@ -347,6 +352,16 @@ private:
     float basePan_[Lanes]{};
     float baseLfoIndex_[2][Lanes]{};
     float laneFreq01_[Lanes]{};
+
+    /// True once the PLAYER has touched the filter since the last preset was published.
+    ///
+    /// A loaded preset owns its layers' filter -- that is what makes one preset sound unlike
+    /// another, and it is the whole point of resolving the codes. But the player's own filter
+    /// controls have to win after that, because on the hardware the filter page EDITS THE LOADED
+    /// PRESET rather than sitting behind it. Without this flag, resolving the codes silently took
+    /// the filter knobs away: every note-on re-latched the preset's values over whatever the
+    /// player had just dialled in, so the controls moved and nothing happened.
+    bool  playerFilterOverride_ = false;
 
     int   filterType_   = 0;      ///< what the next note-on latches; 0 == no filter
     float filterQ01_    = 0.0f;   ///< ditto

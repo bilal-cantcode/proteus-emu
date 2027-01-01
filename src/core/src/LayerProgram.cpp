@@ -118,6 +118,18 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
         for (int s = 1; s < kEnvSegments; ++s)
             if (shape.level[s] == shape.level[s - 1]) shape.seconds[s] = 0.0f;
 
+        if (slot == static_cast<int>(ProgramEnv::Filter)) {
+            // Written means: it goes somewhere (a level that is not zero) AND it takes time to
+            // get there (a rate in at least one segment). See LayerProgram.h for why the second
+            // half is not optional on this envelope.
+            bool anyLevel = false, anyTimeAnywhere = false;
+            for (int s2 = 0; s2 < kEnvSegments; ++s2) {
+                if (shape.level[s2] != 0.0f)   anyLevel = true;
+                if (shape.seconds[s2] > 0.0f)  anyTimeAnywhere = true;
+            }
+            out.hasFilterEnvelope = anyLevel && anyTimeAnywhere;
+        }
+
         if (slot == static_cast<int>(ProgramEnv::Volume)) {
             // Does this envelope ever leave zero? See LayerProgram.h: a volume envelope that
             // does not is missing data, not a silent preset.
