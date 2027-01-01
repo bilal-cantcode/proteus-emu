@@ -1,5 +1,10 @@
 # The modulation matrix — what plays, what does not, and how to finish it
 
+> **Superseded on the code numbering, 2027-01-01.** E-MU publishes every source and destination number
+> in the "Proteus Family MIDI SysEx Specification"; `CordMap.cpp` transcribes it. The statistical
+> derivation below is history. It had the wheels, pressure and knobs wrong. What it says about how the
+> matrix works still holds.
+
 The patch bay: `src/core/include/proteus/ModMatrix.h` (the engine),
 `src/core/include/proteus/CordMap.h` (the stored bytes), `src/core/include/proteus/Lfo.h`,
 `src/core/include/proteus/LayerProgram.h`.

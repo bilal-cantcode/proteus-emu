@@ -20,8 +20,9 @@
 //   mode          Up / Down / Up-Down / Fwd Assign / Bkwd Assign / Random / Pattern, plus Off.
 //                 Only Pattern plays a stored pattern; the rest generate a sequence from the
 //                 held keys and use `resolution` as the step length. Manual p230.
-//   resolution    Note Value. "Note value has no effect when the mode is set to pattern" (p231),
-//                 so in Pattern mode it is used only as the swing grid.
+//   resolution    Note Value. "Note value has no effect when the mode is set to pattern" (p231).
+//                 WE DEVIATE HERE — in Pattern mode it scales the pattern's clock. See
+//                 DEVIATION 2 below.
 //   gate          "Just as Note Value defines the length of a note, the Gate Time sets the
 //                 percentage of the Note Value time played... With a Gate Time setting of 100%
 //                 the note is held on until the next note starts" (p232). The frozen parameter
@@ -33,13 +34,47 @@
 //                 again" (p236) — so pressing a latched key again releases it.
 //   swing, sync source, tempo, MIDI channel, route.
 //
-// ONE DOCUMENTED DEVIATION. The manual warns (p239) that "The Gate function in the arpeggiator
+// DEVIATION 1. The manual warns (p239) that "The Gate function in the arpeggiator
 // MUST be set to 100% when using the tie function, otherwise the tied note is retriggered instead
 // of extended." We do not reproduce that retrigger: `proteus::flatten()` merges a tie into one
 // longer event, and gate then scales the merged length. A tied step at gate 50% therefore sounds
 // as one half-length note here and as two notes on the hardware. Reproducing it needs the tie
 // boundaries preserved through flattening, which is a change to `ArpPattern.h` — owned elsewhere,
 // and worth an ADR rather than a quiet divergence between the two files.
+//
+// DEVIATION 2: MASTER RESOLUTION SCALES A PATTERN'S CLOCK.
+//
+// WHAT THE HARDWARE DOES. Nothing. "Note value has no effect when the mode is set to pattern"
+// (p231) — a stored pattern's own per-step DUR values are the only thing that sets its rhythm,
+// and the Note Value control is inert while Pattern mode is selected. That was reproduced here
+// exactly, and measured: with `seq_arp_resolution` swept across 1/8t, 1/8, 1/4t, 1/4 and 1/2t,
+// the onsets of XLEAD pattern 29 ("LB 2", the phrase `arp:X-light` loads) came back
+// bit-identical at 0, 6000, 12000, 18000, 24000, 30000, 42000 samples. The control did nothing,
+// as designed.
+//
+// WHY WE DIFFER. The control is on the master page with a note-value list on it, next to Swing
+// and Gate, and the player reaches for it expecting the riff to re-time; being told that the
+// E-MU manual says otherwise is not an answer anyone can play. So Resolution now stretches or
+// compresses the whole pattern: every event tick, every step duration and the cycle length are
+// multiplied by `resolutionTicks / kArpPatternReferenceTicks`. A pattern of sixteenths at 1/4
+// plays at half speed as a pattern of eighths; at 1/16 it plays at double speed as
+// thirty-seconds. The RELATIVE rhythm the designer wrote — the rests, the ties, the mixed step
+// lengths — is untouched, because every tick is scaled by the same factor.
+//
+// 1/8 IS THE IDENTITY. `kArpPatternReferenceTicks` is 480, so a player who never touches
+// Resolution hears the phrase exactly as E-MU wrote it. That matters more than it looks: the
+// Note Value byte in a preset's own arpeggiator block is a don't-care field on the hardware
+// precisely BECAUSE Pattern mode ignores it, so the factory dumps carry junk there — of the 47
+// Pattern-mode arps in Xtreme Lead-1, nineteen store a quarter and `arp:X-light` stores a dotted
+// thirty-second for a phrase made entirely of sixteenths. Feeding that byte into a control that
+// now has an effect would re-time every factory riff by an arbitrary factor, so
+// `writeArpSettingsToParameters` writes the reference for Pattern-mode presets instead. That is
+// the same judgement `PresetArp.h` already makes about the stored Gate of 1.
+//
+// WHAT THIS DOES NOT CHANGE. Swing. The swing grid is also `arpResolutionTicks(resolution)`, so
+// it is stretched by exactly the factor the pattern is, and swing's relationship to the phrase is
+// invariant under Resolution — which is the only sane answer: re-timing a riff must not also
+// change its feel.
 //
 // ---------------------------------------------------------------------------------------------
 // How a stuck note is made impossible
@@ -152,6 +187,12 @@ struct ArpSettings {
     float       internalTempo = 120.0f; // used when clock == Internal, or the host gives no bpm
     float       gatePercent   = 50.0f;  // 1..200
     float       swingPercent  = 50.0f;  // 50..75
+    /// Classic (false, the default) reproduces the hardware; Modern (true) allows this plugin's
+    /// documented deviations. ADR 0006. Default false so a core test, and a session saved before
+    /// the mode existed, both behave like the hardware unless something deliberately says
+    /// otherwise. The only thing it currently governs here is whether Resolution re-times a
+    /// pattern (DEVIATION 2); the swing grid fix applies in both modes.
+    bool        modernMode    = false;
 };
 
 // What the host knows about the transport. Filled from `juce::AudioPlayHead::PositionInfo` by the
@@ -183,6 +224,47 @@ inline constexpr float kArpGateMax = 200.0f;
 // more than this many key events, the surplus is applied at offset 0 — late notes are a glitch,
 // dropped note-offs are a stuck note, so nothing is ever dropped.
 inline constexpr std::size_t kArpMaxKeyEvents = 256;
+
+// Step length for one of the generated modes, in 960-PPQN ticks, from the frozen `resolution`
+// index 0..18. Exposed because the swing grid in Pattern mode uses the same table.
+[[nodiscard]] constexpr std::int32_t arpResolutionTicks(int resolutionIndex) noexcept
+{
+    const int i = resolutionIndex < 0 ? 0 : (resolutionIndex > 18 ? 18 : resolutionIndex);
+    return kArpDurationTicks[static_cast<std::size_t>(i) + 1];
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Resolution reference for Pattern mode. See DEVIATION 2 at the top of this file.
+//
+// A pattern's step DUR values are written at 960 PPQN against the hardware's own note-value
+// table, so there is exactly one Resolution setting at which "scale the clock" is the identity
+// and the phrase plays with the lengths E-MU wrote. That setting is 1/8 — resolution index 6,
+// 480 ticks — because it is the default of the frozen `seq_arp_resolution` parameter
+// (`docs/01-parameters.md`) and therefore what a player who never touches the control has.
+// ---------------------------------------------------------------------------------------------
+inline constexpr int          kArpPatternReferenceResolution = 6;    // 1/8
+inline constexpr std::int32_t kArpPatternReferenceTicks      = 480;  // kArpDurationTicks[7]
+
+static_assert(arpResolutionTicks(kArpPatternReferenceResolution) == kArpPatternReferenceTicks,
+              "the reference resolution index and its tick count must agree");
+
+// Maps a tick in a pattern's own authored time base onto the player's timeline, stretched or
+// compressed by the master Resolution. Integer, and MONOTONIC NON-DECREASING in `authoredTicks`,
+// which is what the cursor walk and the binary search in `seekTo` rely on: a scaling that could
+// reorder two events would emit a note-on before the note-on that precedes it.
+//
+// Exact — and free — at the reference, which is the common case.
+[[nodiscard]] constexpr std::int64_t arpScalePatternTicks(std::int64_t authoredTicks,
+                                                          std::int32_t resolutionTicks) noexcept
+{
+    if (resolutionTicks == kArpPatternReferenceTicks)
+        return authoredTicks;
+    // Worst case is 32 steps x 32 repeats x 7680 ticks, times 7680 — about 6e10, well inside
+    // int64, so this cannot overflow for any pattern the format can express.
+    const std::int64_t n = authoredTicks * static_cast<std::int64_t>(resolutionTicks);
+    const std::int64_t q = n / kArpPatternReferenceTicks;
+    return (n % kArpPatternReferenceTicks != 0 && n < 0) ? q - 1 : q;  // floor, not truncate
+}
 
 // A pattern plus what the player precomputes from it once, off the audio thread.
 struct ArpFlat {
@@ -297,6 +379,11 @@ private:
     std::atomic<float>        sTempo_{120.0f};
     std::atomic<float>        sGate_{50.0f};
     std::atomic<float>        sSwing_{50.0f};
+    /// Classic by default. Every setting is held as its OWN atomic rather than as a struct, so a
+    /// field added to `ArpSettings` without a matching atomic here is silently dropped on the way
+    /// through `setSettings` — which is exactly what happened when this one was first added, and
+    /// what the Resolution tests caught. If you add a field up there, add its atomic down here.
+    std::atomic<bool>         sModernMode_{false};
 
     // --- audio thread state --------------------------------------------------------------------
     double       sampleRate_   = 48000.0;
@@ -352,6 +439,9 @@ private:
     // not the grid, so it must NOT force a re-seek.
     std::int32_t lastCycleTicks_ = 0;
     std::int32_t lastStepTicks_  = 0;
+    // Pattern mode's stretch factor. A change to it moves every event on the grid, so it belongs
+    // here beside the other two and not with the things that only change which notes sound.
+    std::int32_t lastPatternTicks_ = 0;
     bool         lastWasPattern_ = true;
     bool         haveGrid_       = false;
 
@@ -366,10 +456,13 @@ private:
     struct Grid {
         bool         pattern     = true;  // Pattern mode, as opposed to a generated mode
         std::int32_t stepTicks   = 0;     // generated modes only
-        std::int32_t cycleTicks  = 0;     // length of one full repetition
+        std::int32_t cycleTicks  = 0;     // length of one full repetition, ALREADY SCALED
         int          seqLength    = 0;    // steps per repetition (generated) or events (pattern)
         std::int32_t swingGrid    = 0;
         float        swing        = 50.0f;
+        // Pattern mode only: the master Resolution in ticks, which `arpScalePatternTicks` divides
+        // by `kArpPatternReferenceTicks` to get the stretch factor. See DEVIATION 2 at the top.
+        std::int32_t patternTicks = kArpPatternReferenceTicks;
     };
 
     [[nodiscard]] Grid makeGrid(const ArpSettings& s) const noexcept;
@@ -390,13 +483,5 @@ private:
 
     [[nodiscard]] static std::uint32_t randomAt(std::uint64_t step) noexcept;
 };
-
-// Step length for one of the generated modes, in 960-PPQN ticks, from the frozen `resolution`
-// index 0..18. Exposed because the swing grid in Pattern mode uses the same table.
-[[nodiscard]] constexpr std::int32_t arpResolutionTicks(int resolutionIndex) noexcept
-{
-    const int i = resolutionIndex < 0 ? 0 : (resolutionIndex > 18 ? 18 : resolutionIndex);
-    return kArpDurationTicks[static_cast<std::size_t>(i) + 1];
-}
 
 }  // namespace proteus

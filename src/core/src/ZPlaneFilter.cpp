@@ -18,6 +18,31 @@ inline float dbToGain(float db) noexcept {
     return std::pow(10.0f, db * 0.05f);
 }
 
+// Splits one EQ gain between `n` bells in series so that together they reach `db` at the model's
+// own frequency. Bells that share a frequency simply take db/n each; bells standing side by side
+// reach into one another, so the split is refined against what they really add up to there.
+void shareBandGain(ModelFrame& f, int n, float db) noexcept {
+    float each = db / static_cast<float>(n);
+    for (int pass = 0; pass < 6; ++pass) {
+        // The pole Q carries the root of the gain. That is what makes a cut exactly as wide as the
+        // boost of the same size.
+        const float g = dbToGain(each), root = std::sqrt(g);
+        float total = 0.0f;
+        for (int s = 0; s < n; ++s) {
+            const float r = 1.0f / f.s[s].freqRatio;
+            const float off = (1.0f - r * r) * (1.0f - r * r);
+            const float w = r / (f.s[s].q * root);
+            total += 10.0f * std::log10((off + g * g * w * w) / (off + w * w));
+        }
+        if (std::fabs(total) < 0.01f || std::fabs(total - db) < 0.05f) break;
+        each *= db / total;
+    }
+    for (int s = 0; s < n; ++s) {
+        f.s[s].peak = dbToGain(each);
+        f.s[s].q   *= std::sqrt(f.s[s].peak);
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -32,6 +57,8 @@ void ZPlaneVoiceFilter<Lanes>::prepare(double sampleRate) noexcept {
         freq01_[l]  = 0.5f;
         freq01Prev_[l] = 0.5f;
         qMul_[l]    = 1.0f;
+        ownFrames_[l] = false;
+        drive_[l]   = 0.0f;
         makeup_[l]  = 1.0f;
         numSec_[l]  = 1;
         parallel_[l] = false;
@@ -89,6 +116,22 @@ void ZPlaneVoiceFilter<Lanes>::noteOn(int lane, int modelIndex, float q01, float
         const int n = std::max<int>(1, std::min<int>(m.sections, kMaxSections));
         if (m.topology == Topology::Series && n > 1)
             mul = std::pow(mul, 1.0f / static_cast<float>(n));
+        ownFrames_[lane] = false;
+        drive_[lane]     = m.inputDrive;
+        if (m.qStops > 0) {
+            mul = 1.0f;
+            blendQStops(m, clamp01(q01), frameA_[lane], frameB_[lane], drive_[lane]);
+            ownFrames_[lane] = true;
+        } else if (m.qIsGain) {
+            // E-MU's Filter Table 4: gain = -24 dB + 12 dB per 32 steps of 0..127.
+            mul = 1.0f;
+            const float db = -24.0f + clamp01(q01) * 127.0f * (12.0f / 32.0f);
+            frameA_[lane] = m.a;
+            frameB_[lane] = m.b;
+            shareBandGain(frameA_[lane], n, db);
+            shareBandGain(frameB_[lane], n, db);
+            ownFrames_[lane] = true;
+        }
     }
     qMul_[lane] = mul;
 
@@ -119,6 +162,7 @@ void ZPlaneVoiceFilter<Lanes>::configureLane(int lane) noexcept {
     // naming one of the other 34 must still play.
     parallel_[lane] = implemented && (m.topology == Topology::Parallel);
     makeup_[lane]   = implemented ? dbToGain(m.makeupGainDb) : 1.0f;
+    refOct_[lane]   = std::log2(std::max(1.0f, m.refHz) * 0.001f);
 
     activeSections_ = 1;
     for (int l = 0; l < Lanes; ++l) activeSections_ = std::max(activeSections_, numSec_[l]);
@@ -126,7 +170,7 @@ void ZPlaneVoiceFilter<Lanes>::configureLane(int lane) noexcept {
     anySat_ = false;
     for (int l = 0; l < Lanes; ++l) {
         const FilterModel& ml = filterModel(model_[l]);
-        if (filterModelImplemented(model_[l]) && (ml.inputDrive > 0.0f || ml.inLoopSaturation))
+        if (filterModelImplemented(model_[l]) && (drive_[l] > 0.0f || ml.inLoopSaturation))
             anySat_ = true;
     }
 
@@ -135,7 +179,7 @@ void ZPlaneVoiceFilter<Lanes>::configureLane(int lane) noexcept {
     for (int l = 0; l < Lanes; ++l) {
         const FilterModel& ml = filterModel(model_[l]);
         const bool impl = filterModelImplemented(model_[l]);
-        const float drive = (impl && ml.inputDrive > 0.0f) ? ml.inputDrive : 1.0f;
+        const float drive = (impl && drive_[l] > 0.0f) ? drive_[l] : 1.0f;
         for (int s = 0; s < kMaxSections; ++s) {
             const bool live = impl && s < numSec_[l];
             if (parallel_[l]) {
@@ -149,7 +193,7 @@ void ZPlaneVoiceFilter<Lanes>::configureLane(int lane) noexcept {
             }
             sec_[s].drive[l]    = drive;
             sec_[s].driveInv[l] = 1.0f / drive;
-            sec_[s].satIn[l]    = (impl && ml.inputDrive > 0.0f) ? 1.0f : 0.0f;
+            sec_[s].satIn[l]    = (impl && drive_[l] > 0.0f) ? 1.0f : 0.0f;
             sec_[s].loopSat[l]  = (impl && ml.inLoopSaturation) ? 1.0f : 0.0f;
         }
     }
@@ -189,7 +233,8 @@ void ZPlaneVoiceFilter<Lanes>::updateControlBlock(int len) noexcept {
         const float f01 = clamp01(f01Now + delta);
 
         // Freq drives a frequency shift...
-        float base = m.refHz * std::exp2(m.freqSpanOct * (f01 - m.freqCenter01));
+        const float oct = m.freqSpanOct * (f01 - m.freqCenter01);
+        float base = m.refHz * std::exp2(oct);
         base = clampRange(base, 16.0f, nyquistLimit_);
 
         // ...and the morph position, off the same axis.
@@ -231,17 +276,26 @@ void ZPlaneVoiceFilter<Lanes>::updateControlBlock(int len) noexcept {
                 continue;
             }
 
-            const SectionFrame& fa = m.a.s[s];
-            const SectionFrame& fb = m.b.s[s];
+            const SectionFrame& fa = ownFrames_[l] ? frameA_[l].s[s] : m.a.s[s];
+            const SectionFrame& fb = ownFrames_[l] ? frameB_[l].s[s] : m.b.s[s];
 
-            const float fHzA = clampRange(base * fa.freqRatio, 16.0f, nyquistLimit_);
-            const float fHzB = clampRange(base * fb.freqRatio, 16.0f, nyquistLimit_);
+            // A section that follows Freq fully uses the base as it is; one that does not pivots
+            // about 1 kHz. Both frames of a section move the same way, so this is one exp2.
+            float from = base;
+            if (fa.track == 0.0f)
+                from = 1000.0f;
+            else if (fa.track != 1.0f)
+                from = 1000.0f * std::exp2(fa.track * (oct + refOct_[l]));
+            const float fHzA = clampRange(from * fa.freqRatio, 16.0f, nyquistLimit_);
+            const float fHzB = clampRange(from * fb.freqRatio, 16.0f, nyquistLimit_);
             const float qA   = clampRange(fa.q * qMul_[l], kSectionQMin, kSectionQMax);
             const float qB   = clampRange(fb.q * qMul_[l], kSectionQMin, kSectionQMax);
 
             SvfCoeffs gk{};
 
-            if (interp_ == MorphInterp::HardwareCoeffCode) {
+            // The swept EQs are specified by their width at each frequency, not by two frames, and
+            // the coefficient code would pull their sections apart at the bottom of the sweep.
+            if (interp_ == MorphInterp::HardwareCoeffCode && !m.qIsGain) {
                 // Build both frames' pole coefficients, encode them the way the
                 // patent does, linearly interpolate the ENCODED values, decode, and
                 // map the resulting pole pair back onto (g, k). The pole path is
@@ -278,6 +332,7 @@ void ZPlaneVoiceFilter<Lanes>::updateControlBlock(int len) noexcept {
             sect.mBP[l]  = fa.mBP  + xf * (fb.mBP  - fa.mBP);
             sect.mHP[l]  = fa.mHP  + xf * (fb.mHP  - fa.mHP);
             sect.gain[l] = fa.gain + xf * (fb.gain - fa.gain);
+            if (fa.peak >= 0.0f) sect.mBP[l] = (fa.peak + xf * (fb.peak - fa.peak)) * gk.k;
 
             if (!primed_[l]) {
                 sect.snapCoeffs(l, gk.g, gk.k);

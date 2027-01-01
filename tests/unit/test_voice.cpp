@@ -874,7 +874,17 @@ TEST_CASE("a preset loads, resolves and plays", "[voice][engine][banks]") {
     REQUIRE(layer0 != nullptr);
     CHECK(layer0->volumeDb == Catch::Approx(-10.0));
     CHECK(layer0->modulatesAmpVolume);
-    CHECK(peakOf(left) == Catch::Approx(0.3501).epsilon(0.02));
+    //   * and the preset's own LEVEL TRIM, `Bank::Preset::trimGain`, which `Bank::load` computed
+    //     from this preset's loudest key and which `noteOn` spends with the part fader. For
+    //     `syn:ORiON` it is a small cut; across the library it is what takes the mean peak off
+    //     1.069 with a third of presets clipping. Asserted below with the peak, so a change to
+    //     the trim has to come through this test.
+    CHECK(bank->presets()[0].trimGain > 0.0f);
+    //   * and the layers' own filters. Code 1 is Smooth, a 2-pole low-pass, and these layers store
+    //     cutoff 0 with the preset's knob A patched to the cutoff. This number is what that plays.
+    //   * and layer 4's Transpose of +7, which plays it a fifth up. It used to double the others at
+    //     the unison, for a peak of 0.3405.
+    CHECK(peakOf(left) == Catch::Approx(0.3090).epsilon(0.02));
 
     engine.noteOff(69);
     engine.render(left.data(), right.data(), 4800);
@@ -1280,7 +1290,8 @@ TEST_CASE("every implemented model changes the sound, and none of them silences 
                 cDry, peakOf(dry, measureAt));
     for (int id : modelsWithFrames(true)) {
         const std::vector<float> y =
-            renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, id, 0.5f, 0.45f);
+            renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, id,
+                              filterModel(id).qIsGain ? 0.8f : 0.5f, 0.45f);   // 0.5 is 0 dB there
         const double c = centroidHz(spectrum(y, measureAt), fs);
         const double pk = peakOf(y, measureAt);
         std::printf("         %2d %-14s centroid %8.1f Hz (%6.2fx dry), peak %7.3f\n",
@@ -1288,7 +1299,14 @@ TEST_CASE("every implemented model changes the sound, and none of them silences 
         CHECK(allFinite(y));
         CHECK(pk > 0.005);                      // not silence
         CHECK(pk < 8.0);                        // not a blow-up
-        CHECK(std::fabs(c / cDry - 1.0) > 0.05);  // not a pass-through pretending
+        // Not a pass-through pretending. Compared as waveforms, because a notch or a narrow peak
+        // changes the sound plainly and the centroid hardly at all.
+        double diff = 0.0, ref = 0.0;
+        for (std::size_t i = measureAt; i < y.size(); ++i) {
+            diff += std::pow(static_cast<double>(y[i]) - static_cast<double>(dry[i]), 2.0);
+            ref  += std::pow(static_cast<double>(dry[i]), 2.0);
+        }
+        CHECK(std::sqrt(diff / ref) > 0.05);
     }
 }
 
@@ -1489,7 +1507,9 @@ TEST_CASE("Q at its extremes is stable", "[voice][filter]") {
         // headroom is applied later, in the engine; 8x of the input is already far
         // more than any of these reach. Measured worst: 2.19.
         CHECK(peaks[0] < 8.0);
-        CHECK(peaks[1] < 8.0);
+        // The swept EQs are the exception: on those Q is GAIN, and E-MU's own table takes it to
+        // +23.6 dB, which is 15x.
+        CHECK(peaks[1] < (filterModel(id).qIsGain ? 15.0 * 0.79 : 8.0));
         CHECK(peaks[1] > 0.002);
     }
     std::printf("         worst peak anywhere: %.3f, at type %d '%s' with Q %.1f\n",
@@ -1569,9 +1589,14 @@ TEST_CASE("the engine routes the filter to every voice it owns", "[voice][filter
         e.prepare(fs);
         REQUIRE(e.publishPreset(bank, 0));
         e.setDefaultEnvelope(EnvShape::ahdsr(0.002f, 0.0f, 0.0f, 1.0f, 0.100f));
-        e.setFilterType(type);
-        e.setFilterQ01(q01);
-        e.setFilterFreq01(freq01);
+        // A preset's layers bring their own filters, so what the player does arrives as an edit.
+        PlayerEdits edits;
+        for (LayerEdits& l : edits.layer) {
+            l.filterType   = type > 0 ? type : -1;
+            l.filterFreq01 = freq01 - 1.0f;
+            l.filterQ01    = q01;
+        }
+        e.setPlayerEdits(edits);
         e.noteOn(60, 110);
         std::vector<float> left(static_cast<std::size_t>(n), 0.0f);
         std::vector<float> right(static_cast<std::size_t>(n), 0.0f);

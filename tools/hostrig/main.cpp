@@ -10,8 +10,17 @@
 //   buses          the three output pairs against a host that under-provisions the buffer
 //   fuzz           every parameter driven to random values while notes play (§3)
 //   panic          MIDI panic and stuck notes (§3)
+//   parts          sixteen parts: channel routing, Off, stacking, mute/solo/level/pan
+//   partpresets    a different real patch on each of several parts (needs PROTEUS_RIG_BANK)
 //   denormals      denormals flushed per block (§2)
 //   cpu            worst-case CPU (§2, §5)
+//   keywindow      one key plays one layer of a key map, not every layer at once
+//   arptakeover    a key held when the arp switches on is released, not stranded
+//   library        every preset makes a sound of its own (needs PROTEUS_RIG_BANK)
+//   presetedits    every Synth page control changes its own layer and no other (needs PROTEUS_RIG_BANK)
+//   sustain        the sustain pedal holds, lets go, and strands nothing
+//   glide          a cord into Glide makes the second note slide (needs PROTEUS_RIG_BANK)
+//   fingerprint    a hash of every sampled preset untouched, to compare two builds; not part of `all`
 //   soak           the long run: note storms, preset changes, transport (§4, §5)
 //   ui             nothing blocking the UI thread on IO (§3)
 //   write-fixture  mint a state fixture for the current (or a given) schema version
@@ -42,7 +51,7 @@ namespace {
 int usage()
 {
     std::printf("usage: proteus_hostrig <all|rates|device|state|buses|fuzz|panic|denormals|cpu|"
-                "soak|ui|write-fixture> [options]\n"
+                "parts|partpresets|keywindow|arptakeover|presetfilter|library|presetedits|sustain|glide|fingerprint|soak|ui|write-fixture> [options]\n"
                 "       see the comment at the top of tools/hostrig/main.cpp\n");
     return 2;
 }
@@ -124,6 +133,26 @@ int main(int argc, char** argv)
     proteus::rig::SyntheticCorpus corpus{ scratch.getChildFile("main"), 2 };
     opt.bankDir = corpus.dir(0);
 
+    // ...UNLESS a real bank is named. The synthetic corpus is what lets this rig run in CI with
+    // no E-MU data in the repository, and that is right -- but it also means every check here
+    // has only ever proved the plugin audible with a bank the rig built itself. "The plugin is
+    // silent with a real .exb" was therefore a thing no check could catch. Point it at one:
+    //
+    //   PROTEUS_RIG_BANK="$HOME/.../banks/exb/Xtreme Lead-1" proteus_hostrig keyboard
+    //
+    // Never set in CI; nothing in the repository depends on it existing.
+    if (const char* realBank = std::getenv("PROTEUS_RIG_BANK");
+        realBank != nullptr && *realBank != '\0') {
+        const juce::File f{ juce::String::fromUTF8(realBank) };
+        if (f.exists()) {
+            opt.bankDir = f;
+            opt.realBank = true;
+            std::printf(" bank override: %s\n", f.getFullPathName().toRawUTF8());
+        } else {
+            std::printf(" bank override IGNORED, no such path: %s\n", realBank);
+        }
+    }
+
     std::printf("================================================================================\n");
     std::printf(" proteus-hostrig: %s\n", command.c_str());
     std::printf(" %s, %s\n",
@@ -149,6 +178,29 @@ int main(int argc, char** argv)
     if (want("device"))    proteus::rig::checkDeviceLoss(report, opt);
     if (want("panic"))     proteus::rig::checkPanic(report, opt);
     if (want("denormals")) proteus::rig::checkDenormals(report, opt);
+    if (want("keyboard"))  proteus::rig::checkOnScreenKeyboard(report, opt);
+    if (want("presets"))   proteus::rig::checkPresetSelection(report, opt);
+    if (want("arp"))       proteus::rig::checkArp(report, opt);
+    if (want("presetarp")) proteus::rig::checkPresetArp(report, opt);
+    if (want("macros"))    proteus::rig::checkMacros(report, opt);
+    if (want("arpenable")) proteus::rig::checkArpEnableFollowsPreset(report, opt);
+    if (want("roms"))      proteus::rig::checkRomPicker(report, opt);
+    if (want("romspeed"))  proteus::rig::checkRomSpeed(report, opt);
+    if (want("presetparams")) proteus::rig::checkPresetParameters(report, opt);
+    if (want("sweep"))     proteus::rig::checkPresetSweep(report, opt);
+    if (want("parts"))     proteus::rig::checkMultitimbralParts(report, opt);
+    if (want("partpresets")) proteus::rig::checkMultitimbralPresets(report, opt);
+    if (want("keywindow")) proteus::rig::checkLayerKeyWindows(report, opt);
+    if (want("arptakeover")) proteus::rig::checkArpTakeover(report, opt);
+    if (want("presetfilter")) proteus::rig::checkPresetFilter(report, opt);
+    if (want("library")) proteus::rig::checkLibrary(report, opt);
+    if (want("presetedits")) proteus::rig::checkPresetEdits(report, opt);
+    if (want("sustain")) proteus::rig::checkSustain(report, opt);
+    if (want("glide"))   proteus::rig::checkGlide(report, opt);
+    if (want("effects")) proteus::rig::checkEffects(report, opt);
+    if (command == "romclicks") { ran = true; proteus::rig::checkRomClicks(report, opt); }
+    if (command == "clips") { ran = true; proteus::rig::recordClips(report, opt); }
+    if (command == "fingerprint") { ran = true; proteus::rig::checkFingerprint(report, opt); }
     if (want("cpu"))       proteus::rig::checkWorstCaseCpu(report, opt);
     if (want("ui"))        proteus::rig::checkUiNonBlocking(report, opt);
     if (want("soak"))      proteus::rig::checkSoak(report, opt);

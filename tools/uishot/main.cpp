@@ -12,6 +12,8 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 
+#include <cstdlib>
+
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
 
@@ -83,6 +85,15 @@ int main(int argc, char** argv)
         }
     }
 
+    // A bank named by PROTEUS_BANK loads on its own thread. Wait for it, or the page is photographed
+    // with nothing on it.
+    if (const char* bank = std::getenv("PROTEUS_BANK"); bank != nullptr && *bank != 0) {
+        const auto deadline = juce::Time::getMillisecondCounter() + 60000;
+        while (!processor.getLoadMessage().contains(", preset ")
+               && juce::Time::getMillisecondCounter() < deadline)
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+    }
+
     struct Shot { juce::String name; int page, w, h; float scale; };
     std::vector<Shot> shots;
 
@@ -110,6 +121,20 @@ int main(int argc, char** argv)
         // The page is view state, not a parameter, so it is set on the processor and the editor
         // picks it up when it is constructed. That is the same path a reopened session takes.
         processor.getViewState().setProperty("page", s.page, nullptr);
+        // WHICH PART the window opens on, the same way: view state, read by the editor when it
+        // is constructed. Settable because the sixteen parts do not all look alike -- only part 1
+        // has the deep-edit pages (kDeepEditParts), so parts 2-16 open with the sound-design
+        // block insensitive and a line saying whose knobs those are. That state has to be
+        // screenshotable or it cannot be reviewed.
+        //
+        //   PROTEUS_UISHOT_PART=7 uishot out/
+        if (const char* part = std::getenv("PROTEUS_UISHOT_PART"); part != nullptr && *part != 0)
+            processor.getViewState().setProperty(
+                "part", juce::jlimit(1, proteus::params::kNumParts, std::atoi(part)), nullptr);
+        // PROTEUS_UISHOT_LAYER=2 opens on a layer tab other than the first.
+        if (const char* layer = std::getenv("PROTEUS_UISHOT_LAYER"); layer != nullptr && *layer != 0)
+            processor.getViewState().setProperty(
+                "layer", juce::jlimit(1, proteus::params::kNumLayers, std::atoi(layer)) - 1, nullptr);
         ok = shoot(processor, outDir, s.name, s.w, s.h, s.scale) && ok;
     }
 

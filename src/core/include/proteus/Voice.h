@@ -169,9 +169,18 @@ public:
     // once per 32-sample control block and ramps (g, k) between boundaries, so a
     // per-sample Freq would be thrown away. Call this once per render block.
 
+    /// The length of a quarter note, for the settings a preset gives as a note value. Read when a note
+    /// starts, so a tempo change reaches the next one.
+    void setBeatSeconds(double seconds) noexcept { beatSeconds_ = seconds; }
+    /// Where the song is, in quarter notes. The clock sources are square waves off it.
+    void setBeat(double beats) noexcept { beat_ = beats; }
+
     void setFilterType(int modelIndex) noexcept;   ///< latched at the next note-on
     void setFilterQ01(float q01) noexcept;         ///< latched at the next note-on
     void setFilterFreq01(float freq01) noexcept;   ///< live, every lane, per block
+
+    // The three above are the filter of a voice that has NO layer program. A preset's layers bring
+    // their own; what the player adds to those arrives through `setLaneContext`.
 
     int   filterType() const noexcept { return filterType_; }
     float filterQ01() const noexcept { return filterQ01_; }
@@ -179,12 +188,32 @@ public:
     /// The model `lane` latched when it started. 0 == this voice is unfiltered.
     int   laneFilterType(int lane) const noexcept { return laneModel_[lane]; }
 
+    /// The pitch the NEXT note on `lane` glides from, in semitones away from the note itself; 0 for no
+    /// glide. How long that takes is the layer's Glide Rate, moved by any cord into Glide.
+    void setLaneGlideFrom(int lane, float semitones) noexcept { glideFrom_[lane] = semitones; }
+
+    /// Moves a sounding voice to another key without restarting it: a legato note in a solo mode. The
+    /// envelopes, the LFOs and the filter carry on. "Samples start at the loop or the beginning if
+    /// unlooped", except that a looped sample that is still the same one is left where it is, because
+    /// that is the same sound without the click.
+    void legato(int lane, const SampleRef* sample, std::uint8_t rootKey, std::uint8_t note, bool glide) noexcept;
+    /// The key a voice is sounding at right now, part way through a glide or not.
+    [[nodiscard]] float soundingKey(int lane) const noexcept {
+        return static_cast<float>(noteNumber_[lane]) + glideOffset(lane);
+    }
+
     void release(int lane) noexcept;                   ///< key-up
     void fadeOut(int lane, float seconds) noexcept;    ///< voice stealing
     void kill(int lane) noexcept;                      ///< panic: silence now
 
     bool  active(int lane)   const noexcept { return active_[lane]; }
-    bool  released(int lane) const noexcept { return env_.released(lane); }
+    bool  released(int lane) const noexcept { return env_.released(lane) || keyUpWaiting_[lane]; }
+    /// Sounding, or waiting to, with no key-up yet. Not simply "not released": a voice whose release has
+    /// no length is finished at once and is neither.
+    bool  held(int lane)     const noexcept {
+        const EnvStage s = env_.stage(lane);
+        return active_[lane] && !keyUpWaiting_[lane] && s >= EnvStage::Atk1 && s <= EnvStage::Sustain;
+    }
     float level(int lane)    const noexcept { return env_.level(lane); }
     /// The two modulation envelopes' current levels, for tests and telemetry.
     float filterEnvLevel(int lane) const noexcept { return filtEnv_.level(lane); }
@@ -222,7 +251,8 @@ public:
 
     /// Adds every active lane into the stereo bus. Does not clear it. Every lane goes to this
     /// one pair whatever its `laneBus`, which is what the single-output host layout wants.
-    void addToBus(float* left, float* right, int numSamples) noexcept;
+    /// `sends` is four buffers, processor A's stereo pair then B's, or null for no effects.
+    void addToBus(float* left, float* right, int numSamples, float* const* sends = nullptr) noexcept;
 
     /// Adds every active lane into the bus its lane was routed to. `busL` and `busR` are
     /// `numBuses` channel pointers each and none may be null. Does not clear them.
@@ -233,7 +263,11 @@ public:
     /// only appears once one group really does hold voices bound for different buses, which a
     /// SHARED voice pool makes possible and a per-part pool would not (ADR 0004).
     void addToBuses(float* const* busL, float* const* busR, int numBuses,
-                    int numSamples) noexcept;
+                    int numSamples, float* const* sends = nullptr) noexcept;
+
+    /// The two send levels of the part a lane belongs to. Same lifetime rule as the lane's other
+    /// pointers: it outlives the group and is rewritten in place, so a held note follows it.
+    void setLaneSends(int lane, const float* levels) noexcept { laneSends_[lane] = levels; }
 
     // --- diagnostics, not on the audio path ---
     std::uint64_t phase(int lane) const noexcept { return phase_[lane]; }
@@ -251,8 +285,65 @@ private:
     /// playback state. Once per chunk, which is once per 32 samples and once per filter control
     /// block; see ModMatrix.h for why there is no per-sample path.
     void updateModulation(int len) noexcept;
+
+public:
+    /// Points this group at the engine's macro offsets, one per `ModDest`. Not copied: the array
+    /// outlives the group and is rewritten once a block on the audio thread.
+    /// PER LANE, because a voice group is a SIMD batch of four voices and its lanes can belong to
+    /// four different parts (ADR 0004's shared pool). A single pointer for the whole group would
+    /// make the macro knobs reach a part they were never aimed at. Set where `setLanePanTrim` is,
+    /// from the part the note was played on. nullptr means "no macro offsets", not zero offsets.
+    void setLaneMacroOffsets(int lane, const float* perDest) noexcept
+    {
+        macroOffsets_[lane] = perDest;
+    }
+    /// Same lifetime rule: all three outlive the voice. `edits` is null for a layer with no tab,
+    /// `all` for a part the editor's knobs do not reach.
+    void setLaneContext(int lane, const LayerEdits* edits, const PerformanceEdits* all,
+                        const PartControllers* controls) noexcept
+    {
+        edits_[lane]    = edits;
+        allEdits_[lane] = all;
+        controls_[lane] = controls;
+    }
+
+private:
+    /// Starts the LFOs, the matrix and the envelopes of a lane whose sample is ready. At note-on,
+    /// or later when the layer has a start delay.
+    void beginSounding(int lane) noexcept;
+    /// Points a lane at a sample and sets the speed that plays it at `note`. False when there is no
+    /// playable sample, and then the lane is a live, silent voice.
+    bool bindSample(int lane, const SampleRef* sample, std::uint8_t rootKey, std::uint8_t note) noexcept;
+    /// The layer's own transpose and tuning, and the player's Coarse, on top of that speed.
+    void applyLayerTuning(int lane, std::uint8_t rootKey, std::uint8_t note) noexcept;
+    void startGlide(int lane, float fromSemitones) noexcept;
+    [[nodiscard]] float glideOffset(int lane) const noexcept {
+        return glideLength_[lane] > 0
+                   ? glideFrom_[lane] * glideRemaining(static_cast<float>(glideAt_[lane])
+                                                           / static_cast<float>(glideLength_[lane]),
+                                                       program_[lane] != nullptr ? program_[lane]->glideCurve : 0)
+                   : 0.0f;
+    }
+    /// What the lane's cords add to one destination, from the sources as they stand.
+    [[nodiscard]] float cordSum(int lane, ModDest dest) const noexcept;
     /// Applies one lane's note-on-latched destinations while the voice is being started.
     void applyNoteOnModulation(int lane, const LayerProgram& program) noexcept;
+    /// The eight clock divisions onto their sources.
+    void setClockSources(int lane) noexcept;
+    /// The cords that do something at a moment rather than set a value: restart the sample, an envelope
+    /// or an LFO. "Envelopes are triggered on the positive going edge of the clock. LFOs are triggered on
+    /// the negative going edge." The sample goes with the envelopes.
+    void fireTriggers(int lane) noexcept;
+    static constexpr int     kNumTriggers = 5;
+    static constexpr ModDest kTriggers[kNumTriggers] = {
+        ModDest::SampleRetrigger, ModDest::FilEnvTrigger, ModDest::AuxEnvTrigger,
+        ModDest::Lfo1Trigger, ModDest::Lfo2Trigger };
+    /// The part's wheels, pedals and switches onto their sources.
+    void setControllerSources(int lane) noexcept;
+    /// The auxiliary envelope's level onto its three sources, scaled by the page's Amount.
+    void setAuxSources(int lane) noexcept;
+    /// One envelope as this note plays it: the preset's, moved by its cords and the player.
+    EnvShape shapeFor(int lane, const LayerProgram& program, int slot) const noexcept;
     /// Runs the filter over the chunk pass 1 just produced. Returns with srcL_/srcR_
     /// holding the filtered block for every filtered lane and the untouched block for
     /// every bypassed one.
@@ -266,7 +357,9 @@ private:
     std::int64_t tapIndex(int lane, std::int64_t i) const noexcept;
     void retire(int lane) noexcept;
 
-    double sampleRate_ = 48000.0;
+    double sampleRate_  = 48000.0;
+    double beatSeconds_ = 0.5;        ///< 120 BPM until somebody says otherwise
+    double beat_        = 0.0;
 
     EnvelopeBank<Lanes> env_{};
 
@@ -281,6 +374,8 @@ private:
     std::uint32_t wraps_[Lanes]{};
     float gainL_[Lanes]{};
     float gainR_[Lanes]{};
+    const float* laneSends_[Lanes]{};
+    void addToSends(float* const* sends, int at, int len, int numBuses) noexcept;
     std::uint8_t laneBus_[Lanes]{};   ///< latched at note-on; see setLaneBus()
     float        panTrim_[Lanes]{};   ///< the part's pan, added to the program's; see above
     bool  looping_[Lanes]{};
@@ -318,6 +413,33 @@ private:
     /// all and behaves bit-for-bit as it did before this existed.
     bool  anyModulated_ = false;
 
+    /// THE MACRO KNOBS, as one offset per modulation destination, owned by `VoiceEngine` and
+    /// pointed at here so a group reads it without a copy. Added to the matrix's own value in
+    /// `updateModulation`, which is why a macro reaches EVERY layer of the patch at once and
+    /// costs no patch-cord slot: a preset using all 24 of its cords still answers the knobs.
+    /// Null until the engine sets it, and a null pointer simply means no macro contribution.
+    const float* macroOffsets_[Lanes]{};
+    const LayerEdits*       edits_[Lanes]{};
+    const PerformanceEdits* allEdits_[Lanes]{};
+    EnvShape fallbackEnv_[Lanes]{};      ///< for a layer with no volume envelope of its own
+    bool     usesClock_[Lanes]{}, usesTriggers_[Lanes]{};   ///< some cord does; most voices have none
+    bool     triggerHigh_[kNumTriggers][Lanes]{};
+    float    glideFrom_[Lanes]{};        ///< semitones away from the note, where the glide began
+    int      glideAt_[Lanes]{}, glideLength_[Lanes]{};   ///< samples; a length of 0 is no glide
+    const SampleRef* sample_[Lanes]{};
+    bool     keyUpWaiting_[Lanes]{};     ///< the key came up during the start delay
+    int      waitSamples_[Lanes]{};      ///< start delay still to run; the lane is silent until 0
+    float    editGain_[Lanes]{};         ///< Level and On/Off as heard now, ramped to where they are set
+    bool     cordsEdited_[Lanes]{};      ///< the running cords differ from the preset's
+    bool     lfoRateMoved_[2][Lanes]{};  ///< the running rate differs from the preset's
+    const PartControllers* controls_[Lanes]{};
+    static constexpr std::uint32_t kRngSeed = 0x9E3779B9u;
+    std::uint32_t rng_ = kRngSeed;      ///< note-on random sources and noise; never zero
+    float nextRandom01() noexcept {
+        rng_ ^= rng_ << 13; rng_ ^= rng_ >> 17; rng_ ^= rng_ << 5;
+        return static_cast<float>(rng_ >> 8) * (1.0f / 16777216.0f);
+    }
+
     // The unmodulated values a lane started from. Modulation is an offset from these, recomputed
     // every block, so a cord that returns to zero returns the voice exactly to the preset.
     std::uint64_t baseInc_[Lanes]{};
@@ -325,12 +447,14 @@ private:
     float baseGain_[Lanes]{};
     float basePan_[Lanes]{};
     float baseLfoIndex_[2][Lanes]{};
+    float baseLfoHz_[2][Lanes]{};
     float laneFreq01_[Lanes]{};
 
     int   filterType_   = 0;      ///< what the next note-on latches; 0 == no filter
     float filterQ01_    = 0.0f;   ///< ditto
     float filterFreq01_ = 1.0f;   ///< live; 1.0 == wide open, the parameter's default
     int   laneModel_[Lanes]{};    ///< what each lane actually latched
+    float laneQ01_[Lanes]{};      ///< and the Q it latched with, which the group's may no longer be
     unsigned long long filterFaults_ = 0;
 
     // --- chunk scratch. Fixed size, lives in the object, never allocated. ---

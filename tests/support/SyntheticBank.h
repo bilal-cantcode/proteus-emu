@@ -96,6 +96,10 @@ struct ExbSpec {
     std::vector<std::uint16_t> declaredSamplesMonolithic{};
     int                        multisetups{0};
     bool                       withInfo{false};
+    /// TOC entry names, which is where `Bank::Preset::name` comes from. Shorter than `presets`
+    /// is fine; the rest fall back to "QA PRESET <n>". Lets a fixture name a preset the same
+    /// thing a `.syx` dump names it, which is how the two formats are bridged (PresetArp.h).
+    std::vector<std::string>   presetNames{};
 };
 Bytes buildExb(const ExbSpec& spec);
 
@@ -122,8 +126,51 @@ Bytes buildEblMonolith(const std::vector<SampleSpec>& samples);
 /// every data byte 7-bit clean. Payload content is a deterministic ramp, not E-MU data.
 Bytes buildSyxPreset(std::uint16_t presetNumber = 0, std::uint8_t deviceId = 0);
 
+/// The same, with a chosen name and a chosen arpeggiator block.
+///
+/// The block is sixteen 14-bit words at payload word 64 (`proteus::kPresetArpFirstWord`); the
+/// field order and ranges are documented in `src/core/include/proteus/PresetArp.h`. Written here
+/// from that description, with values of this fixture's own choosing -- no byte of any E-MU
+/// preset is reproduced, per CLAUDE.md rule 1.
+struct SyxPresetSpec {
+    std::uint16_t presetNumber{0};
+    std::uint8_t  deviceId{0};
+    std::string   name{"arp:QA STOCK"};   ///< 16 characters max, space padded on the way out
+
+    bool          arpEnabled{true};
+    std::uint8_t  arpMode{7};             ///< 7 = Pattern
+    std::uint16_t arpPattern{0};          ///< pattern slot this preset names
+    std::uint8_t  arpNoteValue{16};       ///< 1..19; 16 is the manual's 16th note
+    std::uint8_t  arpVelocity{0};         ///< 0 = "played"
+    std::uint8_t  arpGatePercent{100};    ///< 1..100
+    std::uint8_t  arpExtensionCount{0};   ///< 0..15
+    std::uint8_t  arpExtensionInterval{1};///< 1..16
+    std::uint8_t  arpSync{0};             ///< 0 key sync, 1 quantized
+    std::uint8_t  arpPreDelay{0};
+    std::uint8_t  arpDuration{0};
+    std::uint8_t  arpRecycle{0};
+    std::uint8_t  arpKeyboardThru{0};
+    std::uint8_t  arpLatch{0};
+    std::uint8_t  arpKeyRangeLow{0};
+    std::uint8_t  arpKeyRangeHigh{127};
+};
+Bytes buildSyxPresetWithArp(const SyxPresetSpec& spec);
+
 /// A structurally valid arpeggiator-pattern dump.
 Bytes buildSyxArp(std::uint16_t patternNumber = 0, std::uint8_t deviceId = 0);
+
+/// The same, with a chosen slot, name and step shape, so two fixtures can be told apart by ear
+/// and by name.
+struct SyxArpSpec {
+    std::uint16_t slot{0};
+    std::uint16_t bankId{0};
+    std::uint8_t  deviceId{0};
+    std::string   name{"QA PATTERN"};   ///< 12 characters max
+    int           steps{8};             ///< sounding steps before the End marker
+    std::int8_t   keyStride{2};         ///< semitones added per step
+    std::uint8_t  duration{4};          ///< 1..19, index into kArpDurationTicks
+};
+Bytes buildSyxArpShaped(const SyxArpSpec& spec);
 
 // ---------------------------------------------------------------------------------------------
 // Mutators — the hostile half of the suite.

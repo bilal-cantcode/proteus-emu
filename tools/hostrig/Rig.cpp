@@ -104,6 +104,9 @@ void RenderStats::merge(const RenderStats& o) noexcept
     nonFinite    += o.nonFinite;
     subnormal    += o.subnormal;
     silentBlocks += o.silentBlocks;
+    sumSquares   += o.sumSquares;
+    for (int c = 0; c < 2; ++c) { sumSquaresCh[c] += o.sumSquaresCh[c]; sumCountCh[c] += o.sumCountCh[c]; }
+    sumCount     += o.sumCount;
     totalSeconds += o.totalSeconds;
     worstBlockSeconds = std::max(worstBlockSeconds, o.worstBlockSeconds);
 }
@@ -258,6 +261,24 @@ void Rig::cc(int controller, int value, int offset)
     pending_.addEvent(juce::MidiMessage::controllerEvent(1, controller, value), offset);
 }
 
+void Rig::noteOnCh(int channel, int note, int velocity, int offset)
+{
+    pending_.addEvent(juce::MidiMessage::noteOn(juce::jlimit(1, 16, channel), note,
+                                                static_cast<std::uint8_t>(velocity)), offset);
+}
+
+void Rig::noteOffCh(int channel, int note, int offset)
+{
+    pending_.addEvent(juce::MidiMessage::noteOff(juce::jlimit(1, 16, channel), note), offset);
+}
+
+void Rig::ccCh(int channel, int controller, int value, int offset)
+{
+    pending_.addEvent(
+        juce::MidiMessage::controllerEvent(juce::jlimit(1, 16, channel), controller, value),
+        offset);
+}
+
 void Rig::chordOn(int lowest, int count, int velocity)
 {
     for (int i = 0; i < count; ++i) noteOn(juce::jlimit(0, 127, lowest + i), velocity);
@@ -266,6 +287,29 @@ void Rig::chordOn(int lowest, int count, int velocity)
 void Rig::chordOff(int lowest, int count)
 {
     for (int i = 0; i < count; ++i) noteOff(juce::jlimit(0, 127, lowest + i));
+}
+
+void Rig::chordOnCh(int channel, int lowest, int count, int velocity)
+{
+    for (int i = 0; i < count; ++i) noteOnCh(channel, juce::jlimit(0, 127, lowest + i), velocity);
+}
+
+void Rig::chordOffCh(int channel, int lowest, int count)
+{
+    for (int i = 0; i < count; ++i) noteOffCh(channel, juce::jlimit(0, 127, lowest + i));
+}
+
+double RenderStats::rms() const noexcept
+{
+    return sumCount > 0 ? std::sqrt(sumSquares / static_cast<double>(sumCount)) : 0.0;
+}
+
+double RenderStats::balance() const noexcept
+{
+    const double l = sumCountCh[0] > 0 ? std::sqrt(sumSquaresCh[0] / static_cast<double>(sumCountCh[0])) : 0.0;
+    const double r = sumCountCh[1] > 0 ? std::sqrt(sumSquaresCh[1] / static_cast<double>(sumCountCh[1])) : 0.0;
+    const double sum = l + r;
+    return sum > 1.0e-12 ? (l - r) / sum : 0.0;
 }
 
 RenderStats Rig::renderBlocks(int blocks)
@@ -293,6 +337,7 @@ RenderStats Rig::renderBlocks(int blocks)
         float blockPeak = 0.0f;
         for (int ch = 0; ch < buffer_.getNumChannels(); ++ch) {
             const float* p = buffer_.getReadPointer(ch);
+            if (capture != nullptr) capture->insert(capture->end(), p, p + blockSize_);
             for (int s = 0; s < blockSize_; ++s) {
                 const float v = p[s];
                 if (!std::isfinite(v)) { ++stats.nonFinite; continue; }
@@ -301,6 +346,12 @@ RenderStats Rig::renderBlocks(int blocks)
                 if (v != 0.0f && std::fpclassify(v) == FP_SUBNORMAL) ++stats.subnormal;
                 const float a = std::abs(v);
                 if (a > blockPeak) blockPeak = a;
+                stats.sumSquares += static_cast<double>(v) * static_cast<double>(v);
+                ++stats.sumCount;
+                if (ch < 2) {
+                    stats.sumSquaresCh[ch] += static_cast<double>(v) * static_cast<double>(v);
+                    ++stats.sumCountCh[ch];
+                }
                 if (v != 0.0f) stats.lastNonZeroSample = b * blockSize_ + s;
             }
         }
@@ -316,6 +367,15 @@ bool Rig::setParam(const juce::String& id, float value01)
 {
     if (auto* p = proc_->getState().getParameter(id)) {
         p->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, value01));
+        return true;
+    }
+    return false;
+}
+
+bool Rig::setParamValue(const juce::String& id, float value)
+{
+    if (auto* p = proc_->getState().getParameter(id)) {
+        p->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, p->convertTo0to1(value)));
         return true;
     }
     return false;

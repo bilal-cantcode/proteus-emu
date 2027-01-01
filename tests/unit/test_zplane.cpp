@@ -76,8 +76,8 @@ using namespace proteus;
 constexpr double kPiD = 3.14159265358979323846;
 
 // Every type with hand-designed frames in this pass.
-const int kImplemented[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 25, 26, 28 };
-constexpr int kNumImplemented = static_cast<int>(sizeof(kImplemented) / sizeof(int));
+const int kImplemented[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50 };
+constexpr int kNumImplemented = kNumFilterTypes;
 
 struct Lcg {
     std::uint32_t s = 0x13572468u;
@@ -274,7 +274,8 @@ TEST_CASE("conventional types hit the textbook figures", "[zplane][response]") {
         { 1,  "Smooth",     2, 'L' }, { 2,  "Classic",    4, 'L' },
         { 3,  "Steeper",    6, 'L' }, { 9,  "Shallow",    2, 'H' },
         { 10, "Deeper",     4, 'H' }, { 11, "Band-pass1", 2, 'B' },
-        { 12, "Band-pass2", 4, 'B' }, { 13, "ContraBand", 6, 'B' }
+        { 12, "Band-pass2", 4, 'B' }
+        // 13 is not here: ContraBand is not a textbook band-pass. See "brief: ContraBand".
     };
 
     std::printf("\n[conventional]  f0 = 1000 Hz, Q knob at 0 (= the designed alignment)\n");
@@ -284,7 +285,11 @@ TEST_CASE("conventional types hit the textbook figures", "[zplane][response]") {
     for (const double fs : { 192000.0, 48000.0 }) {
         std::printf("  --- fs = %.0f Hz ---\n", fs);
         for (const Case& c : cases) {
-            const auto h = impulseResponse(c.id, 0.0f, 0.5f, fs, 32768,
+            // 1 kHz on THIS model's own axis: the classes have different published curves.
+            const FilterModel& cm = filterModel(c.id);
+            const float at1k = static_cast<float>(
+                cm.freqCenter01 + std::log2(1000.0 / cm.refHz) / cm.freqSpanOct);
+            const auto h = impulseResponse(c.id, 0.0f, at1k, fs, 32768,
                                            MorphInterp::HardwareCoeffCode);
             if (c.kind == 'L') {
                 const double ref = magAt(h, 20.0, fs);
@@ -576,7 +581,7 @@ TEST_CASE("stability sweep: every model, 20 cutoffs x 8 Q, both interp modes",
             // is the disclosed mechanism's own behaviour, bounded and reported here
             // rather than removed; quietly substituting the safe path is exactly what
             // must not happen.
-            CHECK(zipEnv < (mode == 0 ? 15.0 : 2.5));
+            CHECK(zipEnv < (mode == 0 ? 6.0 : 2.5));
 
             gMaxR = std::max(gMaxR, maxR);
             gZipEnv = std::max(gZipEnv, zipEnv);
@@ -596,7 +601,7 @@ TEST_CASE("stability sweep: every model, 20 cutoffs x 8 Q, both interp modes",
     REQUIRE(gNonFinite == 0);
     REQUIRE(gSub == 0);
     REQUIRE(gMaxR < 1.0);
-    REQUIRE(gZipEnv < 15.0);
+    REQUIRE(gZipEnv < 6.0);
 }
 
 // ===========================================================================
@@ -1107,7 +1112,7 @@ TEST_CASE("Q latches at note-on and only one coefficient axis moves",
 }
 
 // ===========================================================================
-TEST_CASE("the 34 undesigned types pass through cleanly", "[zplane][data]") {
+TEST_CASE("all fifty types have frames, and any without would pass through cleanly", "[zplane][data]") {
     const double fs = 48000.0;
     int implemented = 0, unimplemented = 0;
     for (int i = 1; i <= kNumFilterTypes; ++i)
@@ -1196,4 +1201,471 @@ TEST_CASE("throughput", "[zplane][perf]") {
                 nsPerSample * 48000.0 * 1e-9 * 100.0,
                 1.0e9 / (nsPerSample * 48000.0));
     REQUIRE(std::isfinite(buf[0]));
+}
+
+// ===========================================================================
+// THE BRIEF. The owner's manual says in a line what each of the fifty filters does. Each line is
+// restated here as something that can be measured, and measured at low, middle and high Freq and at
+// both ends of Q. docs/07 has the same list in words. None of this is a comparison with hardware:
+// there is no recording of one. It says our filters do what the manual says they do.
+// ===========================================================================
+namespace {
+
+/// One filter's magnitude response in dB on a 1/48-octave grid from 30 Hz to 20 kHz.
+struct Response {
+    std::vector<double> hz, dB;
+
+    Response(int model, double q127, double f01, float amplitude = 1.0e-3f) {
+        constexpr double fs = 48000.0;
+        constexpr int n = 16384;
+        ZPlaneFilter f;
+        f.prepare(fs);
+        f.noteOn(0, model, static_cast<float>(q127 / 127.0), static_cast<float>(f01));
+        std::vector<float> h(static_cast<std::size_t>(n), 0.0f);
+        f.process(h.data(), h.data(), 256);
+        h[0] = amplitude;
+        f.process(h.data(), h.data(), n);
+        for (double x = 30.0; x < 20000.0; x *= std::exp2(1.0 / 48.0)) {
+            const double c = 2.0 * std::cos(2.0 * kPiD * x / fs);      // Goertzel
+            double s1 = 0.0, s2 = 0.0;
+            for (float v : h) { const double s0 = v + c * s1 - s2; s2 = s1; s1 = s0; }
+            hz.push_back(x);
+            dB.push_back(db(std::sqrt(std::fabs(s1 * s1 + s2 * s2 - c * s1 * s2))
+                            / static_cast<double>(amplitude)));
+        }
+    }
+    double at(double x) const {
+        const auto i = static_cast<std::size_t>(std::lround(48.0 * std::log2(x / 30.0)));
+        return dB[std::min(i, dB.size() - 1)];
+    }
+    double top(double lo = 30.0, double hi = 20000.0) const {
+        double best = -1e9;
+        for (std::size_t i = 0; i < hz.size(); ++i)
+            if (hz[i] >= lo && hz[i] <= hi) best = std::max(best, dB[i]);
+        return best;
+    }
+    double bottom(double lo = 30.0, double hi = 20000.0) const {
+        double best = 1e9;
+        for (std::size_t i = 0; i < hz.size(); ++i)
+            if (hz[i] >= lo && hz[i] <= hi) best = std::min(best, dB[i]);
+        return best;
+    }
+    /// Frequencies of the peaks (sign +1) or dips (sign -1) that stand at least `by` dB clear of the
+    /// ground on both sides, and no lower than 60 dB under the top.
+    std::vector<double> turns(double sign, double by) const {
+        std::vector<double> out;
+        const double floor = top() - 60.0;
+        const auto v = [&](std::size_t i) { return sign * std::max(dB[i], floor); };
+        for (std::size_t i = 1; i + 1 < dB.size(); ++i) {
+            if (!(v(i) > v(i - 1) && v(i) >= v(i + 1))) continue;
+            double left = 0.0, right = 0.0;
+            for (std::size_t j = i; j-- > 0 && v(j) <= v(i);) left = std::max(left, v(i) - v(j));
+            for (std::size_t j = i + 1; j < dB.size() && v(j) <= v(i); ++j)
+                right = std::max(right, v(i) - v(j));
+            if (left >= by && right >= by) out.push_back(hz[i]);
+        }
+        return out;
+    }
+    std::vector<double> peaks(double by = 3.0) const { return turns(1.0, by); }
+    std::vector<double> dips(double by = 3.0) const { return turns(-1.0, by); }
+    double topHz() const {
+        return hz[static_cast<std::size_t>(std::max_element(dB.begin(), dB.end()) - dB.begin())];
+    }
+    /// Octaves between the two points where the response is half of its extreme, in dB.
+    double halfWidthOct() const {
+        double ext = 0.0;
+        std::size_t at = 0;
+        for (std::size_t i = 0; i < dB.size(); ++i)
+            if (std::fabs(dB[i]) > std::fabs(ext)) { ext = dB[i]; at = i; }
+        std::size_t a = at, b = at;
+        while (a > 0 && dB[a] / ext > 0.5) --a;
+        while (b + 1 < dB.size() && dB[b] / ext > 0.5) ++b;
+        return static_cast<double>(b - a) / 48.0;
+    }
+};
+
+constexpr double kLowMidHigh[] = { 0.3, 0.5, 0.75 };
+
+/// Total harmonic distortion of a 110 Hz tone at the level one full-scale sample plays at.
+double distortion(int model, double q127, double f01) {
+    constexpr double fs = 48000.0;
+    constexpr int n = 48000;
+    ZPlaneFilter f;
+    f.prepare(fs);
+    f.noteOn(0, model, static_cast<float>(q127 / 127.0), static_cast<float>(f01));
+    std::vector<float> x(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i)
+        x[static_cast<std::size_t>(i)] = static_cast<float>(0.7 * std::sin(2.0 * kPiD * 110.0 * i / fs));
+    f.process(x.data(), x.data(), n);
+    std::vector<float> tail(x.begin() + n / 2, x.end());     // whole cycles, settled
+    const double one = magAt(tail, 110.0, fs);
+    double rest = 0.0;
+    for (int h = 2; h <= 9; ++h) rest += std::pow(magAt(tail, 110.0 * h, fs), 2.0);
+    return std::sqrt(rest) / one;
+}
+
+bool near(double a, double b, double octaves) { return std::fabs(std::log2(a / b)) <= octaves; }
+
+}  // namespace
+
+TEST_CASE("brief: the 12-pole low-passes", "[zplane][brief]") {
+    for (double f : kLowMidHigh) {
+        for (int id : { 4, 5, 6, 7, 8 }) {
+            const Response dull(id, 0, f), hot(id, 127, f);
+            const double cut = 20000.0 * std::exp2(255.0 * std::log2(1024.0 / 1002.0) * (f - 1.0));
+            INFO(filterModel(id).name << " at Freq " << f << ", cutoff " << cut);
+            CHECK(dull.at(std::min(cut * 4.0, 19000.0)) < dull.at(40) - 30.0);   // a low-pass
+            CHECK(hot.topHz() < cut * 1.5);
+            CHECK(hot.top() > hot.at(60) + 12.0);                     // that rings when asked
+            CHECK(dull.top() < dull.at(40) + 7.0);                    // and not before
+        }
+        // MegaSweepz keeps its level with Q up; twelve poles of slope.
+        const Response mega(4, 0, f);
+        CHECK(std::fabs(Response(4, 127, f).at(50) - mega.at(50)) < 1.5);
+        // EarlyRizer's lows come up with Q, and BassBox's are up at every Q.
+        CHECK(Response(5, 127, f).at(50) > Response(5, 0, f).at(50) + 4.0);
+        CHECK(Response(6, 0, f).peaks().empty());
+        CHECK(Response(6, 127, f).peaks(6).size() == 3);              // Millennium: spikes, plural
+    }
+    for (double q : { 0.0, 127.0 }) {
+        const Response box(8, q, 0.75);
+        CHECK(box.at(50) > box.at(600) + 5.0);
+    }
+    // KlubKlassik: a wide spread of Q.
+    CHECK(Response(7, 127, 0.5).top() - Response(7, 0, 0.5).top() > 15.0);
+}
+
+TEST_CASE("brief: ContraBand's dip runs against its peak", "[zplane][brief]") {
+    for (double q : { 0.0, 64.0, 127.0 }) {
+        double lastPeak = 0.0, lastDip = 1e9;
+        for (double f : { 0.25, 0.4, 0.6, 0.75 }) {
+            const Response r(13, q, f);
+            // At full Q and either end of Freq the dip sits far down the skirt and only bends it.
+            if (q == 127.0 && (f < 0.3 || f > 0.7)) continue;
+            const auto d = r.dips(3);
+            INFO("Freq " << f << " Q " << q);
+            REQUIRE(d.size() == 1);
+            CHECK(r.topHz() > lastPeak * 1.2);
+            CHECK(d[0] < lastDip / 1.2);
+            CHECK((f < 0.5) == (d[0] > r.topHz()));          // they have passed each other by 0.6
+            CHECK(r.at(35) < r.top() - 15.0);                // still a band-pass
+            CHECK(r.at(19000) < r.top() - 15.0);
+            lastPeak = r.topHz();
+            lastDip = d[0];
+        }
+        const auto split = Response(13, q, 0.5);
+        CHECK(split.peaks(6).size() == 2);                   // and where they meet, a hole
+        if (q == 0.0) {
+            CHECK(Response(13, q, 0.75).top() < 6.0);        // no ring until Q asks for one
+            CHECK(Response(13, q, 0.75).at(100) < Response(13, q, 0.75).top() - 40.0);
+        }
+        CHECK(near(split.dips(6).at(0), 1040, 0.15));
+    }
+}
+
+TEST_CASE("brief: swept EQs boost and cut 24 dB at the widths in their names", "[zplane][brief]") {
+    std::printf("\n[swept EQ]  width between half-gain points, octaves\n");
+    const double low = 0.2, high = 1.0 - 0.02;
+    const double named[3] = { 1.0, 2.0, 3.0 };
+    for (int i = 0; i < 3; ++i) {
+        const int id = 14 + i;
+        for (double q : { 0.0, 32.0, 96.0, 127.0 }) {
+            const Response lo(id, q, low), hi(id, q, high);
+            const double want = -24.0 + q * 12.0 / 32.0;
+            const double got = want > 0 ? lo.top() : lo.bottom();
+            std::printf("  %-12s %+6.1f dB: %+6.1f measured, %.2f at the bottom of Freq, %.2f at the top\n",
+                        filterModel(id).name, want, got, lo.halfWidthOct(), hi.halfWidthOct());
+            INFO(filterModel(id).name << " asked for " << want << " dB");
+            CHECK(got == Catch::Approx(want).margin(2.5));
+            CHECK(near(lo.halfWidthOct(), named[i], 0.35));
+            if (q > 64) CHECK(near(hi.halfWidthOct(), 1.0, 0.45));
+        }
+    }
+}
+
+TEST_CASE("brief: EQ boosts and cuts", "[zplane][brief]") {
+    // DJAlkaline: one ringing band whose pitch, not height, is what Q moves.
+    for (double f : kLowMidHigh) {
+        const Response lo(17, 0, f), mid(17, 64, f), hi(17, 127, f);
+        INFO("DJAlkaline at Freq " << f);
+        CHECK(near(hi.topHz() / lo.topHz(), 4.0, 0.3));
+        CHECK(near(mid.topHz() / lo.topHz(), 2.0, 0.3));
+        CHECK(std::fabs(hi.top() - lo.top()) < 5.0);
+        CHECK(lo.top() > lo.at(40) + 12.0);
+    }
+    CHECK(Response(17, 0, 0.75).topHz() > 4.0 * Response(17, 0, 0.3).topHz());
+
+    // AceOfBass: bass against treble falls steadily from a boost to a cut as Freq rises, at any Q.
+    for (double q : { 0.0, 127.0 }) {
+        double last = 1e9;
+        for (double f : { 0.0, 0.25, 0.5, 0.75, 1.0 }) {
+            const Response r(18, q, f);
+            const double bass = r.at(50) - r.at(4000);
+            CHECK(bass < last);
+            last = bass;
+            if (f == 0.0) CHECK(bass > 12.0);
+            if (f == 1.0) { CHECK(bass < -3.0); CHECK(bass > -8.0); }   // gentle: the order is assumed
+        }
+    }
+    // TB-OrNot-TB: a resonant low-pass that still has its bass when Q is up.
+    for (double f : kLowMidHigh) {
+        const Response lo(19, 0, f), hi(19, 127, f);
+        const double cut = 10000.0 * std::exp2(255.0 * std::log2(1024.0 / 1006.0) * (f - 1.0));
+        CHECK(hi.at(50) > lo.at(50) + 2.0);
+        CHECK(hi.at(cut) > lo.at(cut) + 15.0);
+        CHECK(lo.at(std::min(19000.0, cut * 4)) < lo.at(50) - 35.0);
+    }
+    // BolandBass: the bass sits in one place whatever Freq and Q do; Q is the mid range.
+    {
+        const double rest = Response(20, 0, 0.5).at(45);
+        for (double f : { 0.4, 0.6, 1.0 })
+            for (double q : { 0.0, 64.0, 127.0 }) {
+                INFO("BolandBass at Freq " << f << " Q " << q);
+                CHECK(Response(20, q, f).at(45) == Catch::Approx(rest).margin(2.0));
+            }
+        const Response lo(20, 0, 0.6), hi(20, 127, 0.6);
+        CHECK(lo.at(45) > lo.at(700) + 7.0);
+        CHECK(hi.top(400, 4000) > lo.top(400, 4000) + 9.0);
+    }
+    for (double f : kLowMidHigh) {
+        // BassTracer: bass at low Q; at 115, the setting the manual suggests, a peak instead.
+        const Response lo(21, 0, f), at115(21, 115, f);
+        CHECK(lo.at(50) > at115.at(50) + 8.0);
+        CHECK(at115.top(150) > at115.at(60) + 12.0);
+        CHECK(lo.peaks().empty());
+        // RogueHertz: bass up, and with Q full a hump over half an octave wide, not a spike.
+        const Response r0(22, 0, f), r1(22, 127, f);
+        const double top = r1.top(150);
+        double a = r1.topHz(), b = a;
+        while (a > 31 && r1.at(a) > top - 3) a /= 1.01;
+        while (b < 19000 && r1.at(b) > top - 3) b *= 1.01;
+        INFO("RogueHertz at Freq " << f);
+        CHECK(std::log2(b / a) > 0.5);
+        CHECK(top > r0.top(150) + 5.0);
+    }
+    {
+        const Response open(22, 0, 1.0);                     // how nearly every preset stores it
+        CHECK(open.at(50) > open.at(300) + 3.0);             // bass up
+        CHECK(open.at(1500) > open.at(300) + 2.0);           // mid range up
+    }
+    // RazorBlades: a row of cuts; the bands cut at one end of Q are let through at the other.
+    for (double f : kLowMidHigh) {
+        const Response lo(23, 0, f), hi(23, 127, f);
+        INFO("RazorBlades at Freq " << f);
+        REQUIRE(lo.dips(10).size() >= 5);
+        REQUIRE(hi.dips(10).size() >= 5);
+        for (double x : lo.dips(10)) CHECK(hi.at(x) > lo.at(x) + 12.0);
+        CHECK(lo.top() < lo.at(30) + 1.0);                   // it only ever cuts
+    }
+    // RadioCraze: no bottom, no top.
+    for (double q : { 0.0, 127.0 })
+        for (double f : kLowMidHigh) {
+            const Response r(24, q, f);
+            CHECK(r.at(80) < r.top() - 25.0);
+            CHECK(r.at(15000) < r.top() - 25.0);
+            CHECK(r.topHz() > 400.0);
+            CHECK(r.topHz() < 3000.0);
+        }
+}
+
+TEST_CASE("brief: the vowels sit on their formants", "[zplane][brief]") {
+    struct Vowel { double f1, f2; };
+    const Vowel ooh{ 320, 800 }, aah{ 730, 1090 }, eee{ 270, 2290 }, uh{ 440, 1020 }, eh{ 530, 1840 };
+    const auto sits = [](const Response& r, Vowel v, double size) {
+        const auto p = r.peaks(1.5);
+        bool one = false, two = false;
+        for (double x : p) {
+            one = one || near(x, v.f1 * size, 0.12);
+            two = two || near(x, v.f2 * size, 0.12);
+        }
+        return one && two;
+    };
+    // Each starts on its first vowel and ends on its second.
+    CHECK(sits(Response(25, 0, 0), aah, 1.12)); CHECK(sits(Response(25, 0, 1), eee, 1.12));
+    CHECK(sits(Response(26, 0, 0), ooh, 1.12)); CHECK(sits(Response(26, 0, 1), aah, 1.12));
+    CHECK(sits(Response(28, 0, 0), ooh, 1));    CHECK(sits(Response(28, 0, 1), eee, 1));
+    CHECK(sits(Response(29, 127, 0), ooh, 0.95)); CHECK(sits(Response(29, 127, 1), eee, 1.05));
+    CHECK(sits(Response(30, 127, 0), eee, 1));  CHECK(sits(Response(30, 127, 1), aah, 1));
+    CHECK(sits(Response(31, 127, 0), aah, 0.85)); CHECK(sits(Response(31, 127, 1), uh, 0.85));
+    CHECK(sits(Response(32, 0, 0), ooh, 0.92)); CHECK(sits(Response(32, 0, 1), eh, 0.92));
+    // 25 passes through "ay" on the way: first formant between the two, second above aah's.
+    {
+        const auto p = Response(25, 0, 0.5).peaks(1.5);
+        REQUIRE(p.size() >= 2);
+        CHECK(p[0] > 350); CHECK(p[0] < 620);
+        CHECK(p[1] > 1500); CHECK(p[1] < 2200);
+    }
+    // 25, 26: Q makes the mouth bigger, so the first formant drops and the shape stays.
+    for (int id : { 25, 26 })
+        for (double f : { 0.0, 1.0 })
+            CHECK(Response(id, 127, f).topHz() < 0.72 * Response(id, 0, f).topHz());
+    // 27: Q alone moves the vowel, a long way.
+    for (double f : { 0.0, 1.0 }) {
+        const auto strong = [&](double q) { return Response(27, q, f).peaks(1.5).at(0); };
+        CHECK(strong(64) > 1.3 * strong(0));
+        CHECK(strong(127) < 0.8 * strong(64));
+    }
+    // 28 to 32: Q makes the vowel peakier. 31 has almost no peaks without it, 29 gains some.
+    const auto peaky = [](const Response& r) {       // how fast the response falls away from its peaks
+        const auto p = r.peaks(0.5);
+        double sum = 0.0;
+        for (double x : p) sum += r.at(x) - 0.5 * (r.at(x * 0.93) + r.at(x / 0.93));
+        return p.empty() ? 0.0 : sum / static_cast<double>(p.size());
+    };
+    for (int id : { 28, 29, 30, 31, 32 })
+        for (double f : { 0.0, 1.0 }) {
+            INFO(filterModel(id).name << " at Freq " << f << ": " << peaky(Response(id, 0, f)) << " -> "
+                                      << peaky(Response(id, 127, f)));
+            CHECK(peaky(Response(id, 127, f)) > peaky(Response(id, 0, f)) + 3.0);
+        }
+    for (double f : { 0.0, 1.0 }) {
+        CHECK(Response(29, 127, f).peaks(4).size() > Response(29, 0, f).peaks(4).size());
+        const Response soft(31, 0, f);
+        CHECK(peaky(soft) < 2.0);
+    }
+}
+
+TEST_CASE("brief: phasers and flangers", "[zplane][brief]") {
+    for (int id : { 33, 34, 37, 38 }) {
+        const std::size_t notches = id == 38 ? 6 : 3;
+        double lastFirst = 0.0;
+        for (double f : kLowMidHigh) {
+            const Response lo(id, 0, f), hi(id, 127, f);
+            const auto d = hi.dips(3);
+            INFO(filterModel(id).name << " at Freq " << f);
+            REQUIRE(d.size() == notches);
+            CHECK(lo.dips(3).size() == notches);             // heard at Q 0, which most presets store
+            CHECK(d[0] > lastFirst * 1.5);                   // Freq moves them up
+            lastFirst = d[0];
+            for (double x : d) CHECK(hi.at(x) < lo.at(x) - (id == 38 ? 5.0 : 15.0));   // Q is depth
+            CHECK(hi.top() < hi.at(30) + 1.5);               // and nothing is boosted
+            if (id >= 37)                                    // a flanger's are the odd harmonics
+                for (std::size_t k = 0; k < notches; ++k)
+                    CHECK(near(d[k] / d[0], 2.0 * static_cast<double>(k) + 1.0, 0.08));
+        }
+    }
+    // The second phaser's notches are somewhere else, but not far.
+    {
+        const auto a = Response(33, 127, 0.5).dips(), b = Response(34, 127, 0.5).dips();
+        CHECK_FALSE(near(a[0], b[0], 0.2)); CHECK(near(a[0], b[0], 0.7));
+        CHECK_FALSE(near(a[2], b[2], 0.2)); CHECK(near(a[2], b[2], 0.7));
+    }
+    // FlangerLite: the gap between notches, in Hz, opens with Freq.
+    {
+        const auto a = Response(37, 127, 0.3).dips(), b = Response(37, 127, 0.75).dips();
+        CHECK(b[1] - b[0] > 2.0 * (a[1] - a[0]));
+    }
+    // FreakShifta: a dozen poles of movement, most of it at full Q; spacing changes as it goes.
+    {
+        const auto a = Response(35, 127, 0.2).dips(6), b = Response(35, 127, 0.9).dips(6);
+        REQUIRE(a.size() == 5); REQUIRE(b.size() == 5);
+        CHECK(b[4] / b[0] < 0.7 * a[4] / a[0]);
+        CHECK(Response(35, 127, 0.5).top() > Response(35, 0, 0.5).top() + 5.0);
+    }
+    // CruzPusher: harmonics 1, 2 and 3 stand up at high Q and hardly at all at low.
+    for (double f : kLowMidHigh) {
+        const Response lo(36, 0, f), hi(36, 127, f);
+        const auto p = hi.peaks(6);
+        REQUIRE(p.size() == 3);
+        CHECK(near(p[1] / p[0], 2.0, 0.08));
+        CHECK(near(p[2] / p[0], 3.0, 0.08));
+        CHECK(hi.top() > hi.at(30) + 12.0);
+        CHECK(lo.top() < lo.at(30) + 3.0);
+    }
+    // DreamWeava: the same Freq movement sends it down at low Q and up at high.
+    for (double q : { 0.0, 40.0 })
+        CHECK(Response(39, q, 0.75).dips(6).at(0) < 0.8 * Response(39, q, 0.3).dips(6).at(0));
+    for (double q : { 88.0, 127.0 })
+        CHECK(Response(39, q, 0.75).dips(6).at(0) > 1.25 * Response(39, q, 0.3).dips(6).at(0));
+    for (double f : kLowMidHigh) {
+        // BlissBatz: peaks as well as notches, both stronger with Q.
+        const Response lo(49, 0, f), hi(49, 127, f);
+        CHECK(lo.dips(3).size() == 3);
+        CHECK(hi.dips(6).size() == 3);
+        CHECK(hi.peaks(6).size() == 2);
+        CHECK(hi.top() > lo.top() + 6.0);
+        CHECK(lo.top() > lo.at(30) + 3.0);
+        // KlangKling: a flanger with a ring; Q alone tunes the ring, over two octaves.
+        const Response k0(50, 0, f), k1(50, 127, f);
+        CHECK(k0.dips(6).size() >= 4);
+        CHECK(k0.top() > k0.at(30) + 12.0);
+        CHECK(k1.topHz() > 3.5 * k0.topHz());
+    }
+}
+
+TEST_CASE("brief: resonators, wah and distortion", "[zplane][brief]") {
+    for (double f : kLowMidHigh) {
+        INFO("at Freq " << f);
+        // MeatyGizmo: the bands that are peaks under the middle of Q are cuts above it.
+        {
+            const Response lo(40, 55, f), hi(40, 72, f), full(40, 127, f);
+            const auto cuts = full.dips(8);
+            REQUIRE(cuts.size() == 3);
+            for (double x : cuts) { CHECK(lo.at(x) > hi.at(x) + 20.0); CHECK(full.at(x) < hi.at(x)); }
+        }
+        // DeadRinger: rings with Q at zero. Its pitches, not its strength, depend on Q.
+        {
+            const Response a(41, 0, f), b(41, 64, f), c(41, 127, f);
+            for (const Response* r : { &a, &b, &c }) {
+                CHECK(r->top() > r->at(35) + 15.0);
+                CHECK(r->peaks(6).size() == 4);
+            }
+            CHECK_FALSE(near(a.peaks(6)[1] / a.peaks(6)[0], c.peaks(6)[1] / c.peaks(6)[0], 0.2));
+        }
+        // ZoomPeaks: nasal. Nothing at the bottom, tall narrow peaks across the middle.
+        for (double q : { 0.0, 127.0 }) {
+            const Response r(42, q, f);
+            CHECK(r.at(80) < r.top() - 30.0);
+            CHECK(r.peaks(4).size() == 3);
+            CHECK(r.topHz() > 500); CHECK(r.topHz() < 4000);
+        }
+        // AcidRavage: flat to squealing on one knob.
+        CHECK(Response(43, 127, f).top() - Response(43, 0, f).top() > 18.0);
+        CHECK(Response(43, 0, f).peaks().empty());
+        // BassOMatic: lows up at every Q.
+        for (double q : { 0.0, 90.0 }) {
+            const Response r(44, q, f);
+            CHECK(r.at(45) > r.at(400 * (f > 0.4 ? 1 : 2)) + 6.0);
+        }
+        // LucifersQ: worst in the middle of Q.
+        {
+            const double mid = std::min(Response(45, 44, f).top(), Response(45, 86, f).top());
+            CHECK(mid > Response(45, 0, f).top() + 10.0);
+            CHECK(mid > Response(45, 127, f).top() + 8.0);
+        }
+        // ToothComb: six harmonics of one pitch, strongest in the middle of Q.
+        {
+            const Response r(46, 64, f);
+            const auto p = r.peaks(6);
+            REQUIRE(p.size() == 6);
+            for (std::size_t k = 0; k < 6; ++k) CHECK(near(p[k] / p[0], static_cast<double>(k + 1), 0.06));
+            CHECK(r.top() > Response(46, 0, f).top() + 4.0);
+            CHECK(r.top() > Response(46, 127, f).top() + 3.0);
+        }
+        // EarBender: the middle, and not the ends; a second formant; harsher with Q.
+        {
+            const Response lo(47, 0, f), hi(47, 127, f);
+            CHECK(lo.top() > lo.at(60) + 20.0);
+            CHECK(lo.top() > lo.at(16000) + 20.0);
+            CHECK(lo.peaks(1.5).size() == 2);
+            CHECK(hi.top() > lo.top() + 7.0);
+        }
+    }
+    // Which ones distort, and when. Everything else must be clean at any Q.
+    std::printf("\n[distortion]  110 Hz at 0.7, harmonics 2 to 9\n");
+    for (int id = 1; id <= kNumFilterTypes; ++id)
+        for (double q : { 0.0, 64.0, 127.0 }) {
+            const double d = distortion(id, q, 0.7);
+            const bool dirty = id == 48 || (id == 44 && q == 127.0) || (id == 47 && q > 0.0);
+            if (dirty) std::printf("  %-12s Q %3.0f: %5.1f %%\n", filterModel(id).name, q, 100.0 * d);
+            INFO(filterModel(id).name << " at Q " << q << " distorts " << 100.0 * d << " %");
+            if (id == 48 || (id == 44 && q == 127.0)) CHECK(d > 0.10);
+            else if (!dirty) CHECK(d < 0.005);
+        }
+    // FuzziFace: Q is the mid-range tone control and leaves the bass alone.
+    {
+        const Response lo(48, 0, 0.75), hi(48, 127, 0.75);
+        CHECK(hi.at(1000) > lo.at(1000) + 18.0);
+        CHECK(std::fabs(hi.at(60) - lo.at(60)) < 2.0);
+    }
 }

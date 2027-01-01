@@ -66,6 +66,16 @@ public:
     void setLayer(int layer1Based);
     std::function<void(int)> onLayerChanged;
 
+    /// Turns the sound-design block on or off, and says which part it belongs to when it is off.
+    ///
+    /// `kDeepEditParts` is 1 (ADR 0004): only part 1 has layer, filter, envelope, LFO and cord
+    /// parameters, and raising that number would add thousands of ids to a frozen contract. So
+    /// when the player selects part 7 these panels still edit part 1, and the only honest thing
+    /// to do is stop pretending otherwise -- they go insensitive and a line across the top names
+    /// the part they actually belong to. The mixer controls in the top bar DO follow the
+    /// selection; this is the half that cannot.
+    void setDeepEditEnabled(bool enabled, int selectedPart1Based);
+
 private:
     void applyLayer(int layer);
     /// Lays the eight sound-design panels out inside `designHolder`, which is either exactly the
@@ -76,6 +86,14 @@ private:
     float uiScale{ 1.0f };
 
     SegmentedControl layerTabs{ { "L1", "L2", "L3", "L4" } };
+
+    /// Shown across the top of the sound-design block while it is insensitive. See
+    /// `setDeepEditEnabled`.
+    juce::Label deepEditNotice;
+    bool deepEditEnabled{ true };
+    int  selectedPart{ 1 };
+    /// What the panels can and cannot do for the layer on screen. Cheap enough for the editor's timer.
+    void refreshNotices();
 
     /// The sound-design block. Everything is on one page and nothing is behind a category switch;
     /// when the window is too short to show it all at a usable size, this scrolls rather than
@@ -89,7 +107,6 @@ private:
     LfoPanel lfo1, lfo2;
     ModMatrixPanel matrix;
     ArpStrip arpStrip;
-    PerformanceStrip performance;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SynthPage)
 };

@@ -141,8 +141,8 @@ TEST_CASE("the contract's volume-envelope defaults make an audible, sustaining n
     // The real contract: the note must fall silent inside the tail the processor PROMISES the
     // host, which is `getTailLengthSeconds()` -- max(0.25, release + 0.05). This used to be
     // written as a literal 0.25, which was right only because the old geometric curve collapsed
-    // every release into milliseconds and the tail always sat on its 0.25 floor. The ladder gives
-    // the stock release 1.35 s, so the promise is now ~1.40 s and the literal was checking a
+    // every release into milliseconds and the tail always sat on its 0.25 floor. The stock
+    // release is a third of a second, and the literal was checking a
     // number the processor had stopped reporting. Derive it from the same release the processor
     // reads, and the assertion follows the contract instead of a stale constant.
     const double reportedTail = static_cast<double>(envTimeFromRate01(release)) + 0.05;
@@ -158,16 +158,8 @@ TEST_CASE("the contract's volume-envelope defaults make an audible, sustaining n
     // release of no time at all: the note stopped on a hard edge and clicked. Assert the release
     // is a real ramp, and that the top of the range is the manual's 160 s rather than 1 ms.
     CHECK(shape.seconds[4] > 0.01f);
-    CHECK(envTimeFromRate01(1.0f) == Catch::Approx(160.0f));
-    // The assertion that used to sit here checked that the curve was GEOMETRIC between 1 ms and
-    // 160 s -- f(2r) == f(r)^2 / 0.001. That identity held only because the curve was a geometric
-    // guess, so the assertion could do nothing but confirm the guess. The ladder is now E-MU's own
-    // printed table (Proteus/1 manual p.116) and the identity is false by design. What it was
-    // reaching for -- that the rate really maps across the range and does not land only on the
-    // two ends -- is asserted properly in test_mod_matrix.cpp, "the rate ladder reproduces E-MU's
-    // printed envelope times", against the twelve published points and monotonicity across all
-    // 127 steps. Checking the band the factory library actually uses is enough here:
-    CHECK(envTimeFromRate01(release) > 0.5f);
+    CHECK(envTimeFromRate01(1.0f) == Catch::Approx(163.69f));
+    CHECK(envTimeFromRate01(release) > 0.2f);
     CHECK(envTimeFromRate01(release) < 5.0f);
 }
 
@@ -176,7 +168,7 @@ TEST_CASE("every volume-envelope value in the contract's range ends the note on 
 {
     // A stuck note is graded as severely as a crash (docs/11), so no combination the player can
     // dial in may leave a voice running forever. The release rate's own maximum is 160 s by the
-    // manual's table, which is why the tail allowed below is scaled to it rather than fixed.
+    // manual, which is why the tail allowed below is scaled to it rather than fixed.
     const double fs = 8000.0;   // the envelope is rate-independent; a low rate keeps this quick
     int cases = 0;
 
@@ -264,7 +256,7 @@ TEST_CASE("the filter-type choice index selects the model the player read off th
                 "%d of them have designed frames and %d are exact pass-through\n",
                 static_cast<int>(spec->maxValue), numFilterModels(), implemented,
                 numFilterModels() - implemented);
-    CHECK(implemented == 16);
+    CHECK(implemented == 50);
 }
 
 TEST_CASE("the filter contract's defaults are connected but open", "[processor][filter]")
@@ -297,5 +289,5 @@ TEST_CASE("the filter contract's defaults are connected but open", "[processor][
     CHECK(q01 == Catch::Approx(0.0f));             // the designed alignment, no added resonance
     // At 48 kHz this clamps to 0.45*fs = 21.6 kHz, so the default is a lowpass above the
     // top of hearing: connected, and inaudible until the player moves Freq.
-    CHECK(baseHz > 20000.0);
+    CHECK(baseHz >= 20000.0);   // the top of E-MU's published low-pass table
 }

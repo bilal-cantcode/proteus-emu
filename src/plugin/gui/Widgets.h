@@ -155,6 +155,8 @@ public:
     void paint(juce::Graphics&) override;
     void setUiScale(float s) { uiScale = s; repaint(); }
     void setHeading(juce::String h) { heading = std::move(h); repaint(); }
+    /// A short line beside the heading, for what a player has to know before turning anything here.
+    void setNote(const juce::String& n) { if (n != note) { note = n; repaint(); } }
 
     /// The area inside the heading, where a subclass puts its children.
     [[nodiscard]] juce::Rectangle<int> contentArea() const;
@@ -164,10 +166,21 @@ protected:
     float uiScale{ 1.0f };
 
 private:
-    juce::String heading;
+    juce::String heading, note;
 };
 
 /// Builds the id of a layer parameter without every call site repeating the string shape.
+/// The contract row behind a concrete parameter id, or null if there is none.
+///
+/// `ParameterIds.h` already carries a `name` and a `notes` sentence for every parameter -- the
+/// frozen contract documents itself -- and until now nothing in the UI read either, so hovering a
+/// knob said nothing. Built once into a lookup the first time it is called.
+[[nodiscard]] const params::Spec* specForParamId(const juce::String& id);
+
+/// What to show when the pointer rests on a control: the parameter's name, its own sentence from
+/// the contract, and the note-on-latch warning where that applies. Empty when the id is unknown.
+[[nodiscard]] juce::String describeParamId(const juce::String& id);
+
 [[nodiscard]] juce::String layerParamId(int part, int layer, const char* section,
                                         const char* control);
 [[nodiscard]] juce::String cordParamId(int part, int layer, int cord, const char* control);

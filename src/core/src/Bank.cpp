@@ -1,8 +1,13 @@
 #include "proteus/Bank.h"
 
+#include "proteus/DumpPreset.h"
+
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
+#include "proteus/FilterModel.h"
+#include "proteus/FilterTypeCode.h"
 #include "proteus/PresetParams.h"
 
 namespace proteus {
@@ -92,6 +97,64 @@ bool readRange(const ByteView& view, const Chunk& chunk, Bank::Range& out) {
         && view.readU8(chunk.payload() + kEtwLow + 3, out.high);
 }
 
+/// What a cord is worth when the preset loads: its stored amount plus whatever the preset's own knobs
+/// add to it. Many cords are stored at zero and brought up by a second cord that points at their
+/// amount.
+float amountAtLoad(const LayerProgram& program, std::size_t cord) noexcept {
+    float amount = program.cords.cord[cord].amount01;
+    for (std::size_t i = 0; i < program.cords.count; ++i) {
+        const ModCord& on = program.cords.cord[i];
+        if (cordAmountIndex(on.dest) != static_cast<int>(cord) + 1) continue;
+        for (int k = 0; k < kNumRealtimeControllers; ++k)
+            if (on.source == realtimeControllerSource(k))
+                amount += on.amount01 * program.controller01[k];
+    }
+    return amount;
+}
+
+/// How far above its plain level a layer could be driven, at most, by its filter and by the cords
+/// into its amplifier. For the level a preset has BEFORE it has been measured, which has to err
+/// towards quiet: without this, one preset in 24 went over full scale on it, one of them by 16x.
+float mostItCouldRise(const LayerProgram& program) noexcept {
+    float resonance = program.filterQ01, lift = 0.0f;
+    for (std::size_t i = 0; i < program.cords.count; ++i) {
+        const ModCord& c = program.cords.cord[i];
+        if (c.source == ModSource::Off) continue;
+        if (c.dest != ModDest::FilterRes && c.dest != ModDest::AmpVolume) continue;
+        float most = amountAtLoad(program, i);
+        bool  knob = false;
+        for (int k = 0; k < kNumRealtimeControllers; ++k)
+            if (c.source == realtimeControllerSource(k)) { most *= program.controller01[k]; knob = true; }
+        // The "<" forms only ever take away; every other source reaches 1.
+        const bool lessOnly = c.source == ModSource::VelocityLess || c.source == ModSource::VolEnvLess
+                           || c.source == ModSource::FilEnvLess   || c.source == ModSource::AuxEnvLess;
+        // The wheels and pressure are at rest until someone moves them.
+        const bool atRest = c.source == ModSource::ModWheel || c.source == ModSource::PitchWheel
+                         || c.source == ModSource::Pressure;
+        if (lessOnly) most = std::max(0.0f, -most);
+        if (atRest || (!knob && most < 0.0f && c.source != ModSource::Lfo1Bipolar
+                       && c.source != ModSource::Lfo2Bipolar))
+            most = 0.0f;
+        (c.dest == ModDest::FilterRes ? resonance : lift) += std::fabs(most) * (knob && most < 0.0f ? -1.0f : 1.0f);
+    }
+    resonance = std::min(1.0f, std::max(0.0f, resonance));
+
+    float amp = std::min(modscale::kAmpVolumeGainCeiling, 1.0f + std::max(0.0f, lift));
+    if (program.risesFromSilence)
+        amp = std::pow(10.0f, 0.05f * std::min(10.0f, program.volumeDb + 96.0f * std::max(0.0f, lift)));
+
+    const int model = filterTypeForCode(program.filterTypeCode).modelIndex;
+    float filter = 1.0f;
+    if (model > 0) {
+        const FilterModel& m = filterModel(model);
+        if (m.qIsGain)         filter = std::pow(10.0f, 0.05f * std::max(0.0f, 47.6f * resonance - 24.0f));
+        else if (m.cls == FilterClass::VOW) filter = 5.0f + 4.0f * resonance;
+        else if (m.qStops > 0) filter = 3.0f + 4.0f * resonance;      // the peaky ones
+        else                   filter = 1.0f + 7.0f * resonance;
+    }
+    return amp * filter;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -116,6 +179,173 @@ std::string Bank::poolDirFor(const std::string& exbPath) {
 // load
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Per-preset level trim
+//
+// WHAT A PLAYER HEARS WITHOUT THIS: a third of the library runs past full scale and clips, the
+// loudest preset reaches 13.6x, and the quiet half -- the acoustic, sampled categories -- sits
+// 100x below the synth ones, so moving through the library is a volume fight rather than a
+// choice of sound. Measured, not supposed: `tools/hostrig sweep`, 7,331 presets, 17 ROMs, seven
+// keys each.
+//
+// WHAT THE TRIM IS: the gain that puts the preset's loudest key at `kPresetPeakTarget`. The
+// loudest key is found by walking all 128 of them, summing (sample peak x layer gain x pan) over
+// the zones that key actually starts, in the order `VoiceEngine::noteOn` starts them and stopping
+// at the same `kMaxZonesPerNote`. A stack of peaks, so it OVERSTATES a preset whose layers peak
+// at different instants; `kPresetPeakTarget` carries the measured margin for that.
+//
+// WHAT IT DELIBERATELY DOES NOT DO: it does not touch any layer's own volume, envelope or
+// velocity response, and it is one scalar for the whole preset. Everything `volumeDb` says about
+// the balance inside a preset is preserved exactly. What it does flatten is the difference in
+// loudness BETWEEN presets, which is the thing being complained about.
+//
+// COST: one pass over every sample of the bank, on the loader thread. Measured at 0.4 s for all
+// 17 ROMs of the corpus together, because each sample is peaked once and cached across the
+// presets that share it.
+// ---------------------------------------------------------------------------
+void Bank::computePresetTrims() noexcept {
+    // Sample peaks, memoised: one ROM's 1,372 samples are shared across hundreds of presets.
+    std::vector<std::pair<const SampleRef*, float>> peaks;
+    peaks.reserve(sampleIds_.size() + 1);
+    const auto peakOf = [&peaks](const SampleRef* s) -> float {
+        if (s == nullptr || !s->valid()) return 0.0f;
+        for (const auto& e : peaks)
+            if (e.first == s) return e.second;
+        int pk = 0;
+        for (std::uint32_t i = 0; i < s->frames; ++i) {
+            const int v = s->data[0][i] < 0 ? -static_cast<int>(s->data[0][i])
+                                            : static_cast<int>(s->data[0][i]);
+            if (v > pk) pk = v;
+            if (s->channels >= 2 && s->data[1] != nullptr) {
+                const int w = s->data[1][i] < 0 ? -static_cast<int>(s->data[1][i])
+                                                : static_cast<int>(s->data[1][i]);
+                if (w > pk) pk = w;
+            }
+        }
+        const float r = static_cast<float>(pk) * (1.0f / 32768.0f);
+        peaks.emplace_back(s, r);
+        return r;
+    };
+
+    // Equal-power pan, scaled so centre is unity -- the same law and the same scaling
+    // `VoiceGroup::panGains` applies, so a hard-panned layer is counted at the 1.414 it really
+    // reaches on its own side rather than at the 1.0 a centred one does.
+    const auto panBoost = [](int pan) {
+        float p = static_cast<float>(pan);
+        if (p < -64.0f) p = -64.0f;
+        if (p > 63.0f) p = 63.0f;
+        const float a = (p / 64.0f + 1.0f) * 0.78539816339f;
+        const float l = std::cos(a), r = std::sin(a);
+        return (l > r ? l : r) * 1.41421356f;
+    };
+
+    for (Preset& preset : presets_) {
+        if (preset.firstLayer + preset.layerCount > layers_.size()) continue;
+
+        float loudestKey = 0.0f;
+        int   loudestKeyIndex = 60;
+        bool  velocitySwitched = false;
+
+        // Does velocity run BACKWARDS into this preset's amplifier? All three velocity polarities
+        // rise with the key (`+` is v, `+-` is 2v-1, `<` is v-1: see `ModMatrix::
+        // setPolarityGroup`), so the sign of the amount is the sign of the slope -- a `<` cord
+        // with a positive amount is the ordinary louder-when-hit-harder wiring, which is why 61%
+        // of the library has one. Only the summed slope going negative means the preset's peak is
+        // somewhere below velocity 127. Checked once per preset, not once per key.
+        for (std::uint32_t li = 0; li < preset.layerCount; ++li) {
+            const LayerProgram* program = layerProgram(preset.firstLayer + li);
+            if (program == nullptr || !program->valid) continue;
+            float slope = 0.0f;
+            for (std::size_t ci = 0; ci < program->cords.count; ++ci) {
+                ModCord cord = program->cords.cord[ci];
+                cord.amount01 = amountAtLoad(*program, ci);
+                if (!cord.isActive()) continue;
+                const bool fromVelocity = cord.source == ModSource::VelocityPlus
+                                          || cord.source == ModSource::VelocityBipolar
+                                          || cord.source == ModSource::VelocityLess;
+                if (!fromVelocity) continue;
+
+                // Velocity into ANYTHING ELSE is the third cause. Into the filter it moves the
+                // morph, and a Z-plane model's gain is not flat along that; into the sample start
+                // it skips the attack that a softer note plays; into an attack rate, a pitch or
+                // another cord it does the same by other roads. `Proteus X Composer`'s
+                // `Mute Gtr vsw` peaks at velocity 96 and is 1.4x quieter at 127.
+                // Panning is left out: it moves the level by no more than it was already counted.
+                if (cord.dest == ModDest::AmpPan) continue;
+                if (cord.dest != ModDest::AmpVolume) {
+                    velocitySwitched = true;
+                    break;
+                }
+                slope += cord.source == ModSource::VelocityBipolar
+                             ? 2.0f * cord.amount01   // spans -1..+1 over the same travel
+                             : cord.amount01;
+            }
+            if (velocitySwitched || slope < 0.0f) { velocitySwitched = true; break; }
+        }
+        for (int key = 0; key < 128; ++key) {
+            float sum = 0.0f;
+            int started = 0;
+            for (std::uint32_t li = 0; li < preset.layerCount && started < kMaxZonesPerNote; ++li) {
+                const Layer& layer = layers_[preset.firstLayer + li];
+                if (layer.firstZone + layer.zoneCount > zones_.size()) continue;
+
+                const LayerProgram* program = layerProgram(preset.firstLayer + li);
+                float gain = 1.0f, pan = 1.0f;
+                if (program != nullptr && program->valid) {
+                    // THE SAME KEY WINDOW `VoiceEngine::noteOn` APPLIES, and it has to be the
+                    // same or this estimate predicts a stack the engine will not play. A drum
+                    // layer's zone spans the whole keyboard and its window pins it to one key:
+                    // summing it at all 128 keys predicts a far deeper stack than sounds, and
+                    // the trim derived from that is wrong at every key.
+                    //
+                    // Velocity is deliberately NOT gated, here or below: a trim has to hold at
+                    // every velocity, so the estimate takes the whole velocity-layered stack.
+                    // (`noteOn` does not gate velocity either -- see the note there on
+                    // `epo:Wurly`.)
+                    if (key < program->keyLow || key > program->keyHigh) continue;
+
+                    gain = program->volumeDb <= -96.0f
+                               ? 0.0f
+                               : std::pow(10.0f, program->volumeDb * 0.05f);
+                    if (program->risesFromSilence) gain = 1.0f;     // all of it is in the next line
+                    gain *= mostItCouldRise(*program);
+                    pan = panBoost(program->pan);
+                }
+                for (std::uint32_t zi = 0; zi < layer.zoneCount && started < kMaxZonesPerNote; ++zi) {
+                    const Zone& zone = zones_[layer.firstZone + zi];
+                    if (!zone.velocity.contains(1) || !zone.velocity.contains(127))
+                        velocitySwitched = true;
+                    if (!zone.keys.contains(static_cast<std::uint8_t>(key))) continue;
+                    // Velocity is not gated here: a trim has to hold at every velocity, so the
+                    // estimate takes the whole velocity-layered stack.
+                    sum += peakOf(zone.sample) * gain * pan;
+                    ++started;
+                }
+            }
+            // Ties are common -- most zones span the whole keyboard, so every key sums the same
+            // -- and they are broken towards middle C. The sum says nothing about pitch, and a
+            // zone played five octaves below its root is not the loudest thing the preset does.
+            const bool nearer = sum == loudestKey
+                                && std::abs(key - 60) < std::abs(loudestKeyIndex - 60);
+            if (sum > loudestKey || nearer) { loudestKey = sum; loudestKeyIndex = key; }
+        }
+
+        // Nothing measurable -- every zone silent or missing -- leaves the preset alone. Scaling
+        // a silence by anything is still silence, and 1.0 is the honest answer for a preset whose
+        // samples did not turn up.
+        preset.trimKey = static_cast<std::uint8_t>(loudestKeyIndex);
+        preset.velocitySwitched = velocitySwitched;
+        if (!(loudestKey > 0.0f)) { preset.trimGain = 1.0f; continue; }
+
+        // `VoiceEngine::kVoiceHeadroom` multiplies every voice on top of this, so the estimate has
+        // to carry it or the trim comes out 2x short and the whole library lands at a sixth of the
+        // target. Velocity is taken at full: a trim has to hold for the hardest a key can be hit.
+        float trim = kPresetPeakTarget / (loudestKey * kEngineVoiceHeadroom);
+        if (trim > kPresetTrimCeiling) trim = kPresetTrimCeiling;
+        preset.trimGain = trim;
+    }
+}
+
 void Bank::clear() noexcept {
     presets_.clear();
     layers_.clear();
@@ -129,6 +359,7 @@ void Bank::clear() noexcept {
     silentZones_ = 0;
     multisetups_ = 0;
     loaded_ = false;
+    levelsCalibrated_ = false;
     hasInfo_ = false;
     pool_.clear();
     map_.close();
@@ -136,8 +367,9 @@ void Bank::clear() noexcept {
     name_.clear();
 }
 
-bool Bank::load(const std::string& exbPath, std::string& error) {
+bool Bank::load(const std::string& exbPath, std::string& error, const DumpLibrary* dumps) {
     clear();
+    dumps_ = dumps;
 
     const MappedFile::Status status = map_.open(exbPath, error);
     if (status != MappedFile::Status::Ok) {
@@ -214,11 +446,13 @@ bool Bank::load(const std::string& exbPath, std::string& error) {
     }
 
     // ---- presets, layers, zones ---------------------------------------------------
-    std::size_t presetCount = 0;
-    for (const TocEntry& entry : container.toc) {
-        if (entry.tag == tags::E5P1) ++presetCount;
-    }
-    presets_.reserve(presetCount);
+    std::vector<std::string> presetNames;
+    for (const TocEntry& entry : container.toc)
+        if (entry.tag == tags::E5P1) presetNames.push_back(entry.name);
+    presets_.reserve(presetNames.size());
+    presetTotal_ = presetNames.size();
+    dumpOrigin_.clear();
+    if (dumps_ != nullptr) dumpOrigin_ = dumps_->originOf(presetNames);
 
     for (const TocEntry& entry : container.toc) {
         if (entry.tag != tags::E5P1) continue;
@@ -274,6 +508,9 @@ bool Bank::load(const std::string& exbPath, std::string& error) {
         diagnostics_.push_back(name_ + ": zones reference sample id(s) the bank never "
                                        "declared: " + ids + " (silent, as on the hardware)");
     }
+
+    dumps_ = nullptr;
+    computePresetTrims();
 
     loaded_ = true;
     return true;
@@ -339,10 +576,36 @@ bool Bank::parsePreset(const ByteView& view, const Chunk& chunk, const TocEntry&
         layerPrograms_.resize(layers_.size());
 
         if (readPresetParams(view, chunk, params, paramError)) {
+            // The category the hardware stores. Read since the parser was written and dropped
+            // on the floor ever since; a picker cannot group a bank without it.
+            preset.groupName = params.groupName;
+            readPresetEffects(view, chunk, preset.effects);
+
+            // THE PRESET ITSELF, when we have it. Everything it is programmed with comes from the
+            // original dump; what the converter folded in from the instrument stays. A layer with no
+            // counterpart in the dump keeps its own settings.
+            if (dumps_ != nullptr)
+                if (const auto match = dumps_->find(preset.name, params.layers, dumpOrigin_);
+                    // From a ROM this bank is made of. A name and an open filter can agree by chance.
+                    match.preset != nullptr
+                    && static_cast<std::size_t>(dumpOrigin_[match.preset->rom]) * 10 >= presetTotal_) {
+                    for (std::size_t i = 0; i < params.layers.size(); ++i)
+                        if (match.layerFor[i] >= 0)
+                            applyDumpLayer(match.preset->layer[match.layerFor[i]], params.layers[i]);
+                    for (std::size_t k = 0; k < 16; ++k) {
+                        const int v = match.preset->controller[k];
+                        params.initialController[k] = static_cast<std::uint8_t>(v < 0 ? 255 : v);
+                    }
+                    preset.effects  = match.preset->effects;
+                    preset.fromDump = true;
+                    preset.dumpRom  = match.preset->rom;
+                }
+            approximateEffects(preset.effects, preset.groupName, preset.name);
             const std::size_t n = params.layers.size() < count ? params.layers.size() : count;
             for (std::size_t i = 0; i < n; ++i) {
                 LayerProgram& prog = layerPrograms_[first + i];
                 compileLayerProgram(params.layers[i], prog);
+                applyInitialControllers(params.initialController, prog);
                 unresolvedCords_ += prog.cords.unresolved;
                 for (std::size_t c = 0; c < prog.cords.count; ++c)
                     if (prog.cords.cord[c].source != ModSource::Off) ++routedCords_;

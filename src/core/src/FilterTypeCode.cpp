@@ -1,5 +1,6 @@
 #include "proteus/FilterTypeCode.h"
 
+#include <array>
 #include <cstdio>
 #include <cstring>
 
@@ -26,59 +27,96 @@ constexpr FilterTypeCodeCount kCensus[] = {
 static_assert(sizeof(kCensus) / sizeof(kCensus[0]) == kFilterTypeCensusCodes,
               "census table must hold every code ADR 0003 measured");
 
-/// Names, indexed by stored code. EVERY ENTRY IS nullptr, AND THAT IS THE POINT.
+/// Names and model indices, indexed by stored code.
 ///
-/// This is the table a unit fills in: 256 slots so that resolving one code is a one-line edit at
-/// the index that equals the code, with no risk of shifting a neighbour — the exact failure ADR
-/// 0003 refused to risk. Bypass is handled separately below rather than written in here, so that
-/// "this table is still empty" stays literally true and greppable.
-///
-/// Do not populate a row from the structural argument in ADR 0003 §1. It matches docs/07 on two
-/// of its three groups and does not close on the third, and a filter that is one row out is heard
-/// as "the emulation is off", not seen as a bug.
-///
-/// ---------------------------------------------------------------------------------------
-/// AND DO NOT POPULATE IT FROM THE BETTER ARGUMENT EITHER, WHICH WAS TRIED AND REVERTED.
-/// ---------------------------------------------------------------------------------------
-/// The stored byte decomposes as `(class << 3) | index`, and unlike ADR 0003 §1's split this one
-/// predicts which codes are ABSENT. Five predictions, all confirmed over all 104,329 layers:
-/// no codes 3..7 (LPF has exactly three non-12-pole members), no code 10 (HPF has two; docs/07
-/// lists no 6-pole HPF), no codes 19..23 (BPF has three), no codes 35..39 (EQ+ has three), and
-/// NO CLASS AT ALL in 40..47, because EQ− has ZERO non-12-pole members so the whole group should
-/// be missing rather than short. Separately, codes 131..163 are exactly 33 contiguous codes and
-/// docs/07 independently counts exactly 33 twelve-pole filters.
-///
-/// So codes 0, 1, 2 = Smooth, Classic, Steeper (2-, 4-, 6-pole LPF), 8, 9 = Shallow, Deeper, and
-/// 16, 17, 18 = Band-pass1, Band-pass2, ContraBand. That was written, and it was REVERTED, and
-/// the reason is the thing to carry forward:
-///
-///   **Routing these eight codes made the instrument 26x QUIETER, not more accurate.**
-///
-/// `tests/unit/test_voice.cpp`'s "a preset loads, resolves and plays" went from peak 0.350 to
-/// 0.013 on one factory preset. The cause is not the mapping. It is that **the median stored
-/// `frequency01` for code 0 is 0.000, and 86.9% of its 23,160 layers are below 0.25** — and
-/// `docs/05` says FilterFreq is the Z-plane MORPH AXIS, on which 0 is a perfectly ordinary
-/// position, while `ZPlaneFilter` currently treats 0 as a closed cutoff. Put a real filter on
-/// those layers and they go nearly silent.
-///
-/// **The filter-code mapping therefore cannot be switched on by itself.** It needs the Freq axis
-/// settled first, and that is the same Proteus VX session (ADR 0003, docs/13 §4) — so the two
-/// are one piece of work and not two. Measuring the codes without the axis would produce a table
-/// that looks right and sounds broken, which is precisely the failure ADR 0003 set out to avoid,
-/// arrived at from a direction it did not anticipate.
-///
-/// Until then, an unresolved code leaves the player's own filter selection alone rather than
-/// forcing a filter onto it. See docs/07 §"Why the codes are not switched on yet".
-constexpr const char* kKnownNames[256] = {};
+/// TRANSCRIBED FROM E-MU'S OWN TABLE: "Proteus Family MIDI SysEx Specification", section
+/// "Filter Types", parameter LAYER_FILT_TYPE (id 1537). All fifty filters are listed there with
+/// their numbers, so nothing below is inferred. An earlier version of this table was derived from
+/// the shape of the code groups and was wrong in most rows, including codes 0 and 1.
+struct CodeRow {
+    std::uint8_t code;
+    std::uint8_t model;   // 1..50 as docs/07 numbers them
+    const char*  name;    // the hardware's own name
+};
 
-/// The one name that is not a guess. See `kFilterBypassCode`.
+constexpr CodeRow kRows[] = {
+    {   0,  2, "Classic" },
+    {   1,  1, "Smooth" },
+    {   2,  3, "Steeper" },
+    {   8,  9, "Shallow" },
+    {   9, 10, "Deeper" },
+    {  16, 11, "Band-pass1" },
+    {  17, 12, "Band-pass2" },
+    {  18, 13, "ContraBand" },
+    {  32, 14, "Swept1oct" },
+    {  33, 15, "Swept2>1oct" },
+    {  34, 16, "Swept3>1oct" },
+    {  64, 33, "PhazeShift1" },
+    {  65, 34, "PhazeShift2" },
+    {  66, 49, "BlissBatz" },
+    {  72, 37, "FlangerLite" },
+    {  80, 25, "Aah-Ay-Eeh" },
+    {  81, 26, "Ooh-To-Aah" },
+    { 131, 18, "AceOfBass" },
+    { 132,  4, "MegaSweepz" },
+    { 133,  5, "EarlyRizer" },
+    { 134,  6, "Millennium" },
+    { 135, 40, "MeatyGizmo" },
+    { 136,  7, "KlubKlassik" },
+    { 137,  8, "BassBox-303" },
+    { 138, 48, "FuzziFace" },
+    { 139, 41, "DeadRinger" },
+    { 140, 19, "TB-OrNot-TB" },
+    { 141, 28, "Ooh-To-Eee" },
+    { 142, 20, "BolandBass" },
+    { 143, 27, "MultiQVox" },
+    { 144, 29, "TalkingHedz" },
+    { 145, 42, "ZoomPeaks" },
+    { 146, 17, "DJAlkaline" },
+    { 147, 21, "BassTracer" },
+    { 148, 22, "RogueHertz" },
+    { 149, 23, "RazorBlades" },
+    { 150, 24, "RadioCraze" },
+    { 151, 30, "Eeh-To-Aah" },
+    { 152, 31, "UbuOrator" },
+    { 153, 32, "DeepBouche" },
+    { 154, 35, "FreakShifta" },
+    { 155, 36, "CruzPusher" },
+    { 156, 38, "AngelzHairz" },
+    { 157, 39, "DreamWeava" },
+    { 158, 43, "AcidRavage" },
+    { 159, 44, "BassOMatic" },
+    { 160, 45, "LucifersQ" },
+    { 161, 46, "ToothComb" },
+    { 162, 47, "EarBender" },
+    { 163, 50, "KlangKling" },
+    // NOT IN THE PROTEUS TABLE. Twelve layers of the corpus use 96, 97 and 104, which the Emulator
+    // (EOS) has as its programmable dual-EQ and peak/shelf morphs and the Proteus does not have.
+    // Played with the nearest filter we have rather than with none.
+    {  96, 15, "Dual EQ (approx)" },
+    {  97, 17, "EQ+Lowpass (approx)" },
+    { 104, 14, "Peak/Shelf (approx)" },
+};
+
+/// 256 slots, built from `kRows` at compile time, so resolving one code stays a single indexed
+/// read on the audio thread and adding a row cannot shift a neighbour.
+constexpr std::array<const char*, 256> makeNames() {
+    std::array<const char*, 256> a{};
+    for (const auto& r : kRows) a[r.code] = r.name;
+    return a;
+}
+constexpr std::array<int, 256> makeModels() {
+    std::array<int, 256> a{};
+    for (const auto& r : kRows) a[r.code] = r.model;
+    return a;
+}
+
+constexpr auto kKnownNames      = makeNames();
+constexpr auto kKnownModelIndex = makeModels();
+
+/// The one name that is not derived from the group structure at all. See `kFilterBypassCode`.
 constexpr const char* kBypassName = "Bypass";
 
-/// Model index per code: which of the voice filter's 1..50 models a code selects. 0 everywhere,
-/// because 0 is the filter's own "no filter" and no code's model is established. A row here is
-/// only ever filled in together with the matching row of `kKnownNames`, and bypass stays 0 —
-/// that one is not a gap, it is the answer.
-constexpr int kKnownModelIndex[256] = {};
 
 std::uint32_t censusLayersFor(std::uint8_t code) noexcept {
     for (const auto& row : kCensus)
@@ -93,7 +131,8 @@ FilterTypeInfo filterTypeForCode(std::uint8_t code) noexcept {
     info.bypass       = isFilterBypassCode(code);
     info.name         = info.bypass ? kBypassName : kKnownNames[code];
     info.known        = info.name != nullptr;
-    info.modelIndex   = info.known ? kKnownModelIndex[code] : 0;
+    // A code no document lists still means "there is a filter here": play the plainest one.
+    info.modelIndex   = info.known ? kKnownModelIndex[code] : 2;   // Classic
     info.corpusLayers = censusLayersFor(code);
     return info;
 }

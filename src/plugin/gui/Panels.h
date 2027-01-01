@@ -168,6 +168,17 @@ private:
 // ---------------------------------------------------------------------------------------------
 
 /// The performance strip: six macro knobs with their CC numbers under them.
+/// The row a player turns mid-song: three pages of it, selected by tabs in the heading.
+///
+/// WHY THREE PAGES AND NOT ONE ROW OF SIX. The six macros are the hardware's own real-time
+/// controls and they belong together, but the two things a player reaches for most while a sound
+/// is held -- how the note swells and fades, and how the filter moves under it -- are envelopes,
+/// not macros. They have existed as Layer parameters since the contract was frozen
+/// (`volenv`/`filtenv` in ParameterIds.h) and nothing in the UI reached them, so the only way to
+/// shape an envelope was the deep-edit page. The tabs sit in the HEADING row rather than above
+/// the knobs on purpose: the strip is 104 px and `ParamKnob::resized` drops a knob's caption
+/// below 56 px of cell, so spending height on a tab bar would silently un-name all six macros --
+/// which is the exact bug that made them look missing in the first place.
 class PerformanceStrip : public Panel {
 public:
     explicit PerformanceStrip(juce::AudioProcessorValueTreeState&);
@@ -176,10 +187,32 @@ public:
     void paint(juce::Graphics&) override;
     void setUiScale(float);
 
+    /// 0 macros, 1 amp envelope, 2 filter envelope, 3 effects. Out of range is ignored.
+    void setPage(int page);
+    [[nodiscard]] int page() const noexcept { return activePage; }
+    /// The envelope pages edit part 1, like the Synth page, so they go insensitive with it when the
+    /// player selects another part. The macros follow the selection and stay live.
+    void setEnvelopePagesEnabled(bool enabled);
+
 private:
+    /// One page's controls. `subLabels` carries the macros' CC readout and is empty elsewhere,
+    /// because an envelope stage has no controller assignment to show.
+    struct Page {
+        juce::String name;
+        std::vector<std::unique_ptr<ParamKnob>> knobs;
+        std::vector<std::unique_ptr<juce::Label>> subLabels;
+    };
+
+    void layOutPage(Page&, juce::Rectangle<int> area);
+    /// Width of the tabs together, so `resized` and `paint` cannot disagree about where
+    /// they start -- the hint text in the heading is right-aligned into the same corner.
+    [[nodiscard]] int tabStripWidth() const;
+
     juce::AudioProcessorValueTreeState& state;
-    std::vector<std::unique_ptr<ParamKnob>> knobs;
-    std::vector<std::unique_ptr<juce::Label>> ccLabels;
+    std::array<Page, 4> pages;
+    std::array<std::unique_ptr<juce::TextButton>, 4> tabs;
+    int activePage{ 0 };
+    bool envelopesEnabled{ true };
     std::vector<std::unique_ptr<juce::ParameterAttachment>> ccWatches;
     std::array<std::atomic<int>, params::kNumMacros> ccValues{};
 };

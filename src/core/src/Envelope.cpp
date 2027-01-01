@@ -18,11 +18,6 @@ namespace proteus {
 // `envTimeFromRate01(0)` returns 0 because a stored rate of exactly 0 means a
 // SKIPPED segment. See the note in the header and in `envTimeFromRate01`.
 // ---------------------------------------------------------------------------
-float envTimeFromRate(int rate0to127) noexcept {
-    if (rate0to127 <= 0) return 0.001f;
-    if (rate0to127 >= 127) return 160.0f;
-    return envTimeFromRate01(static_cast<float>(rate0to127) * (1.0f / 127.0f));
-}
 
 EnvShape EnvShape::ahdsr(float attack, float hold, float decay,
                          float sustain, float release) noexcept {
@@ -160,6 +155,15 @@ void EnvelopeBank<Lanes>::noteOn(int lane, const EnvShape& shape) noexcept {
     y_[lane]     = 0.0f;
     stage_[lane] = EnvStage::Atk1;
     if (!beginSegment(lane, shape_[lane].level[0], shape_[lane].seconds[0])) advance(lane);
+}
+
+template <int Lanes>
+void EnvelopeBank<Lanes>::arm(int lane) noexcept {
+    for (int s = 0; s < kEnvSegments; ++s) {
+        shape_[lane].level[s]   = 0.0f;
+        shape_[lane].seconds[s] = 0.0f;
+    }
+    hold(lane, EnvStage::Sustain, 0.0f);
 }
 
 template <int Lanes>

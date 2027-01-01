@@ -90,6 +90,11 @@ category axis for free, with no classification needed.
 
 Each file is exactly 1615 bytes and holds **eight** concatenated `F0…F7` frames, not one.
 
+**CORRECTED 2027-01-01: preset bodies are decoded.** E-MU published the layout in the "Proteus Family MIDI
+SysEx Specification"; `DumpPreset.h` holds it and docs/WORKING-LOG O.14 says what it took. The paragraph
+below is kept as the record of why this was believed impossible. What it missed: every 244-byte packet
+ends in a checksum, and with those bytes left in, nothing lines up.
+
 **Preset bodies remain undecoded, deliberately.** There is no SysEx appendix in either manual —
 both say the spec is "beyond the scope of this manual" and point at a long-dead URL. So no layer
 count, waveform index, filter index, cutoff, Q or morph has been labelled, because any label would

@@ -316,14 +316,14 @@ records confirms that a Proteus X conversion resolves "factory" into explicit st
 | Offset | Type | Field | Status |
 |---|---|---|---|
 | +0 | be32 | version, always 2 | |
-| +4 | f32 | UNKNOWN, [0, 21.7], non-zero in 1,330 of 208,658 | see below |
+| +4 | f32 | **delay**, seconds, [0, 21.7] | PROVEN |
 | +8 | f32 | **rate, in Hz** | PROVEN |
 | +12 | u8 | rate tempo division, 1..25 | PROVEN |
 | +13 | u8 | **shape**, 0..15 (plus 0xFF in 247 records) | PROVEN |
-| +14 | f32 | delay, seconds | INFERRED |
-| +18 | u8 | key sync, 0 or 1 | PROVEN position |
+| +14 | f32 | **variation**, the percentage divided by 16 | PROVEN |
+| +18 | u8 | sync: 0 is key sync, 1 is free run | PROVEN |
 | +19 | u8 | rate is tempo-based, 0 or 1 | PROVEN |
-| +20 | u8 | delay tempo division, 0..25 | INFERRED |
+| +20 | u8 | delay tempo division, 0..25 | PROVEN |
 | +21 | u8 | zero in all records | |
 
 **Rate is never zero in any of the 208,658 LFOs**, and its range is `[0.08, 18.147]` Hz —
@@ -338,20 +338,17 @@ independent confirmations of the same structure.
 
 **Shape** matches the `.syx`'s own shape field on 6,311 of 6,604 readings. The manual draws
 17 shapes; only indices 0..15 occur here, so one is unused by every factory preset. 0xFF
-appears in 247 records and is the converter writing −1; the reader turns it into the
-default rather than indexing out of bounds. **The index-to-name assignment is INFERRED
-from the manual's drawing order** — the figure is a picture, not a numbered table, and it
-is the one thing in the LFO block a real unit could still correct. `shapeIndex` is kept as
-the raw byte so that correction costs nothing downstream.
+appears in 247 records and is the converter writing −1, which is Random.
 
-**Delay** is INFERRED: the stored floats are exact multiples of 1/16 second (0.0625,
-0.125, 0.1875, …), which is a time, not a percentage. Non-zero in only 1,568 of 208,658
-LFOs, which is too little signal for the `.syx` check to confirm the position.
+**Names.** E-MU's SysEx specification numbers them: −1 random, 0 triangle, 1 sine, 2 sawtooth, 3 square, then
+33%, 25%, 16% and 12% pulse, the four patterns, sine 1,2, sine 1,3,5, sine + noise, hemi-quaver at 15. Its
+printed list repeats "sine" at 4 and so runs to 16, against its own stated maximum of 15. The second sine is
+a misprint. The four pattern waves are the ones presets patch to pitch at +38, the amount the manual gives for
+them, and those are 8 to 11; one place up, 12% pulse would be among them and "neener" never patched to pitch.
 
-**`E5LF+4` is UNKNOWN and is not Variation.** The manual's remaining LFO parameter is
-Variation, range 0..100. This field's range is [0, 21.7] and — this is the interesting
-part — **its values are drawn from the LFO rate table below**, not from a percentage
-scale. It is rate-like, not variation-like, so it is not named Variation.
+**Delay and Variation.** Matched against the `.syx` dumps of 2,249 presets found in both formats. Every `.syx`
+delay step always arrives as the same number of seconds at +4, and every variation percentage as itself over
+16 at +14, which is why that field looked like a time in sixteenths of a second.
 
 ### The hardware's LFO rate curve, measured
 
@@ -455,11 +452,14 @@ obvious is not proof, so it stays `unknownMode`.
 | +14 | i8 | **transpose**, semitones, [-36, +36] | PROVEN | +38 |
 | +15 | i8 | **coarse tune**, semitones, [-36, +24] | PROVEN | +30 |
 | +16 | f32 | **fine tune**, cents | PROVEN | +32 |
-| +20 | f32 | glide rate, seconds/octave, [0, 32.74] | INFERRED | — |
-| +25 | u8 | UNKNOWN, 0..8 | real parameter | +54 |
-| +27 | f32 | UNKNOWN percent, [0, 100] | | — |
-| +31 | f32 | UNKNOWN percent, [0, 100] | real parameter | +34 |
-| +37 | u8 | UNKNOWN, 0..8 | real parameter | +46 |
+| +6 | u16 | **start delay**: ms, or a note value 1..25 when +38 is 1 | PROVEN | +50 |
+| +10 | f32 | **sound start offset**, percent | PROVEN | +52 |
+| +20 | f32 | **glide rate**, seconds/octave, [0, 32.738] | PROVEN | +44 |
+| +24 | u8 | **non-transpose**, 0 or 1 | PROVEN | +40 |
+| +25 | u8 | **solo mode**, 0..8 | PROVEN | +54 |
+| +27 | f32 | chorus width, percent: 100 where the `.syx` has 0 | INFERRED | +36 |
+| +31 | f32 | chorus amount, percent | INFERRED | +34 |
+| +37 | u8 | **glide curve**, 0 linear, 1..8 exponential | PROVEN | +46 |
 
 **Fine tune is in cents and the unit proves itself**: every stored value is a multiple of
 **1.5625 cents**, which is 1/64 semitone — the manual's own unit for Fine (*"1/64 semitones
@@ -471,21 +471,18 @@ Transpose and coarse tune sit adjacent in the chunk, in the manual's own page or
 +30 and +32 — the Tuning page as one unit. Both readings agree, which is why the
 assignment is called PROVEN; if a unit ever says otherwise, the two are a one-line swap.
 
-### What is still open in the oscillator
+### How the rest was named
 
-The manual gives the layer these parameters, and they are in this chunk somewhere: Sound
-Start Offset (0..127), Delay, Non-transpose (on/off), Solo Mode (8 modes), Assign Group
-(24 values), Glide Curve.
+The SysEx specification lists the layer's parameters in order, and that order is the `.syx` layer block at two
+bytes each: volume +0, pan +2, submix +4, the three windows, coarse +30, fine +32, detune +34, detune width
++36, transpose +38, non-transpose +40, bend +42, glide rate +44, glide curve +46, loop +48, start delay +50,
+start offset +52, solo +54, group +56. The offsets proven earlier all fall where it says. The `.exb` positions
+then follow from matching the 2,249 presets found in both formats.
 
-**Two 0..8 fields cannot both be Solo Mode**, and neither can be Assign Group, which has 24
-values. Both are confirmed real by their `.syx` match (702 of 723 and 224 of 245 non-zero
-readings) and neither is named.
+Transpose is added to the key. A drum layer answers one key and carries one sample, and over the library's
+29,834 transposed ones, key plus transpose is the sample's own root in 13,583, and key minus transpose in 151.
 
-**The two percentages look like Chorus and are not called Chorus.** `+31` is non-zero only
-when `+27` is — 5,605 layers to one counter-example — which is how Chorus Amount and Width
-relate, since Width only matters once Amount is up. But `+27` quantises on *k*/128 and
-`+31` on *k*/127, and one Chorus page would not use two different denominators. Whoever has
-a unit: set Chorus Amount to 50 and Width to 50 on one layer, save, and this closes.
+Still open: Assign Group, and the sample-loop switch.
 
 ---
 
@@ -654,26 +651,18 @@ the second.
 
 ## 13. Still unknown, in the order it matters
 
-1. **Patchcord source and destination numbering.** 75 and 77 codes in use. Five are now
-   established and route — see `docs/13-modulation-matrix.md` — and 70 sources and 73
-   destinations are not, including all three envelopes and both LFOs. This is still the one that
-   stops a preset from sounding specifically right.
-2. **The envelope rate-to-time curve and segment shape.** Not in the data at all. Needs a
-   reference render; see `docs/02-dsp-spec.md`.
-3. **Filter type code to filter name.** 54 codes, 50 names, strong structural hints
-   (§6), no mapping.
-4. **The oscillator's remaining named parameters**: Sound Start Offset, Delay,
-   Non-transpose, Solo Mode, Assign Group, Glide Curve. Two 0..8 fields and two percentages
-   are confirmed real and unnamed.
-5. **LFO shape index order.** 16 of the manual's 17 shapes are used; the index-to-name
-   assignment is the manual's drawing order and is unverified.
-6. **`E5LF+4`** — rate-like, [0, 21.7], not Variation.
-7. **`E5MP`, `E5Vs`, `E5E1`, `ERmp`, `EXPs`, `ECCw`, `EXEd`.** All either near-constant
+Settled since this list was written, all from E-MU's published SysEx specification: patch-cord numbering
+(`CordMap.cpp`), filter codes (`FilterTypeCode.cpp`), and the envelope rate-to-time table (`kEnvUnits` in
+`LayerProgram.cpp`). The shape of a segment between its two levels is still assumed.
+
+1. **Assign Group and the sample-loop switch.** The rest of the oscillator is settled; see §8.
+2. **The real-time crossfade window.** Read, and not applied.
+3. **The function generators.** No factory preset uses one.
+4. **`E5MP`, `E5Vs`, `E5E1`, `ERmp`, `EXPs`, `ECCw`, `EXEd`.** All either near-constant
    across the corpus or absent from the manual. `E5MP` is the only one used widely enough
    to matter (45,522 layers, two floats, usually 4.0 and 7.0).
-8. **`Zhdr` +11..+15 and `V11` in the `.ebl` header.** Carried over from the brief and
+5. **`Zhdr` +11..+15 and `V11` in the `.ebl` header.** Carried over from the brief and
    **not addressed** — they are in `Bank`'s and `SamplePool`'s records, not in the
    parameter chunks this document covers, and touching those readers was out of scope.
 
-Nothing in this list stops a preset from playing. Items 1 and 2 stop it from playing
-*exactly* right.
+Nothing in this list stops a preset from playing.

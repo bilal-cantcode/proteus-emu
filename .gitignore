@@ -42,3 +42,7 @@ leak-*
 
 # scripts/qa/preflight.sh working files. `build-*/` already covers its build trees.
 .preflight*
+
+# scripts/qa/preflight.sh and the host rig write these beside the build.
+preset-sweep.csv
+host-report.json

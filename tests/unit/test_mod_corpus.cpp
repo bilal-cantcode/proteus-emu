@@ -317,13 +317,16 @@ TEST_CASE("the filter type code census is exactly what ADR 0003 recorded", "[mod
     }
     REQUIRE(total == t.layers);
 
-    // Bypass is half the corpus, and it is the only code whose meaning is settled.
+    // Bypass is half the corpus on its own.
     REQUIRE(t.filterCodes.at(kFilterBypassCode) == 51648);
+
+    // Every layer in the library resolves to a filter, or to the one code that means "off".
+    long long resolved = 0;
     for (const auto& [code, count] : t.filterCodes) {
-        (void)count;
         INFO("code " << static_cast<int>(code));
-        REQUIRE(isKnownFilterTypeCode(code) == (code == kFilterBypassCode));
+        if (isKnownFilterTypeCode(code)) resolved += count;
     }
+    REQUIRE(resolved == t.layers);
 }
 
 TEST_CASE("the stuck-note and silent-envelope guards fire exactly where the data needs them",
@@ -337,10 +340,16 @@ TEST_CASE("the stuck-note and silent-envelope guards fire exactly where the data
     INFO("layers whose volume envelope was forced to reach zero: " << t.volumeEnvNeverReachesZero);
     REQUIRE(t.volumeEnvNeverReachesZero == 20);
 
-    // And no layer in the corpus has an all-zero-level volume envelope, which is what makes
-    // falling back on one the right answer rather than a guess.
+    // 99 layers have no usable volume envelope and fall back on the engine's default. None of
+    // them has an all-zero-level envelope -- that case is not in the corpus at all. What they
+    // have is an envelope with NO TIME IN ANY SEGMENT that waits at level 0, which reaches
+    // silence before the first sample and stays there for as long as the key is held: an E5Am
+    // record whose rate bytes were never written. Those 99 layers are why 30 presets -- `Doppler
+    // FX 1`-`4`, `prc:Finger snap`, `prc:Vintage Metal`, `sfx:Huh of Jon`, `syn:Ting Shells`,
+    // `sfx:GardenChimes` among them -- played nothing on any key. Pinned, so a change to the test
+    // in `LayerProgram.cpp` has to come here and say what it did.
     INFO("layers with no usable volume envelope: " << t.volumeEnvAllZero);
-    REQUIRE(t.volumeEnvAllZero == 0);
+    REQUIRE(t.volumeEnvAllZero == 99);
 }
 
 TEST_CASE("routing coverage is reported honestly", "[modcorpus][corpus]")

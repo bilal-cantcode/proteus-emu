@@ -92,7 +92,7 @@ that cannot prove it is making sound reports PENDING with the loader's own messa
 ### State fixtures
 
 `tests/golden/state/state-v*.xml` are plugin states from past schema versions. The round-trip
-check loads every one of them into the current build and compares all 597 parameter values.
+check loads every one of them into the current build and compares every parameter value.
 
 When the schema version is bumped (`params::kStateVersion` in `proteus/ParameterIds.h`), mint a
 fixture for the version being left behind, and commit it:

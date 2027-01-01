@@ -87,7 +87,8 @@ public:
 
     /// A single note can match several zones (the hardware layers up to four deep).
     /// Capped so one key cannot swallow the pool and starve the rest of the keyboard.
-    static constexpr int kMaxZonesPerNote = 8;
+    /// Defined by `Bank`, which has to predict the same stack to compute a preset's trim.
+    static constexpr int kMaxZonesPerNote = Bank::kMaxZonesPerNote;
 
     /// Short enough not to be heard as a release, long enough that the level change
     /// per sample is far below a click at any buffer size.
@@ -116,6 +117,60 @@ public:
     /// and finish normally; no new note on that part finds anything to play.
     void clearPreset(int part) noexcept;
 
+    // --- the macro knobs ------------------------------------------------------------------
+    //
+    // Six knobs, each wired to one modulation destination for the WHOLE patch. They are not
+    // patch cords: a cord belongs to one layer and a preset can have all 24 of its cords in use,
+    // so routing a macro through one would reach a single layer and sometimes not even that.
+    // These are summed into the matrix's own value inside `VoiceGroup::updateModulation`, which
+    // runs once a control block, so a knob moves every sounding layer at once and does it under
+    // a held note.
+    //
+    // ONLY DESTINATIONS THE ENGINE APPLIES PER BLOCK ARE OFFERED. Filter RESONANCE is not among
+    // them and cannot be: the hardware latches it at note-on and `ZPlaneFilter` has no per-lane
+    // Q setter at all -- Q is baked into the coefficient set when the note starts. A "resonance"
+    // macro would be a knob that does nothing until the next note, which is the opposite of what
+    // a macro is for.
+    static constexpr int kNumMacros = 6;
+
+    /// What each macro drives, in knob order. Fixed for now; making it selectable means new
+    /// parameter ids and so an ADR (docs/01 rule 4).
+    static constexpr ModDest kMacroDest[kNumMacros] = {
+        ModDest::FilterFreq,   ///< 1 MORPH   -- the Z-plane axis, the most expressive one here
+        ModDest::Lfo1Rate,     ///< 2 LFO 1
+        ModDest::Lfo2Rate,     ///< 3 LFO 2
+        ModDest::FinePitch,    ///< 4 DETUNE  -- cents, so it thickens rather than transposes
+        ModDest::AmpPan,       ///< 5 PAN
+        ModDest::AmpVolume,    ///< 6 LEVEL
+    };
+
+    /// What each macro is CALLED, in the same order. The hardware prints no names on these --
+    /// its real-time knobs are bare modulation sources whose meaning each preset decides, and
+    /// the scribble strips are user text. Ours drive fixed destinations, so they get the
+    /// destination's name: a knob labelled "Macro 4" tells a player nothing.
+    static constexpr const char* kMacroName[kNumMacros] = {
+        "MORPH", "LFO 1 RATE", "LFO 2 RATE", "DETUNE", "PAN", "LEVEL",
+    };
+
+    /// Sets one macro from the knob's own 0..127. CENTRE IS 64 AND MEANS NO CHANGE -- that is
+    /// already the parameter's default, so a patch loads neutral and each knob moves the sound
+    /// both ways from the middle. Out-of-range values are clamped, never wrapped.
+    void setMacro(int index, float value0to127) noexcept;
+
+    /// Which part the macro knobs reach: a part index, or -1 for all of them. ADR 0006 -- Classic
+    /// passes the selected part, Modern passes -1. Recomputes the offsets, so it is safe to call
+    /// every block with an unchanged value.
+    void setMacroScope(int part) noexcept;
+
+    /// Every macro back to neutral. Called when a macro should stop contributing at all.
+    void clearMacros() noexcept;
+
+    /// True when any part's live selection still names `bank`, so a note-on could walk into it.
+    /// THE QUESTION A RECLAIMER HAS TO ASK: "no voice is sounding" says nothing about the NEXT
+    /// note-on, which reads the selection and dereferences the bank it names. Callable from any
+    /// thread. Null is never referenced, so `referencesBank(nullptr)` is false.
+    [[nodiscard]] bool referencesBank(const Bank* bank) const noexcept;
+
     /// Part 0, for a single-part session and for tests written before parts existed.
     bool publishPreset(const Bank* bank, std::uint16_t presetIndex) noexcept {
         return publishPreset(0, bank, presetIndex);
@@ -129,10 +184,11 @@ public:
     // the filter page: each is a single aligned scalar, so a reader sees the old value or the new
     // one and never half of each. Nothing here allocates or locks.
     //
-    // `fxaSend`/`fxbSend` are DECLARED AND INERT. There is no FXA/FXB bus yet (ADR 0004 lists
-    // building one, with FXB feeding FXA, as outstanding). They are here now because adding a
-    // per-part parameter to a frozen contract later costs an ADR and a state migration under
-    // CLAUDE.md rule 4, and adding two dead floats today costs nothing.
+    // `fxaSend`/`fxbSend` are the part's own send faders, 0..100, over what the preset stores. See
+    // `EffectsRack::playerSend` and `kNeutralSendA`.
+    /// Where the two faders leave the preset's sends alone: their parameters' defaults.
+    static constexpr float kNeutralSendA = 25.0f;
+    static constexpr float kNeutralSendB = 0.0f;
     struct PartState {
         float        volume{1.0f};      ///< linear, applied as a note-on gain
         float        pan{0.0f};         ///< -64..+63, the hardware's units; added to the preset's
@@ -142,8 +198,8 @@ public:
         std::uint8_t keyLow{0}, keyHigh{127};
         std::uint8_t velLow{1}, velHigh{127};
         std::uint8_t outputBus{0};      ///< 0 Main, 1 Sub 1, 2 Sub 2
-        float        fxaSend{0.0f};     ///< inert: no FX bus yet
-        float        fxbSend{0.0f};     ///< inert: no FX bus yet
+        float        fxaSend{kNeutralSendA};
+        float        fxbSend{kNeutralSendB};
     };
 
     /// Not safe to call while rendering for anything but these scalars; see the note above.
@@ -179,17 +235,46 @@ public:
     /// `ZPlaneFilter.h` has no setQ() so nothing can get this wrong quietly). Calling
     /// the first two mid-note is correct and does nothing audible until the next key.
     ///
-    /// `modelIndex` is 1..50 as docs/07 numbers the types; 0 is no filter, which is a
-    /// real state and the pool's default. WHAT IT IS NOT: it is not the code a preset
-    /// stores. ADR 0003 measured 54 distinct stored codes running to 163, half of them
-    /// the bypass code, and deliberately left the code-to-type mapping open until it
-    /// can be closed against Proteus VX. Nothing here invents one.
+    /// THESE THREE ARE FOR VOICES WITH NO LAYER PROGRAM ONLY. A preset's layers bring their own
+    /// filter and the player's changes to it arrive through `setPlayerEdits`.
+    ///
+    /// `modelIndex` is 1..50 as docs/07 numbers the types; 0 is no filter.
     ///
     /// Freq is routed per block — the filter recomputes coefficients once per
     /// 32-sample control block — so call it once per render block, not per sample.
     void setFilterType(int modelIndex) noexcept;
     void setFilterQ01(float q01) noexcept;
     void setFilterFreq01(float freq01) noexcept;
+
+    /// What the player has changed about part 1's preset. Audio thread, once per block. Neutral by
+    /// default, and then presets play exactly as stored.
+    void setPlayerEdits(const PlayerEdits& edits) noexcept { edits_[editSlot_] = edits; }
+    /// A new preset has arrived: notes from here on start with no edits, and notes still sounding
+    /// from the last one keep the edits they have instead of jumping back to their preset.
+    void beginPlayerEdits() noexcept {
+        editSlot_ = (editSlot_ + 1) % kEditSlots;
+        edits_[editSlot_] = PlayerEdits{};
+    }
+    [[nodiscard]] const PlayerEdits& playerEdits() const noexcept { return edits_[editSlot_]; }
+    /// One part's wheels, pedals and pressure. Audio thread; a held note follows them.
+    ///
+    /// THE SUSTAIN PEDAL IS IN HERE, as foot switch 1. While a voice's layer is sustained its key-up is
+    /// remembered instead of acted on, and the call that lifts the pedal releases every such voice.
+    void setPartControllers(int part, const PartControllers& c) noexcept;
+    [[nodiscard]] PartControllers partControllers(int part) const noexcept {
+        return part >= 0 && part < kNumParts ? controllers_[part] : PartControllers{};
+    }
+
+    /// The tempo that note-value delays and LFO rates follow. Audio thread, once per block.
+    void setTempo(double bpm) noexcept {
+        if (!(bpm >= 10.0 && bpm <= 1000.0) || bpm == bpm_) return;
+        bpm_ = bpm;
+        for (auto& g : groups_) g.setBeatSeconds(60.0 / bpm);
+    }
+
+    /// Where the host's song is, in quarter notes, at the start of the next render. Without one the clock
+    /// runs on from where it was, so the clock sources move whether or not anything is playing.
+    void setSongPosition(double beats) noexcept { beat_ = beats; }
 
     int   filterType() const noexcept { return filterType_; }
     float filterQ01() const noexcept { return filterQ01_; }
@@ -216,6 +301,15 @@ public:
     /// docs/11: "A stuck note is a bug of the same severity as a crash."
     void allNotesOff() noexcept;
 
+    /// Where the effect sends go for the renders that follow: processor A's stereo pair, then B's. Each
+    /// render overwrites as many samples as it makes. All four null (the default) means no effects.
+    /// Only voices on the Main bus are sent, as on the hardware.
+    void setSendBuffers(float* const (&buffers)[4]) noexcept {
+        for (int i = 0; i < 4; ++i) sendOut_[i] = buffers[i];
+    }
+    /// The effect settings of the preset a part is on, or null. Audio thread.
+    [[nodiscard]] const PresetEffects* effectsOf(int part) const noexcept;
+
     /// Clears `left`/`right` and renders every part into them, whatever each part's output
     /// assignment. This is the stereo-only host layout, and ADR 0004 requires it to keep working:
     /// "it never forces a 17-bus setup on someone who only wants to play."
@@ -228,6 +322,12 @@ public:
 
     // ---------------- diagnostics, not on the audio path ----------------
     int activeVoiceCount() const noexcept;
+    /// Voices not yet released: under a key, or under the pedal. Parked notes count.
+    int heldVoiceCount() const noexcept;
+    /// The key holding voice `v`, when it is a held voice of this layer, else -1. For tests.
+    int heldKeyForTest(int v, const LayerProgram* lp) const noexcept {
+        return group(v).held(laneOf(v)) && group(v).program(laneOf(v)) == lp ? played_[v] : -1;
+    }
     int pendingVoiceCount() const noexcept;
     unsigned long long stealCount() const noexcept { return steals_; }
     unsigned long long droppedNoteCount() const noexcept { return dropped_; }
@@ -251,7 +351,21 @@ private:
         std::uint32_t firstLayer{0};
         std::uint32_t layerCount{0};
         std::uint16_t presetIndex{0};
+        /// The preset in the bank. Its `trimGain` is read at every note-on and not copied here: a
+        /// background thread replaces the estimate with a measured level while the bank plays, and a
+        /// copy would leave the preset at the wrong loudness until it was chosen again.
+        const Bank::Preset* preset{nullptr};
+        /// Some layer of this preset has a cord to Key Sustain. See `sustained`.
+        bool          pedalWired{false};
     };
+
+    /// WHICH BANK EACH PART NAMES, readable from another thread without touching `slots_`.
+    ///
+    /// `live_` points INTO `slots_`, and a publish rewrites a slot's fields one at a time, so a
+    /// reclaimer that chased `live_[part]->bank` would be reading a non-atomic pointer while the
+    /// message thread writes it. This mirrors the same answer atomically and is the only thing
+    /// `referencesBank` reads. Written beside the `live_` store, cleared by `clearPreset`.
+    std::atomic<const Bank*> partBank_[kNumParts]{};
 
     /// A note waiting for the voice it stole to finish fading.
     struct Pending {
@@ -265,6 +379,13 @@ private:
         std::uint8_t velocity{0};
         std::uint8_t part{0};
         std::uint8_t bus{0};
+        std::uint8_t played{0};   ///< the key as it arrived, before the part's transpose
+        bool keyUp{false};        ///< the key came up during the fade, and the pedal is holding the note
+        bool pedalWired{false};
+        std::uint32_t layer{0};   ///< which of the preset's layers, 0-based
+        float glideFrom{0.0f};    ///< semitones away from the note, 0 for no glide
+        const LayerEdits*       edits{nullptr};
+        const PerformanceEdits* allEdits{nullptr};
         float panTrim{0.0f};
         float gain{0.0f};
         bool valid{false};
@@ -284,9 +405,30 @@ private:
     /// Voices currently sounding or fading for `part`.
     int  voicesHeldBy(int part) const noexcept;
 
-    void startVoice(int voice, int part, const SampleRef* sample, std::uint8_t rootKey,
-                    std::uint8_t note, std::uint8_t velocity, float gain,
-                    const LayerProgram* program) noexcept;
+    void startVoice(int voice, const Pending& note) noexcept;
+
+    // --- solo modes: one note at a time, per layer ------------------------------------------------
+    //
+    // A layer's Solo Mode decides which of the held keys it plays, whether a new one takes the sounding
+    // voice over or starts another, and what letting go does. The keys are the part's, as played.
+
+    /// The lowest or highest key held in the layer's window, other than `except`; -1 when there is none.
+    [[nodiscard]] int heldSoloKey(int part, const LayerProgram& lp, bool highest, int except) const noexcept;
+    /// Moves the layer's sounding voices to `played` without restarting them. False when it has none
+    /// that are still held, or nothing to play on that key.
+    bool soloLegato(int part, const PresetSelection& sel, std::uint32_t layer, int played,
+                    std::uint8_t velocity) noexcept;
+    /// Ends whatever the layer is sounding, quickly and without a click, to make way for a new note.
+    void soloCut(int part, const LayerProgram* lp) noexcept;
+
+    /// Is the pedal holding this layer's notes right now?
+    ///
+    /// On the instrument the pedal is a patch cord, foot switch 1 to Key Sustain, and 92,176 of the
+    /// library's 104,329 layers carry it at +100. So a layer with the cord sustains, and a layer without
+    /// it in a preset where others have it was left out on purpose. A preset with no such cord anywhere
+    /// sustains on controller 64 directly, because a pedal that does nothing reads as a broken pedal.
+    [[nodiscard]] bool sustained(int part, const LayerProgram* program, const LayerEdits* edits,
+                                 bool pedalWired) const noexcept;
     void launchPending() noexcept;
 
     VoiceGroup<kLanes>& group(int voice) noexcept { return groups_[voice / kLanes]; }
@@ -294,10 +436,60 @@ private:
     static constexpr int laneOf(int voice) noexcept { return voice % kLanes; }
 
     double sampleRate_ = 48000.0;
+    double bpm_        = 120.0;
+    double beat_       = 0.0;
+    /// Hands every group the song position and moves it on by what is about to be rendered.
+    void advanceClock(int samples) noexcept {
+        for (auto& g : groups_) g.setBeat(beat_);
+        beat_ += samples * bpm_ / (60.0 * sampleRate_);
+    }
 
     VoiceGroup<kLanes> groups_[kNumGroups]{};
 
-    std::uint8_t  note_[kMaxVoices]{};
+    /// One offset per modulation destination PER PART: the summed contribution of every macro
+    /// routed there, for the parts the macros are currently aimed at. A voice is pointed at its
+    /// own part's row when the note starts, so the knobs cost the audio thread nothing beyond
+    /// the load they already did -- no branch per lane, no per-voice scope test.
+    ///
+    /// ADR 0006. Classic aims the knobs at ONE part, as the hardware does: "The Quick Edit knobs
+    /// are only active on the Basic Channel" (XL-7 manual). Modern aims them at every part, which
+    /// the hardware cannot do because its knobs work by sending a controller on one channel.
+    /// Scope lives entirely in which rows get written -- every row that is not aimed at stays
+    /// zero -- so nothing downstream of here knows the mode exists.
+    /// Rebuilds every row from `macroValue_` and the current scope. Called whenever a knob or the
+    /// scope moves; cheap enough to call unconditionally rather than guard with a dirty flag.
+    void recomputeMacroOffsets() noexcept;
+
+    float macroOffsets_[kNumParts][kNumModDests]{};
+    static constexpr int kEditSlots = 4;
+    PlayerEdits     edits_[kEditSlots]{};
+    int             editSlot_ = 0;
+    PartControllers controllers_[kNumParts]{};
+    float* sendOut_[4]{};
+    /// How much of each part goes to A and B now, moving to where the preset and the faders put it.
+    float  sendLevel_[kNumParts][2]{};
+    bool   sendsPrimed_{false};
+    void   updateSends(int samples) noexcept;
+    /// The Synth page's four tabs are the preset's first four layers. Layers past the fourth, which
+    /// only kits have, answer the performance strip and have no page of their own.
+    [[nodiscard]] const LayerEdits* layerEditsFor(int part, std::uint32_t layer) const noexcept {
+        return part == 0 && layer < static_cast<std::uint32_t>(kEditLayers)
+                   ? &edits_[editSlot_].layer[layer] : nullptr;
+    }
+    float macroValue_[kNumMacros]{};
+    /// The part the knobs reach, or -1 for every part. Defaults to part 0, which is the only
+    /// part a session without an editor can be playing on its own.
+    int   macroScopePart_ = 0;
+
+    std::uint8_t  played_[kMaxVoices]{};    ///< the key that started it, which its key-up will name
+    bool          keyUp_[kMaxVoices]{};     ///< key up, held by the pedal
+    bool          pedalWired_[kMaxVoices]{};
+    std::uint32_t layer_[kMaxVoices]{};     ///< the preset layer it came from
+    /// The velocity of every key that is down, 0 when it is up. What a solo layer goes back to.
+    std::uint8_t  keyDown_[kNumParts][128]{};
+    /// The last note each part played, which is where the next one glides from. -1 before the first.
+    int           lastKey_[kNumParts] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+    const LayerEdits* voiceEdits_[kMaxVoices]{};
     std::uint8_t  part_[kMaxVoices]{};      ///< which part owns the voice in this slot
     std::uint64_t order_[kMaxVoices]{};     ///< note-on sequence number; 0 == never used
     Pending       pending_[kMaxVoices]{};

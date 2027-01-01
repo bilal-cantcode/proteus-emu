@@ -671,6 +671,206 @@ TEST_CASE("Swing delays every second grid step and stays live", "[arp][swing]")
 }
 
 // =============================================================================================
+// Resolution in Pattern mode — DEVIATION 2 in ArpPlayer.h
+// =============================================================================================
+TEST_CASE("Resolution scales a pattern's clock, with 1/8 as the authored timing",
+          "[arp][timing][resolution]")
+{
+    // The hardware ignores Note Value in Pattern mode (XL-7 p231). In MODERN mode we deliberately
+    // do not: the control is on the master page and a player turning it expects the riff to
+    // re-time. ADR 0006 gates it; the Classic case is the test below. What is asserted here is
+    // the whole contract — proportional, and exact at the reference.
+    //
+    // `fourEighths()` is four 1/8 steps, so at 120 BPM / 48 kHz its authored step is 480 ticks =
+    // 12000 samples. At 1/16 (240 ticks) that must halve, and at 1/4 (960) double.
+    struct Case { int resolution; long long step; const char* what; };
+    const Case cases[] = {
+        { 0,  3000,  "1/32" },
+        { 3,  6000,  "1/16" },
+        { 6,  12000, "1/8 — the reference, i.e. as authored" },
+        { 9,  24000, "1/4" },
+    };
+
+    for (const auto& c : cases) {
+        ArpPlayer player;
+        TestSink  sink;
+        player.prepare(48000.0);
+        ArpSettings s = baseSettings();
+        s.modernMode = true;
+        s.resolution = c.resolution;
+        player.setSettings(s);
+        REQUIRE(player.setPattern(fourEighths()));
+
+        Host host{player, sink};
+        player.noteOn(60, 100, 0);
+        while (host.sample < c.step * 4)
+            host.runOne(64);
+
+        // Distinct onset samples, in order.
+        std::vector<long long> onsets;
+        for (const auto& r : sink.ons())
+            if (onsets.empty() || onsets.back() != r.sample)
+                onsets.push_back(r.sample);
+
+        INFO("resolution " << c.resolution << " (" << c.what << ")");
+        REQUIRE(onsets.size() >= 3);
+        for (std::size_t i = 0; i < 3; ++i)
+            REQUIRE(onsets[i] == static_cast<long long>(i) * c.step);
+        REQUIRE(sink.balanceFailures() == 0);
+    }
+}
+
+TEST_CASE("Changing Resolution mid-flight re-times the pattern without stranding a note",
+          "[arp][timing][resolution][stuck]")
+{
+    ArpPlayer player;
+    TestSink  sink;
+    player.prepare(48000.0);
+    ArpSettings s = baseSettings();
+    s.modernMode = true;
+    s.resolution = 6;  // 1/8: the pattern as authored
+    player.setSettings(s);
+    REQUIRE(player.setPattern(fourEighths()));
+
+    Host host{player, sink};
+    player.noteOn(60, 100, 0);
+    while (host.sample < 36000)
+        host.runOne(64);
+
+    // Halve the note value under the running pattern. The step must halve with it, and nothing
+    // the old grid started may be left sounding — the re-seek releases it, as it does for a
+    // pattern swap or a transport loop.
+    s.resolution = 3;  // 1/16
+    player.setSettings(s);
+    const long long from = host.sample;
+    while (host.sample < from + 36000)
+        host.runOne(64);
+
+    // NOT `sink.clear()`: `balanceFailures()` replays the whole log, so dropping the first half
+    // of it would score the next note-off as a double release. Slice by sample instead.
+    std::vector<long long> onsets;
+    for (const auto& r : sink.ons())
+        if (r.sample >= from && (onsets.empty() || onsets.back() != r.sample))
+            onsets.push_back(r.sample);
+    REQUIRE(onsets.size() >= 4);
+    // 1/16 is 240 ticks = 6000 samples. Whatever phase the re-seek lands on, the SPACING is the
+    // assertion: the riff now runs at twice the speed it was authored at.
+    for (std::size_t i = 1; i < onsets.size(); ++i)
+        REQUIRE(onsets[i] - onsets[i - 1] == 6000);
+    REQUIRE(sink.balanceFailures() == 0);
+
+    // And the gate still means a percentage of the scaled slot, so nothing hangs past the end.
+    player.noteOff(60, 0);
+    while (host.sample < from + 120000)
+        host.runOne(64);
+    REQUIRE(sink.balanceFailures() == 0);
+    REQUIRE(player.soundingNotes() == 0);
+}
+
+TEST_CASE("Swing displaces alternate steps of the pattern's own grid, not alternate pairs",
+          "[arp][timing][swing]")
+{
+    // THE DEFECT THIS FIXES, as reported: "swing doesn't affect it". It did affect it — against
+    // the master Resolution grid instead of the pattern's own. On a sixteenth-note riff with
+    // Resolution at 1/8, that put two sixteenths in each swing cell, so it delayed alternate
+    // PAIRS of notes. Audible, but nothing a musician would call swing, which is why it read as
+    // "does nothing". See `FlatArp::gridTicks`.
+    //
+    // Eight sixteenths. Resolution stays at the default 1/8 — deliberately COARSER than the
+    // pattern's own step, because that is the case that was broken.
+    const ArpPattern sixteenths = makePattern({
+        {0, 0, kDur16th, 1}, {0, 0, kDur16th, 1}, {0, 0, kDur16th, 1}, {0, 0, kDur16th, 1},
+        {0, 0, kDur16th, 1}, {0, 0, kDur16th, 1}, {0, 0, kDur16th, 1}, {0, 0, kDur16th, 1},
+    });
+
+    ArpPlayer player;
+    TestSink  sink;
+    player.prepare(48000.0);
+    ArpSettings s = baseSettings();
+    s.resolution   = 6;      // 1/8, coarser than the riff
+    s.swingPercent = 66.0f;
+    player.setSettings(s);
+    REQUIRE(player.setPattern(sixteenths));
+
+    Host host{player, sink};
+    player.noteOn(60, 100, 0);
+    while (host.sample < 48000)
+        host.runOne(64);
+
+    std::vector<long long> onsets;
+    for (const auto& r : sink.ons())
+        if (onsets.empty() || onsets.back() != r.sample)
+            onsets.push_back(r.sample);
+    REQUIRE(onsets.size() >= 6);
+
+    // A sixteenth at 120 BPM / 48 kHz is 240 ticks = 6000 samples: the grid the riff is on.
+    constexpr long long step = 6000;
+
+    // EVERY OTHER STEP is late, and the ones between are exactly on the grid. Keyed to the
+    // master Resolution instead, steps 0 and 1 would BOTH be on the grid and steps 2 and 3 would
+    // BOTH be late, so this assertion is what tells the fix from the bug.
+    for (std::size_t i = 0; i < 6; ++i) {
+        const long long onGrid = static_cast<long long>(i) * step;
+        INFO("step " << i << " at " << onsets[i] << ", grid " << onGrid);
+        if (i % 2 == 0) {
+            REQUIRE(onsets[i] == onGrid);
+        } else {
+            REQUIRE(onsets[i] > onGrid);
+            REQUIRE(onsets[i] < onGrid + step);   // never far enough to reach the next step
+        }
+    }
+
+    // And the order still holds — which is now true by construction, not by luck: every event
+    // tick is a multiple of the grid, so consecutive events are at least a whole step apart
+    // while the largest nudge swing can apply is half a step.
+    for (std::size_t i = 1; i < onsets.size(); ++i)
+        REQUIRE(onsets[i] > onsets[i - 1]);
+
+    REQUIRE(sink.balanceFailures() == 0);
+}
+
+TEST_CASE("In Classic mode Resolution does not touch a pattern at all", "[arp][timing][mode]")
+{
+    // The other side of ADR 0006. The hardware's answer is that Note Value "has no effect when
+    // the mode is set to pattern" (XL-7 p231), and Classic has to reproduce that EXACTLY: not
+    // approximately, not only at the reference, but bit-identically at every setting. A default
+    // instance is Classic, so this is also what a player who never opens the mode control gets.
+    std::vector<long long> reference;
+
+    for (int resolution : { 0, 3, 6, 9, 12 }) {
+        ArpPlayer player;
+        TestSink  sink;
+        player.prepare(48000.0);
+        ArpSettings s = baseSettings();           // modernMode defaults to false
+        REQUIRE_FALSE(s.modernMode);
+        s.resolution = resolution;
+        player.setSettings(s);
+        REQUIRE(player.setPattern(fourEighths()));
+
+        Host host{player, sink};
+        player.noteOn(60, 100, 0);
+        while (host.sample < 48000)
+            host.runOne(64);
+
+        std::vector<long long> onsets;
+        for (const auto& r : sink.ons())
+            if (onsets.empty() || onsets.back() != r.sample)
+                onsets.push_back(r.sample);
+
+        INFO("resolution " << resolution);
+        REQUIRE(onsets.size() >= 3);
+        if (reference.empty())
+            reference = onsets;
+        else
+            REQUIRE(onsets == reference);         // identical, not merely proportional
+        REQUIRE(sink.balanceFailures() == 0);
+    }
+
+    // And it is the AUTHORED timing that every setting agrees on: 1/8 at 120 BPM / 48 kHz.
+    REQUIRE(reference[1] - reference[0] == 12000);
+}
+
+// =============================================================================================
 // Octave range (the manual's Extension Count at an interval of 12)
 // =============================================================================================
 TEST_CASE("Octave range adds transposed copies of the held notes", "[arp]")

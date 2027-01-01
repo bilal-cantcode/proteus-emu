@@ -198,6 +198,22 @@ struct FlatArp {
     std::uint16_t count;
     std::uint8_t  truncated;   // 1 if events were dropped because capacity was exhausted
     std::uint8_t  reserved;
+    /// THE PATTERN'S OWN GRID: the greatest common divisor of every event tick and of
+    /// `totalTicks`, i.e. the coarsest step on which every event in this pattern lands. A riff
+    /// written entirely in sixteenths gives 240; one with a thirty-second flam among eighths
+    /// gives 120. Computed once here, in `flatten`, because the audio thread asks for it every
+    /// block and a gcd over up to 1024 events is not something to pay for per block.
+    ///
+    /// Swing needs this and cannot use the master Resolution instead. Swing delays the odd
+    /// cells of a grid, so the grid has to be the one the pattern's own steps alternate on: key
+    /// it to Resolution and a sixteenth-note riff on an eighth-note grid has alternate PAIRS of
+    /// sixteenths delayed, which is audible but is not what swing sounds like. That was a real
+    /// defect, reported as "swing does nothing" because what it did was unrecognisable.
+    ///
+    /// It also makes `ArpPlayer::stepTickFor`'s monotonicity claim true BY CONSTRUCTION rather
+    /// than by luck: every event tick is a multiple of this, so consecutive distinct events are
+    /// at least one grid step apart, while the largest swing nudge is half a grid step.
+    std::int32_t  gridTicks;
     ArpEvent      events[kArpMaxEvents];
 };
 static_assert(std::is_trivially_copyable_v<FlatArp>);

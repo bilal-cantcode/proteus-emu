@@ -96,6 +96,7 @@ void ArpPlayer::reset() noexcept
     wasPlaying_     = false;
     lastCycleTicks_ = 0;
     lastStepTicks_  = 0;
+    lastPatternTicks_ = 0;
     lastWasPattern_ = true;
     haveGrid_       = false;
     playheadTicks_.store(0, std::memory_order_relaxed);
@@ -166,6 +167,7 @@ void ArpPlayer::setSettings(const ArpSettings& s) noexcept
     sTempo_.store(clampFloat(s.internalTempo, 20.0f, 300.0f), std::memory_order_relaxed);
     sGate_.store(clampFloat(s.gatePercent, kArpGateMin, kArpGateMax), std::memory_order_relaxed);
     sSwing_.store(clampFloat(s.swingPercent, 50.0f, 75.0f), std::memory_order_relaxed);
+    sModernMode_.store(s.modernMode, std::memory_order_relaxed);
 }
 
 ArpSettings ArpPlayer::settings() const noexcept
@@ -183,6 +185,7 @@ ArpSettings ArpPlayer::settings() const noexcept
     s.internalTempo = sTempo_.load(std::memory_order_relaxed);
     s.gatePercent   = sGate_.load(std::memory_order_relaxed);
     s.swingPercent  = sSwing_.load(std::memory_order_relaxed);
+    s.modernMode    = sModernMode_.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -396,7 +399,38 @@ ArpPlayer::Grid ArpPlayer::makeGrid(const ArpSettings& s) const noexcept
     if (g.pattern) {
         g.stepTicks  = 0;
         g.seqLength  = active_ != nullptr ? static_cast<int>(active_->arp.count) : 0;
-        g.cycleTicks = active_ != nullptr ? active_->arp.totalTicks : 0;
+        // DEVIATION 2 (see the top of ArpPlayer.h): the hardware ignores Note Value in Pattern
+        // mode — "Note value has no effect when the mode is set to pattern", XL-7 manual p231 —
+        // and this plugin deliberately does not, because the control sits on the master page next
+        // to Swing and Gate and a player turning it expects the riff to re-time. Resolution
+        // therefore STRETCHES the pattern's clock rather than being inert, with 1/8
+        // (`kArpPatternReferenceTicks`) as the identity so an untouched control plays the phrase
+        // with the lengths E-MU wrote. Only the scale changes: the rests, ties and mixed step
+        // lengths that make up the riff keep their proportions exactly.
+        // Classic reproduces the hardware exactly: Resolution is inert here and the reference
+        // is the identity, so the riff plays with the lengths E-MU wrote whatever the control
+        // says. Modern is where this plugin deliberately differs. ADR 0006.
+        g.patternTicks = s.modernMode ? arpResolutionTicks(s.resolution)
+                                      : kArpPatternReferenceTicks;
+        g.cycleTicks   = active_ != nullptr
+            ? static_cast<std::int32_t>(std::max<std::int64_t>(
+                  1, arpScalePatternTicks(active_->arp.totalTicks, g.patternTicks)))
+            : 0;
+
+        // SWING KEYS TO THE PATTERN'S OWN GRID, NOT TO THE MASTER RESOLUTION -- in both modes.
+        // This is a defect fix rather than a deviation: neither manual says the hardware swung
+        // against an unrelated grid, and doing so is what made swing unrecognisable on a riff
+        // finer than the Resolution setting (alternate PAIRS of notes delayed instead of
+        // alternate notes). See the comment on `FlatArp::gridTicks`. Scaled by `patternTicks`
+        // so that in Modern the swing cell stretches with the riff it is swinging; in Classic
+        // that scaling is the identity. Falls back to Resolution if the pattern has no grid to
+        // speak of, so a degenerate pattern still swings rather than silently stopping.
+        if (active_ != nullptr && active_->arp.gridTicks > 0) {
+            const std::int64_t scaled =
+                arpScalePatternTicks(active_->arp.gridTicks, g.patternTicks);
+            if (scaled > 0)
+                g.swingGrid = static_cast<std::int32_t>(scaled);
+        }
     } else {
         g.stepTicks  = arpResolutionTicks(s.resolution);
         g.seqLength  = poolCount_;
@@ -409,9 +443,14 @@ ArpPlayer::Grid ArpPlayer::makeGrid(const ArpSettings& s) const noexcept
 
 std::int64_t ArpPlayer::stepTickFor(const Grid& g, std::int64_t index) const noexcept
 {
+    // In Pattern mode the authored tick is scaled by the master Resolution before anything else
+    // touches it (DEVIATION 2). `g.cycleTicks` is already in scaled ticks, so the past-the-end
+    // case must NOT be scaled again. The scaling is monotonic, so the order of events, the
+    // binary search in `seekTo` and the swing nudge below all still hold.
     const std::int64_t raw = g.pattern
         ? (active_ != nullptr && index < static_cast<std::int64_t>(active_->arp.count)
-               ? static_cast<std::int64_t>(active_->arp.events[index].tick)
+               ? arpScalePatternTicks(static_cast<std::int64_t>(active_->arp.events[index].tick),
+                                      g.patternTicks)
                : static_cast<std::int64_t>(g.cycleTicks))
         : index * static_cast<std::int64_t>(g.stepTicks);
 
@@ -633,7 +672,8 @@ void ArpPlayer::processBlock(const ArpTransport& transport, int numSamples, ArpS
     bool needSeek = patternChanged || phaseMoved || !haveGrid_ ||
                     grid.pattern != lastWasPattern_ ||
                     grid.stepTicks != lastStepTicks_ ||
-                    (grid.pattern && grid.cycleTicks != lastCycleTicks_);
+                    (grid.pattern && (grid.cycleTicks != lastCycleTicks_ ||
+                                      grid.patternTicks != lastPatternTicks_));
 
     // A discontinuity in the host's position — a loop, a seek, a jump.
     //
@@ -655,6 +695,7 @@ void ArpPlayer::processBlock(const ArpTransport& transport, int numSamples, ArpS
         seekTo(grid, tickStart);
         lastCycleTicks_ = grid.cycleTicks;
         lastStepTicks_  = grid.stepTicks;
+        lastPatternTicks_ = grid.patternTicks;
         lastWasPattern_ = grid.pattern;
         haveGrid_       = true;
     }
@@ -710,7 +751,8 @@ void ArpPlayer::processBlock(const ArpTransport& transport, int numSamples, ArpS
             const Grid g2 = makeGrid(s);
             const bool gridMoved = g2.pattern != grid.pattern ||
                                    g2.stepTicks != grid.stepTicks ||
-                                   (g2.pattern && g2.cycleTicks != grid.cycleTicks) ||
+                                   (g2.pattern && (g2.cycleTicks != grid.cycleTicks ||
+                                                   g2.patternTicks != grid.patternTicks)) ||
                                    phaseMoved;
             grid = g2;
             if (gridMoved) {
@@ -719,6 +761,7 @@ void ArpPlayer::processBlock(const ArpTransport& transport, int numSamples, ArpS
                 seekTo(grid, next);
                 lastCycleTicks_ = grid.cycleTicks;
                 lastStepTicks_  = grid.stepTicks;
+                lastPatternTicks_ = grid.patternTicks;
                 lastWasPattern_ = grid.pattern;
                 haveGrid_       = true;
                 phaseMoved      = false;
@@ -751,7 +794,13 @@ void ArpPlayer::processBlock(const ArpTransport& transport, int numSamples, ArpS
 
         if (grid.pattern) {
             const ArpEvent& ev = active_->arp.events[cursor_];
-            const double len = std::max(1.0, static_cast<double>(ev.durTicks) * gate);
+            // The step's own length is scaled by the same factor as its position, or Resolution
+            // would change the rhythm without changing how long the notes sound and the phrase
+            // would turn staccato as it sped up. Gate is then a percentage of the scaled slot,
+            // which is what it already means in every other mode.
+            const double len = std::max(
+                1.0, static_cast<double>(arpScalePatternTicks(ev.durTicks, grid.patternTicks))
+                         * gate);
             const int octaves = clampInt(s.octaveRange, 0, kArpMaxOctaves - 1) + 1;
 
             for (int k = 0; k < heldCount_; ++k) {

@@ -62,11 +62,35 @@ struct SectionFrame {
     float mBP       = 0.0f;
     float mHP       = 0.0f;
     float gain      = 1.0f;          // signed; alternating on adjacent formants
+
+    /// The section's gain AT its own frequency, as a plain ratio, independent of `q`. Negative
+    /// means "not used: take mBP as it stands". With it, a bell, a notch and a shelf keep their
+    /// stated height while Freq and Q move their width. A `qIsGain` model ignores it and sets
+    /// its own from the Q parameter.
+    float peak      = -1.0f;
+    /// How far the section follows Freq: 1 moves with it, 0 stays at freqRatio x 1 kHz whatever
+    /// Freq does (a bass shelf), -1 moves the opposite way. Fractions are fractions of an octave
+    /// per octave, pivoting at 1 kHz.
+    float track     = 1.0f;
 };
 
 struct ModelFrame {
     SectionFrame s[kMaxSections]{};
 };
+
+/// The model's two frames at one setting of the Q parameter.
+///
+/// WHY. On most of the fifty, Q is not a resonance: it turns notches from shallow to deep, moves
+/// a ring to another pitch, picks another vowel or flips a boost into a cut. So a model may give
+/// its frames at up to four positions of Q and the note takes the blend at its own Q. Q latches at
+/// note-on, so the blend is worked out once per note and the audio loop never sees it.
+struct QStop {
+    float      q01   = 1.0f;
+    float      drive = 0.0f;    // input saturation at this Q, same meaning as inputDrive
+    ModelFrame a{};
+    ModelFrame b{};
+};
+inline constexpr int kMaxQStops = 4;
 
 struct FilterModel {
     const char*  name     = "";
@@ -97,12 +121,26 @@ struct FilterModel {
     // here, so every model sits inside +/-3 dB of the others on pink noise.
     float makeupGainDb = 0.0f;
 
+    /// The swept EQs only: the Q parameter is the band's gain, -24 to +23.6 dB, and not a Q.
+    bool qIsGain = false;
+
     Provenance provenance = Provenance::Unimplemented;
     float      fitErrorDb = -1.0f;   // negative == not measured against hardware
 
     ModelFrame a{};
     ModelFrame b{};
+
+    /// 0: the Q knob multiplies every section's Q (a and b above are the whole model).
+    /// 2..4: `stop[]`, in rising q01, is the model, and a and b repeat stop[0] for readers that
+    /// want one representative pair of frames.
+    std::uint8_t qStops = 0;
+    QStop stop[kMaxQStops]{};
 };
+
+/// The frames and drive a note gets at `q01` from a model with Q stops. Exact at a stop.
+/// Frequencies, widths and levels blend geometrically, which is how the ear hears them.
+void blendQStops(const FilterModel& model, float q01, ModelFrame& a, ModelFrame& b,
+                 float& drive) noexcept;
 
 // Index is 1..50 as in docs/07. Out of range returns the first model.
 const FilterModel& filterModel(int index) noexcept;

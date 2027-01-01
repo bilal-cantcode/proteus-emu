@@ -78,14 +78,15 @@ gives a page of four and a page of one or two, and never splits attack from deca
 
 | Scope | Instances | Parameters each | Total |
 |---|---|---|---|
-| Global | 1 | 6 | 6 |
+| Global | 1 | 7 | 7 |
 | FX | 1 | 12 | 12 |
 | Sequencer | 1 | 11 | 11 |
-| Part | 16 | 8 | 128 |
+| Part | 16 | 14 | 224 |
 | Layer | 4 | 35 | 140 |
 | Patch cord | 96 | 3 | 288 |
 | Macro | 6 | 2 | 12 |
-| **Total** | | | **597** |
+| Performance envelopes | 1 | 11 | 11 |
+| **Total** | | | **705** |
 
 All 16 parts have a mixer strip. Only **part 1** currently exposes the per-layer deep edit. Giving all 16 parts the full set would be 6848 parameters, which no host handles gracefully and nobody can navigate on four encoders.
 The IDs already carry the part index, so raising `kDeepEditParts` adds parameters and
@@ -101,6 +102,7 @@ renames nothing.
 | `global_engine_voice_limit` | Voice Limit | Engine | int | 16 .. 64 | - | 32 | block |
 | `global_engine_midi_mode` | MIDI Mode | Engine | choice | 0..2 (3 options) | - | 0 | block |
 | `global_engine_velocity_curve` | Velocity Curve | Engine | choice | 0..4 (5 options) | - | 0 | note-on |
+| `global_engine_mode` | Mode | Engine | choice | 0..1 (2 options) | - | 0 | block |
 
 ## FX
 
@@ -159,7 +161,7 @@ dimmed; the declared count at offset 0x0C is unreliable and is ignored.
 
 ## Part N — all 16 parts
 
-Shown with N = 1. Every part has the same 8.
+Shown with N = 1. Every part has the same 14.
 
 | ID | Name | Group | Type | Range | Centre | Default | Modulation |
 |---|---|---|---|---|---|---|---|
@@ -171,6 +173,12 @@ Shown with N = 1. Every part has the same 8.
 | `part1_setup_channel` | MIDI Channel | Setup | choice | 0..16 (17 options) | - | 0 | block |
 | `part1_setup_bend_range` | Bend Range | Setup | int | 0 .. 24 st | - | 2 st | block |
 | `part1_setup_transpose` | Transpose | Setup | int | -24 .. 24 st | - | 0 st | note-on |
+| `part1_setup_key_low` | Key Low | Range | int | 0 .. 127 | - | 0 | note-on |
+| `part1_setup_key_high` | Key High | Range | int | 0 .. 127 | - | 127 | note-on |
+| `part1_setup_vel_low` | Vel Low | Range | int | 1 .. 127 | - | 1 | note-on |
+| `part1_setup_vel_high` | Vel High | Range | int | 1 .. 127 | - | 127 | note-on |
+| `part1_mix_output` | Output | Routing | choice | 0..2 (3 options) | - | 0 | note-on |
+| `part1_mix_send_b` | FX Send B | Routing | float | 0 .. 100 % | linear | 0 % | smooth |
 
 ## Part N / Layer M
 
@@ -206,11 +214,11 @@ Shown with N = 1, M = 1.
 | `part1_l1_auxenv_release` | Aux Release | Aux Env R | float | 0 .. 1 | linear | 0.252 | note-on |
 | `part1_l1_auxenv_amount` | Aux Env Amt | Aux Env R | int | -100 .. 100 | - | 0 | note-on |
 | `part1_l1_lfo1_rate` | LFO 1 Rate | LFO 1 | int | 0 .. 127 | - | 64 | block |
-| `part1_l1_lfo1_shape` | LFO 1 Shape | LFO 1 | choice | 0..7 (8 options) | - | 0 | note-on |
+| `part1_l1_lfo1_shape` | LFO 1 Shape | LFO 1 | choice | 0..17 (18 options) | - | 0 | note-on |
 | `part1_l1_lfo1_delay` | LFO 1 Delay | LFO 1 | int | 0 .. 127 | - | 0 | note-on |
 | `part1_l1_lfo1_variation` | LFO 1 Variation | LFO 1 | int | 0 .. 127 | - | 0 | note-on |
 | `part1_l1_lfo2_rate` | LFO 2 Rate | LFO 2 | int | 0 .. 127 | - | 64 | block |
-| `part1_l1_lfo2_shape` | LFO 2 Shape | LFO 2 | choice | 0..7 (8 options) | - | 0 | note-on |
+| `part1_l1_lfo2_shape` | LFO 2 Shape | LFO 2 | choice | 0..17 (18 options) | - | 0 | note-on |
 | `part1_l1_lfo2_delay` | LFO 2 Delay | LFO 2 | int | 0 .. 127 | - | 0 | note-on |
 | `part1_l1_lfo2_variation` | LFO 2 Variation | LFO 2 | int | 0 .. 127 | - | 0 | note-on |
 
@@ -235,9 +243,29 @@ hardware does it, and it keeps the macro count out of the routing logic.
 | `rt_knob1_value` | Value | Macro | float | 0 .. 127 | linear | 64 | smooth |
 | `rt_knob1_cc` | CC | Macro | int | 0 .. 127 | - | 0 | block |
 
-Default CC numbers: knob 1 = CC 21, knob 2 = CC 22, knob 3 = CC 23, knob 4 = CC 24, knob 5 = unassigned, knob 6 = unassigned. The hardware has four real-time controllers; macros 5 and 6 are ours and start
+Default CC numbers: knob 1 = CC 21, knob 2 = CC 22, knob 3 = CC 23, knob 4 = CC 24, knob 5 = CC 25, knob 6 = CC 26. The hardware has four real-time controllers; macros 5 and 6 are ours and start
 unassigned. `docs/03-midi-spec.md` lists the CC map as an open question and asks for the
 controllers to be user-remappable, which `rt_knob<K>_cc` is.
+
+## Performance strip envelopes
+
+Offsets that move every layer of part 1's preset alike; 0 is as the preset stores it, and
+loading a preset puts them back to 0. The Synth page's envelope knobs edit one layer and
+show the preset's own number. See ADR 0007.
+
+| ID | Name | Group | Type | Range | Centre | Default | Modulation |
+|---|---|---|---|---|---|---|---|
+| `rt_ampenv_attack` | Amp Env Attack | Amp Env AHDS | int | -127 .. 127 | - | 0 | note-on |
+| `rt_ampenv_hold` | Amp Env Hold | Amp Env AHDS | int | -127 .. 127 | - | 0 | note-on |
+| `rt_ampenv_decay` | Amp Env Decay | Amp Env AHDS | int | -127 .. 127 | - | 0 | note-on |
+| `rt_ampenv_sustain` | Amp Env Sustain | Amp Env AHDS | int | -127 .. 127 | - | 0 | note-on |
+| `rt_ampenv_release` | Amp Env Release | Amp Env R | int | -127 .. 127 | - | 0 | note-on |
+| `rt_filtenv_attack` | Filter Env Attack | Filter Env AHDS | int | -127 .. 127 | - | 0 | note-on |
+| `rt_filtenv_hold` | Filter Env Hold | Filter Env AHDS | int | -127 .. 127 | - | 0 | note-on |
+| `rt_filtenv_decay` | Filter Env Decay | Filter Env AHDS | int | -127 .. 127 | - | 0 | note-on |
+| `rt_filtenv_sustain` | Filter Env Sustain | Filter Env AHDS | int | -127 .. 127 | - | 0 | note-on |
+| `rt_filtenv_release` | Filter Env Release | Filter Env R | int | -127 .. 127 | - | 0 | note-on |
+| `rt_filtenv_amount` | Filter Env Amount | Filter Env R | int | -100 .. 100 | - | 0 | smooth |
 
 ## Choice option lists
 
@@ -392,7 +420,7 @@ option at the end is safe; inserting or reordering silently rewrites every saved
 63. Cord 23 Amt
 64. Cord 24 Amt
 
-**LFO shapes** (8, append-only) — a GENERIC set. The manual's own shape table is not transcribed, so these names are ours. Replacing them means appending the missing ones and relabelling, never reordering.
+**LFO shapes** (18, append-only) — the hardware's seventeen, in the order they were added here rather than its own, plus `Random Smooth`, which is ours.
 
 0. Triangle
 1. Sine
@@ -402,6 +430,16 @@ option at the end is safe; inserting or reordering silently rewrites every saved
 5. Pulse 25%
 6. Random S&H
 7. Random Smooth
+8. Pulse 16%
+9. Pulse 12%
+10. Pat: Octaves
+11. Pat: Fifth+Oct
+12. Pat: Sus4 Trip
+13. Pat: Neener
+14. Sine 1,2
+15. Sine 1,3,5
+16. Sine + Noise
+17. Hemi-quaver
 
 **Arp modes** (8, append-only) — `Pattern` plays a factory pattern's key offsets; the others are generated modes.
 
@@ -452,7 +490,7 @@ authoritative table, with its tick values and its one open question at index 14,
   the engine. Nothing re-derives them.
 - Anything the front-panel macros can reach exists as a parameter.
 - Choice option lists are append-only.
-- Plugin state version is `2`, written into
+- Plugin state version is `4`, written into
   `getStateInformation`. Bump it on any schema change, and keep `setStateInformation`
   loading every older version: a session that will not reload is a set that does not
   happen (`docs/11-live-performance.md`).

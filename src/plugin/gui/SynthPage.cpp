@@ -112,8 +112,7 @@ SynthPage::SynthPage(ProteusEmuProcessor& proc)
       lfo1(proc.getState(), 1, 1),
       lfo2(proc.getState(), 1, 2),
       matrix(proc.getState(), 1),
-      arpStrip(proc),
-      performance(proc.getState())
+      arpStrip(proc)
 {
     layerTabs.setHeading("Layer");
     layerTabs.onChange = [this](int index) {
@@ -136,8 +135,60 @@ SynthPage::SynthPage(ProteusEmuProcessor& proc)
              &osc, &filter, &volEnv, &filtEnv, &auxEnv, &lfo1, &lfo2, &matrix })
         designHolder.addAndMakeVisible(panel);
 
+    deepEditNotice.setJustificationType(juce::Justification::centred);
+    deepEditNotice.setColour(juce::Label::textColourId, t::textDim);
+    deepEditNotice.setInterceptsMouseClicks(false, false);
+    addChildComponent(deepEditNotice);
+
     addAndMakeVisible(arpStrip);
-    addAndMakeVisible(performance);
+}
+
+void SynthPage::setDeepEditEnabled(bool enabled, int selectedPart1Based)
+{
+    deepEditEnabled = enabled;
+    selectedPart    = selectedPart1Based;
+    layerTabs.setEnabled(enabled);
+    refreshNotices();
+    resized();
+}
+
+void SynthPage::refreshNotices()
+{
+    const int layers = processor.editableLayerCount();
+    const bool missing = layers > 0 && getLayer() > layers;
+    const bool usable = deepEditEnabled && !missing;
+
+    // One call, because JUCE propagates insensitivity down: every knob, box and cord row inside
+    // the holder stops taking the mouse with it.
+    if (designHolder.isEnabled() != usable) {
+        designHolder.setEnabled(usable);
+        designView.setAlpha(usable ? 1.0f : 0.45f);
+    }
+
+    juce::String text;
+    if (!deepEditEnabled)
+        text = "These pages edit PART 1. Part " + juce::String(selectedPart)
+             + " has its mixer and setup parameters but no deep edit.";
+    else if (missing)
+        text = "This preset has " + juce::String(layers) + (layers == 1 ? " layer" : " layers")
+             + ", so there is no layer " + juce::String(getLayer()) + " to edit.";
+    else if (layers > params::kNumLayers)
+        text = "This preset has " + juce::String(layers) + " layers. The tabs edit the first "
+             + juce::String(params::kNumLayers) + "; the strip below moves them all.";
+    if (deepEditNotice.getText() != text) deepEditNotice.setText(text, juce::dontSendNotification);
+    deepEditNotice.setVisible(text.isNotEmpty());
+
+    // A modulator that no cord uses is silent however it is set. Saying so beats letting its knobs
+    // look broken.
+    using S = proteus::ModSource;
+    const int layer = getLayer();
+    const auto used = [&](std::initializer_list<S> s) { return missing || processor.anyCordUses(layer, s); };
+    const juce::String unused = "no patch cord uses this";
+    lfo1.setNote(used({ S::Lfo1Plus, S::Lfo1Bipolar }) ? juce::String() : unused);
+    lfo2.setNote(used({ S::Lfo2Plus, S::Lfo2Bipolar }) ? juce::String() : unused);
+    auxEnv.setNote(used({ S::AuxEnvPlus, S::AuxEnvBipolar, S::AuxEnvLess }) ? juce::String() : unused);
+    filtEnv.setNote(used({ S::FilEnvPlus, S::FilEnvBipolar, S::FilEnvLess }) ? juce::String()
+                                                                            : "not patched: raise Amt to hear it");
 }
 
 void SynthPage::applyLayer(int layer)
@@ -150,6 +201,7 @@ void SynthPage::applyLayer(int layer)
     lfo1.setLayer(layer);
     lfo2.setLayer(layer);
     matrix.setLayer(layer);
+    refreshNotices();
     setUiScale(uiScale);
 }
 
@@ -172,7 +224,6 @@ void SynthPage::setUiScale(float s)
     lfo2.setUiScale(s);
     matrix.setUiScale(s);
     arpStrip.setUiScale(s);
-    performance.setUiScale(s);
     resized();
 }
 
@@ -182,6 +233,7 @@ void SynthPage::setSelectedStep(int step) { arpStrip.setSelectedStep(step); }
 
 void SynthPage::updateTelemetry()
 {
+    refreshNotices();
     auto& tele = processor.getTelemetry();
     const int layer = juce::jlimit(0, params::kNumLayers - 1, getLayer() - 1);
     const bool live = tele.modulatorsLive.load(std::memory_order_relaxed);
@@ -212,22 +264,26 @@ void SynthPage::resized()
     const int gap = juce::jmax(3, juce::roundToInt(7.0f * uiScale));
     const bool compact = getWidth() < t::kCompactWidth;
 
-    // Bottom up: the performance strip and the arp strip are fixed furniture, and the sound-design
-    // panels take whatever is left. That ordering is deliberate — the two strips are what a player
-    // touches during a song, so they never shrink to make room for an envelope.
-    // Floor of 64: the six macro knobs are the fast path a player reaches for during a song, so
-    // this strip never gives up height to a panel behind it.
-    performance.setBounds(r.removeFromBottom(
-        juce::jmax(64, juce::roundToInt((compact ? 66.0f : 82.0f) * uiScale))));
-    r.removeFromBottom(gap);
-
+    // Bottom up: the arp strip is fixed furniture and the sound-design panels take whatever is
+    // left, so a strip a player touches during a song never shrinks to make room for an envelope.
+    // The macro knobs used to sit below this one. They now belong to the editor, above the
+    // keyboard, where they are on screen whichever page is showing -- on the hardware the Quick
+    // Edit knobs are always under your hand, and a macro row you have to find a page for is a
+    // macro row nobody turns.
     // "About 150px" at the reference width, scaled, with a floor that keeps the 16 bars hittable.
     arpStrip.setBounds(r.removeFromBottom(
         juce::jmax(112, juce::roundToInt((compact ? 128.0f : 150.0f) * uiScale))));
     r.removeFromBottom(gap);
 
-    layerTabs.setBounds(r.removeFromTop(juce::roundToInt(42.0f * uiScale))
-                            .removeFromLeft(juce::roundToInt(190.0f * uiScale)));
+    {
+        auto head = r.removeFromTop(juce::roundToInt(42.0f * uiScale));
+        layerTabs.setBounds(head.removeFromLeft(juce::roundToInt(190.0f * uiScale)));
+        // Beside the layer tabs, in the space the tabs do not use, so it is read before the
+        // player reaches for a knob that is not the one they think it is.
+        head.removeFromLeft(gap);
+        deepEditNotice.setBounds(head);
+        deepEditNotice.setFont(t::uiFont(t::fontSize(11.0f, uiScale, 9.0f)));
+    }
     r.removeFromTop(gap);
 
     designView.setBounds(r);

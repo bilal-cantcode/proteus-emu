@@ -161,6 +161,7 @@ void flatten(const ArpPattern& in, FlatArp& out) noexcept
     out.count      = 0;
     out.truncated  = 0;
     out.reserved   = 0;
+    out.gridTicks  = 0;
 
     std::int32_t tick = 0;
     int  lastEvent  = -1;  // index of the most recent sounding event, -1 if none yet
@@ -218,6 +219,19 @@ void flatten(const ArpPattern& in, FlatArp& out) noexcept
     }
 
     out.totalTicks = tick;
+
+    // The pattern's own grid; see the comment on `FlatArp::gridTicks`. gcd(0, x) is x, so the
+    // event at tick 0 contributes nothing and needs no special case. `totalTicks` is included
+    // because a pattern whose trailing rest is off-grid should not claim a grid it does not keep.
+    std::int32_t grid = out.totalTicks;
+    for (std::uint16_t i = 0; i < out.count; ++i) {
+        std::int32_t a = grid;
+        std::int32_t b = out.events[i].tick;
+        while (b != 0) { const std::int32_t t = a % b; a = b; b = t; }
+        grid = a < 0 ? -a : a;
+        if (grid == 1) break;  // cannot get coarser; stop walking the rest
+    }
+    out.gridTicks = grid;
 }
 
 }  // namespace proteus

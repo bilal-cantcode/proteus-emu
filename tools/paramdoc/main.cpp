@@ -176,6 +176,8 @@ std::string generate()
       << " |\n";
     o << "| Macro | " << p::kNumMacros << " | " << p::kNumMacroSpecs << " | "
       << p::kNumMacros * static_cast<int>(p::kNumMacroSpecs) << " |\n";
+    o << "| Performance envelopes | 1 | " << p::kNumPerformanceSpecs << " | " << p::kNumPerformanceSpecs
+      << " |\n";
     o << "| **Total** | | | **" << p::totalParameterCount() << "** |\n\n";
 
     o << "All " << p::kNumParts << " parts have a mixer strip. Only **part "
@@ -270,6 +272,15 @@ std::string generate()
          "controllers to be user-remappable, which `rt_knob<K>_cc` is.\n\n";
 
     // -------------------------------------------------------------------------------------
+    o << "## Performance strip envelopes\n\n"
+      << "Offsets that move every layer of part 1's preset alike; 0 is as the preset stores it, and\n"
+         "loading a preset puts them back to 0. The Synth page's envelope knobs edit one layer and\n"
+         "show the preset's own number. See ADR 0007.\n\n";
+    tableHeader(o);
+    for (std::size_t i = 0; i < p::kNumPerformanceSpecs; ++i)
+        row(o, p::makeId(p::kPerformanceSpecs[i]), p::kPerformanceSpecs[i]);
+    o << "\n";
+
     o << "## Choice option lists\n\n"
       << "Choice parameters are stored by **index**, so these lists are **append-only**. Adding an\n"
          "option at the end is safe; inserting or reordering silently rewrites every saved preset.\n\n";
@@ -283,9 +294,8 @@ std::string generate()
                "note-on, which is the same fact that makes `..._filter_q` latched; the UI marks "
                "cord rows pointing at it.");
     choiceList(o, "LFO shapes", p::kLfoShapes, p::kNumLfoShapes,
-               "a GENERIC set. The manual's own shape table is not transcribed, so these names are "
-               "ours. Replacing them means appending the missing ones and relabelling, never "
-               "reordering.");
+               "the hardware's seventeen, in the order they were added here rather than its own, "
+               "plus `Random Smooth`, which is ours.");
     choiceList(o, "Arp modes", p::kArpModes, p::kNumArpModes,
                "`Pattern` plays a factory pattern's key offsets; the others are generated modes.");
     choiceList(o, "Arp route", p::kArpRoutes, p::kNumArpRoutes,

@@ -82,12 +82,29 @@ struct RenderStats {
     double totalSeconds{ 0.0 };
     int    silentBlocks{ 0 };       ///< blocks whose peak was exactly zero
     int    lastNonZeroSample{ -1 }; ///< index, within this run, of the last non-zero sample
+    /// Sum of v*v over every sample of every channel, and how many were summed. A PEAK CANNOT
+    /// TELL A NOTE FROM A CLICK: a 1 ms transient and a 100 ms note can reach the same peak and
+    /// only one of them is music. RMS is the shortest honest measure of how much of the time
+    /// anything was sounding, and `rms() / peak` reads as a crude duty cycle.
+    double sumSquares{ 0.0 };
+    long long sumCount{ 0 };
+    /// The same sum kept per channel for the first two channels. A PAN CONTROL IS INVISIBLE TO
+    /// TOTAL RMS: moving a voice from centre to hard left takes the same energy out of one
+    /// channel as it puts into the other, so `rms()` does not move and a working pan knob
+    /// measures as a dead one. This is what makes a stereo change measurable.
+    double sumSquaresCh[2]{ 0.0, 0.0 };
+    long long sumCountCh[2]{ 0, 0 };
 
     void merge(const RenderStats& other) noexcept;
     /// Render time as a fraction of real time: 1.0 means the block took exactly as long to
     /// compute as it takes to play, which is a dropout at the next interruption.
     [[nodiscard]] double worstLoad(double sampleRate, int blockSize) const noexcept;
     [[nodiscard]] double meanLoad(double sampleRate) const noexcept;
+    /// Root mean square over every sample rendered. 0 when nothing was rendered.
+    [[nodiscard]] double rms() const noexcept;
+    /// Left-minus-right as a fraction of the total: 0 is centred, +1 hard left, -1 hard right.
+    /// 0 when nothing was rendered or the run was silent.
+    [[nodiscard]] double balance() const noexcept;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -133,18 +150,36 @@ public:
 
     /// Renders `blocks` blocks, delivering whatever is in the MIDI queue at its queued offset.
     RenderStats renderBlocks(int blocks);
+    /// When set, every rendered sample is appended here, left then right of each block. Two runs can
+    /// then be subtracted, which sees a change of pitch or phase that a level measurement cannot.
+    std::vector<float>* capture{ nullptr };
 
     /// Queues MIDI for the next block. `offset` is the sample within that block.
     void noteOn(int note, int velocity, int offset = 0);
     void noteOff(int note, int offset = 0);
     void cc(int controller, int value, int offset = 0);
 
+    /// The same, on a named MIDI channel 1..16. A 16-part multitimbral instrument cannot be
+    /// tested at all through a rig that only ever sends on channel 1 -- every check here did,
+    /// which is why nothing noticed that fifteen of the sixteen parts were unreachable from the
+    /// UI and that the per-part input channel was read by nothing.
+    void noteOnCh(int channel, int note, int velocity, int offset = 0);
+    void noteOffCh(int channel, int note, int offset = 0);
+    void ccCh(int channel, int controller, int value, int offset = 0);
+
     /// Holds a chord of `count` notes starting at `lowest`.
     void chordOn(int lowest, int count, int velocity = 100);
     void chordOff(int lowest, int count);
+    void chordOnCh(int channel, int lowest, int count, int velocity = 100);
+    void chordOffCh(int channel, int lowest, int count);
 
     /// Sets a parameter by its frozen id. Returns false if there is no such parameter.
     bool setParam(const juce::String& id, float value01);
+    /// The same, in the parameter's OWN units -- dB, semitones, a choice index -- rather than
+    /// normalised. Several of the per-part controls are skewed or signed (level is -60..+6 dB
+    /// with a skew centre, pan is -64..+63), so computing the 0..1 position by hand at the call
+    /// site is how a check ends up measuring a value nobody asked for.
+    bool setParamValue(const juce::String& id, float value);
     [[nodiscard]] float getParam(const juce::String& id) const;
 
     [[nodiscard]] int activeVoices() const;

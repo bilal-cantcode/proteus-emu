@@ -39,16 +39,47 @@
 #pragma once
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "proteus/Chunk.h"
 #include "proteus/LayerProgram.h"
+#include "proteus/PresetEffects.h"
 #include "proteus/SamplePool.h"
 
 namespace proteus {
+
+class DumpLibrary;   // DumpPreset.h
+
+/// One value written by one thread and read by others. An atomic that can also be copied and moved,
+/// so that the structs holding it stay ordinary; copying is for building the bank, before anything
+/// else can see it. Writes are published (release) and reads observe them (acquire).
+template <typename T>
+class SharedCell {
+public:
+    SharedCell() = default;
+    explicit SharedCell(T v) noexcept : v_(v) {}
+    SharedCell(const SharedCell& o) noexcept : v_(o.load()) {}
+    SharedCell& operator=(const SharedCell& o) noexcept { store(o.load()); return *this; }
+    SharedCell& operator=(T v) noexcept { store(v); return *this; }
+
+    T    load() const noexcept { return v_.load(std::memory_order_acquire); }
+    void store(T v) noexcept { v_.store(v, std::memory_order_release); }
+    operator T() const noexcept { return load(); }
+    /// Takes the cell from `from` to `to`; false, and nothing changed, if it was not at `from`.
+    bool claim(T from, T to) noexcept {
+        return v_.compare_exchange_strong(from, to, std::memory_order_acq_rel);
+    }
+
+private:
+    std::atomic<T> v_{};
+    static_assert(std::atomic<T>::is_always_lock_free, "the audio thread reads these");
+};
+
 
 class Bank {
 public:
@@ -81,9 +112,68 @@ public:
 
     struct Preset {
         std::string name;
+        /// The preset's CATEGORY, as the hardware itself stores it: a second name field in
+        /// `Phdr` holding a word like "Raw", "Bass", "Keyboard" (`PresetParams::groupName`,
+        /// PROVEN). It was parsed and then thrown away, which is why nothing could group a
+        /// bank by anything but name. Empty where the ROM never set it.
+        ///
+        /// This is the only category source worth using. The three-letter prefixes in preset
+        /// names (`bas:`, `pad:`, `arp:`) cover only 4,581 of the corpus's 7,331 presets --
+        /// the other 2,750 are plain names like "Aquarius", and a few are not presets at all
+        /// but a third-party bank's credits ("(C) 2005", "krc@gehenna.com"). Parsing names
+        /// would therefore mis-file more than a third of the library.
+        std::string groupName;
         std::uint16_t index{0};
         std::uint32_t firstLayer{0};
         std::uint32_t layerCount{0};
+
+        /// The two effect processors and how much of the preset is sent to each.
+        PresetEffects effects{};
+
+        /// True when this preset's settings came from its original .syx dump (`DumpPreset.h`), and the
+        /// folder that dump was in. False: everything is the .exb's converted copy.
+        bool        fromDump{false};
+        std::string dumpRom;
+
+        /// THE PRESET'S OWN LEVEL TRIM, computed at load by `computePresetTrims()`.
+        ///
+        /// The library is not level-matched and never was: measured across 7,331 presets and
+        /// 17 ROMs, a third of them ran past full scale and the median peak by category spanned
+        /// 380x, with the loudest preset at 13.6x. The samples are not the cause -- 87% of one
+        /// ROM's 1,372 samples peak at or above 0.90 -- and `volumeDb` is not misread either; it
+        /// predicts output at log-log r = 0.971. The library simply stacks up to eight layers,
+        /// each free to boost by up to +10 dB, onto one key.
+        ///
+        /// So the trim is computed from the preset's own structure rather than guessed: the
+        /// loudest key's worth of (sample peak x layer gain x pan), and the gain that puts that
+        /// figure at `kPresetPeakTarget`. One scalar for the whole preset, so every relationship
+        /// `volumeDb` encodes WITHIN the preset -- which layer leads, how velocity opens it, how
+        /// the layers balance -- survives untouched. 1.0 where nothing could be measured.
+        ///
+        /// Shared: a background thread may replace it with a measured value (PresetLevels.h) while
+        /// another reads it, so it is a relaxed atomic. Either value is a good one.
+        SharedCell<float> trimGain{1.0f};
+
+        /// Where the measured stage has got to with this preset. See PresetLevels.h.
+        enum class LevelState : std::uint8_t { Structural, Measuring, Measured };
+        SharedCell<LevelState> levelState{LevelState::Structural};
+
+        /// The key `computePresetTrims()` found the loudest. Kept so the measured stage in
+        /// `PresetLevels.h` plays the key that actually decides the preset's level rather than
+        /// middle C, which a bass or a drum map may not even answer.
+        std::uint8_t trimKey{60};
+
+        /// Set when the hardest a key can be hit is NOT the loudest the preset can be played, so
+        /// one note at full velocity does not find its peak. Two causes, both detected at load:
+        ///   * a zone that answers only part of the velocity range -- a velocity-switched guitar
+        ///     swaps a muted sample in at the top (91 presets, 1.2%);
+        ///   * an Amp Volume cord whose summed slope from velocity is negative, so the preset is
+        ///     loudest somewhere below 127;
+        ///   * a velocity cord into anything but the amplifier or the pan: the filter, the sample
+        ///     start, an attack rate. `Proteus X Composer`'s `Mute Gtr vsw` peaks at velocity 96,
+        ///     1.4x above its 127.
+        /// The measured stage plays these at more velocities than the rest.
+        bool velocitySwitched{false};
     };
 
     /// A zone naming a sample id the bank's own table of contents never declared.
@@ -102,7 +192,57 @@ public:
     /// Loads `exbPath` and the SamplePool beside it (`<dir>/SamplePool`, stem taken from
     /// the .exb filename). Returns false with a message on corruption, having changed
     /// nothing a caller can observe except that this object is empty.
-    bool load(const std::string& exbPath, std::string& error);
+    ///
+    /// WITH `dumps`, a preset whose original dump is found there takes its settings from it: the .exb
+    /// is the sound, the dump is the preset. Not kept; needed only while loading.
+    bool load(const std::string& exbPath, std::string& error, const DumpLibrary* dumps = nullptr);
+
+    /// How many zones one key may start. Lives here because `computePresetTrims()` has to
+    /// estimate exactly what a key starts and `VoiceEngine::kMaxZonesPerNote` is this same
+    /// number; two copies of it would drift and the trim would be computed for a stack the
+    /// engine never plays.
+    static constexpr int kMaxZonesPerNote = 8;
+
+    /// The peak a trimmed preset is aimed at, and the most a trim may lift a quiet one.
+    ///
+    /// 0.55 and not 1.0 because the estimate is a stack of sample peaks, and a real render beats
+    /// it: measured over the corpus the true peak reaches 1.78x the estimate at worst (cubic
+    /// interpolation overshoots a resampled peak, the Z-plane models have passband gain, and the
+    /// per-block amp modulation lands between the estimate's assumptions). 0.55 x 1.78 = 0.98,
+    /// so the whole library fits under full scale with the worst case included rather than the
+    /// typical one. The ceiling stops a preset whose first 0.3 s is near-silent -- a reversed
+    /// cymbal, a slow pad -- from being lifted 500x into its own noise floor.
+    /// `VoiceEngine::kVoiceHeadroom`, mirrored because `VoiceEngine.h` includes this header and
+    /// cannot be included back. `PresetLevels.cpp` sees both and static_asserts they agree, so
+    /// the two can never drift apart silently.
+    static constexpr float kEngineVoiceHeadroom = 0.5f;
+
+    static constexpr float kPresetPeakTarget = 0.55f;
+    static constexpr float kPresetTrimCeiling = 4.0f;    ///< +12 dB
+
+    /// The target the MEASURED stage aims at (`calibrateBankLevels`, PresetLevels.h). It can sit
+    /// close to full scale because it is dividing by a peak that was actually rendered at full
+    /// velocity, not by an estimate of one: 0.90 leaves 0.9 dB for the difference between the
+    /// calibration key and a neighbouring one.
+    static constexpr float kCalibratedPeakTarget = 0.90f;
+
+    /// True once `calibrateBankLevels()` has replaced the structural trims with measured ones.
+    /// Reported so a host can say which it is rather than imply the levels are guesses.
+    bool levelsCalibrated() const noexcept { return levelsCalibrated_; }
+
+    /// For PresetLevels.cpp, which is the only thing that moves a preset through its states.
+    Preset* presetForCalibration(std::size_t i) noexcept {
+        return i < presets_.size() ? &presets_[i] : nullptr;
+    }
+
+    /// Writes one preset's trim. Safe while the bank is playing. Bounds-checked, and a non-finite or negative trim is refused
+    /// rather than handed to the audio thread.
+    void setPresetTrim(std::size_t presetIndex, float trim) noexcept {
+        if (presetIndex >= presets_.size()) return;
+        if (!(trim > 0.0f) || !(trim < 1.0e6f)) return;
+        presets_[presetIndex].trimGain = trim;
+    }
+    void markLevelsCalibrated() noexcept { levelsCalibrated_ = true; }
 
     void clear() noexcept;
     bool isLoaded() const noexcept { return loaded_; }
@@ -180,6 +320,11 @@ private:
 
     std::vector<Preset> presets_;
     std::vector<Layer> layers_;
+    /// Fills every preset's `trimGain`. Runs at the end of `load()`, on the loader thread: it
+    /// walks every sample of the bank once and nothing else ever does, so the audio thread reads
+    /// a float that was finished before the bank was ever published.
+    void computePresetTrims() noexcept;
+
     std::vector<LayerProgram> layerPrograms_;   ///< parallel to layers_
     std::size_t unresolvedCords_{0};
     std::size_t routedCords_{0};
@@ -187,8 +332,12 @@ private:
     std::vector<std::uint16_t> sampleIds_;  ///< sorted
     std::vector<DanglingReference> dangling_;
     std::vector<std::string> diagnostics_;
+    const DumpLibrary* dumps_{nullptr};         ///< valid only inside load()
+    std::map<std::string, int> dumpOrigin_;     ///< ditto: which ROMs this bank's presets came from
+    std::size_t presetTotal_{0};   ///< presets the file says it has, known before they are read
     std::size_t silentZones_{0};
     std::size_t multisetups_{0};
+    SharedCell<bool> levelsCalibrated_{false};
 };
 
 }  // namespace proteus

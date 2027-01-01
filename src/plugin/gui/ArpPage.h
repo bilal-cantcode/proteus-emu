@@ -61,6 +61,9 @@ private:
     juce::TextEditor search;
     juce::ListBox list;
     juce::Label summary;
+    /// Puts the selected preset's own phrase back after the player has picked another. The
+    /// hardware reaches this through its Arp field, which is a parameter we may not add.
+    juce::TextButton stockButton{ "PATCH'S OWN" };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PatternBrowser)
 };
