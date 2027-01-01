@@ -1482,8 +1482,25 @@ void checkMacros(Report& report, const Options& opt)
     for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) bestPreset[m] = -1;
 
     const int tried = std::min(presets, 24);
-    for (int i = 0; i < tried; ++i) {
+    // The synthetic bank stores no filter and no LFO cord, so MORPH and the rates have nothing to move. Its
+    // presets are played as they are, and then again with one of each, as a player would from the Synth
+    // page. As they are first, because a wobbling level hides a small detune.
+    for (int run = 0; run < (opt.realBank ? tried : 2 * tried); ++run) {
+        const int i = run % tried;
         if (!proc.setPartPreset(0, i)) continue;
+        if (run >= tried) {
+            const auto cord = [&](int row, proteus::ModSource from) {
+                rig.setParamValue(ui::cordParamId(1, 1, row, "source"), static_cast<float>(from));
+                rig.setParamValue(ui::cordParamId(1, 1, row, "dest"), static_cast<float>(proteus::ModDest::AmpVolume));
+                rig.setParamValue(ui::cordParamId(1, 1, row, "amount"), 60.0f);
+            };
+            cord(1, proteus::ModSource::Lfo1Bipolar);
+            cord(2, proteus::ModSource::Lfo2Bipolar);
+            rig.setParamValue("part1_l1_filter_type", 1.0f);
+            rig.setParamValue("part1_l1_filter_freq", 110.0f);
+            rig.setParamValue("part1_l1_lfo1_rate", 70.0f);
+            rig.setParamValue("part1_l1_lfo2_rate", 90.0f);
+        }
         const auto control = runHeld(-1, 0.0f);
         if (!(control.rms() > 1.0e-6)) continue;   // a silent patch measures nothing
 
