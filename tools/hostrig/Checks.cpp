@@ -663,6 +663,10 @@ void checkPanic(Report& report, const Options& opt)
     int    worstSamplesToSilence = 0;
 
     for (const auto& p : panics) {
+        // All Sound Off has to silence the reverb and the delay with the voices. The other two stop the
+        // voices and let the effects ring, so they are judged without.
+        rig.processor().setEffectsOffForTest(p.cc != 120);
+        rig.setParamValue(ui::scopeParamId(params::Scope::Fx, "delay", "mix"), 60.0f);
         for (int round = 0; round < 12; ++round) {
             // 64 notes: the whole pool, which is the state a panic actually has to clear.
             for (int n = 0; n < 64; ++n) rig.noteOn(24 + n, 100, (n * 3) % 256);
@@ -674,7 +678,7 @@ void checkPanic(Report& report, const Options& opt)
             rig.setParam(transposeId(), (round % 2 == 0) ? 1.0f : 0.0f);
 
             rig.cc(p.cc, 0, 0);
-            auto after = rig.renderBlocks(1);
+            auto after = rig.renderBlocks(p.cc == 120 ? 3 : 1);   // the effects fade over 10 ms
             worstSamplesToSilence = std::max(worstSamplesToSilence,
                                              after.lastNonZeroSample + 1);
 
@@ -683,6 +687,8 @@ void checkPanic(Report& report, const Options& opt)
             ++rounds;
         }
     }
+    rig.setParamValue(ui::scopeParamId(params::Scope::Fx, "delay", "mix"), 0.0f);
+    rig.processor().setEffectsOffForTest(true);
     rig.setParam(transposeId(), 0.5f);
 
     if (didNotSilence > 0) {
@@ -771,11 +777,7 @@ void checkPanic(Report& report, const Options& opt)
     }
 
     // The sequencer half of the same bar line, stated honestly.
-    report.pending("midi-panic-sequencer",
-                   "the plugin wrapper does not drive proteus::ArpPlayer yet (no reference to it "
-                   "anywhere in src/plugin), so nothing in the running plugin schedules a "
-                   "note-off for a panic to clear. The core player's own panic path is pinned by "
-                   "tests/unit/test_arp_panic.cpp so it is already covered when it is wired up");
+    // The arpeggiator's own panic is `arp-takeover`'s and tests/unit/test_arp_panic.cpp's.
 }
 
 // =============================================================================================
@@ -872,8 +874,18 @@ void checkPresetSweep(Report& report, const Options& opt)
                 rig.noteOff(key);                               // counting for a sweep
                 best = juce::jmax(best, st.peak);
                 bad += st.nonFinite;
-                if (best > 0.0f && key == 60) { /* middle C sounded; still try the rest */ }
             }
+            // Some kits answer only keys the list above misses, so a preset is silent only once the
+            // keys between have been tried as well.
+            if (!(best > 0.0f))
+                for (const int key : { 41, 49, 51, 53, 55, 57, 59, 24, 96, 108 }) {
+                    rig.cc(123, 0);
+                    rig.renderBlocks(6);
+                    rig.noteOn(key, 100);
+                    best = juce::jmax(best, rig.renderBlocks(60).peak);
+                    rig.noteOff(key);
+                    if (best > 0.0f) break;
+                }
 
             // Does it stop? One key, released, then a long render; `cc(123,0)` is NOT used here
             // because a panic would hide a stuck note rather than reveal it.
@@ -950,6 +962,197 @@ void checkPresetSweep(Report& report, const Options& opt)
     // A NaN reaching the output is the only thing here that is a crash waiting to happen.
     if (!nonFinite.empty()) { report.fail("preset-sweep", detail); return; }
     report.pass("preset-sweep", detail);
+}
+
+namespace {
+/// A real mouse press on a row of the picker, by the text it shows. False when there is no such row.
+bool clickRow(juce::TreeView& tree, const juce::String& uniqueName, int clicks)
+{
+    std::function<juce::TreeViewItem*(juce::TreeViewItem*)> find = [&](juce::TreeViewItem* at) -> juce::TreeViewItem* {
+        if (at == nullptr || at->getUniqueName() == uniqueName) return at;
+        for (int i = 0; i < at->getNumSubItems(); ++i)
+            if (auto* hit = find(at->getSubItem(i))) return hit;
+        return nullptr;
+    };
+    auto* item = find(tree.getRootItem());
+    if (item == nullptr) return false;
+    tree.scrollToKeepItemVisible(item);
+    auto* content = tree.getViewport()->getViewedComponent();
+    const auto r = item->getItemPosition(false);
+    const juce::Point<float> at{ static_cast<float>(r.getX() + 20), static_cast<float>(r.getCentreY()) };
+    const auto now = juce::Time::getCurrentTime();
+    for (int n = 1; n <= clicks; ++n) {
+        const juce::MouseEvent e{ juce::Desktop::getInstance().getMainMouseSource(), at,
+                                  juce::ModifierKeys::leftButtonModifier, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                  content, content, now, at, now, n, false };
+        content->mouseDown(e);
+        content->mouseUp(e);
+        if (n == 2) content->mouseDoubleClick(e);
+    }
+    return true;
+}
+}  // namespace
+
+void checkRomSpeed(Report& report, const Options& opt)
+{
+    // ONE CLICK OPENS A ROM, AND ITS PRESETS ARE THERE. It took a load of over a second, behind a picker
+    // where a click did one thing and a double click another. Every ROM here is opened by a mouse press
+    // on its row, then its first preset is pressed, and the clock runs until a held key sounds.
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("rom-speed", "no audible bank: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+    const auto roms = proc.getRoms();
+    std::unique_ptr<juce::AudioProcessorEditor> editor{ proc.createEditor() };
+    editor->setSize(1280, 800);
+    const auto pump = [](int ms) { juce::MessageManager::getInstance()->runDispatchLoopUntil(ms); };
+    pump(100);
+
+    juce::TreeView* tree = nullptr;
+    std::function<void(juce::Component*)> look = [&](juce::Component* c) {
+        if (auto* t = dynamic_cast<juce::TreeView*>(c)) tree = t;
+        for (auto* child : c->getChildren()) look(child);
+    };
+    look(editor.get());
+    if (tree == nullptr || roms.size() < 2) {
+        report.pending("rom-speed", std::to_string(roms.size()) + " ROMs and "
+                                        + (tree ? "a" : "no") + " picker: nothing to measure");
+        return;
+    }
+
+    const auto ms = [](auto since) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
+    };
+    std::string detail, wrong;
+    double worstOpen = 0.0, worstSound = 0.0;
+    int measured = 0;
+    // Backwards, so the first one is not the one already loaded.
+    for (auto rom = roms.rbegin(); rom != roms.rend(); ++rom) {
+        if (rom->tree == nullptr) { wrong += " " + rom->name + " lists no presets;"; continue; }
+        const juce::String row = "r" + juce::String(rom->path), was = proc.getLoadedRomPath();
+        juce::TreeViewItem* item = nullptr;
+        for (int i = 0; i < tree->getRootItem()->getNumSubItems(); ++i)
+            if (tree->getRootItem()->getSubItem(i)->getUniqueName() == row) item = tree->getRootItem()->getSubItem(i);
+        if (item == nullptr) { wrong += " " + rom->name + " has no row;"; continue; }
+        item->setOpen(false);
+
+        // A double click is what a player who remembers the old picker will do. It must open it too.
+        auto t0 = std::chrono::steady_clock::now();
+        clickRow(*tree, row, measured % 2 == 0 ? 1 : 2);
+        const double opened = ms(t0);
+        if (!item->isOpen() || item->getNumSubItems() == 0) { wrong += " " + rom->name + " did not open;"; continue; }
+        pump(60);
+        if (proc.getLoadedRomPath() != was || proc.getLoadingRomPath().isNotEmpty())
+            wrong += " looking inside " + rom->name + " loaded it;";
+
+        auto* category = item->getSubItem(0);
+        category->setOpen(true);
+        const juce::String preset = category->getSubItem(0)->getUniqueName();
+        const int wanted = preset.substring(1).getIntValue();
+        tree->scrollToKeepItemVisible(category->getSubItem(0));
+        pump(60);                       // the tree lays its rows out on the message loop
+
+        t0 = std::chrono::steady_clock::now();
+        // Three presses, as an impatient hand does.
+        {
+            auto* content = tree->getViewport()->getViewedComponent();
+            const auto r = category->getSubItem(0)->getItemPosition(false);
+            const juce::Point<float> at{ static_cast<float>(r.getX() + 20), static_cast<float>(r.getCentreY()) };
+            const auto now = juce::Time::getCurrentTime();
+            for (int n = 1; n <= 3; ++n)
+                content->mouseDown({ juce::Desktop::getInstance().getMainMouseSource(), at,
+                                     juce::ModifierKeys::leftButtonModifier, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                     content, content, now, at, now, n, false });
+        }
+        while (ms(t0) < 15000.0 && !(proc.getLoadedRomPath() == juce::String(rom->path)
+                                     && proc.partPresetIndex(0) == wanted && proc.getLoadingRomPath().isEmpty()))
+            pump(2);
+        const double ready = ms(t0);
+        if (proc.getLoadedRomPath() != juce::String(rom->path)) { wrong += " " + rom->name + " never loaded;"; continue; }
+        worstOpen  = std::max(worstOpen, opened);
+        worstSound = std::max(worstSound, ready);
+        ++measured;
+        std::printf("   %-28s %5zu presets  opened %5.1f ms   playable %6.0f ms\n", rom->name.c_str(),
+                    rom->tree->presetCount(), opened, ready);
+    }
+    detail = std::to_string(measured) + " of " + std::to_string(roms.size())
+           + " ROMs opened by one press on their row (every other one by a double click), slowest "
+           + juce::String(worstOpen, 1).toStdString() + " ms; a preset pressed in one that is not loaded is "
+           + "playable after at most " + juce::String(worstSound, 0).toStdString() + " ms. Opening one loads nothing.";
+    if (!wrong.empty())            report.fail("rom-speed", "wrong:" + wrong + " " + detail);
+    else if (worstOpen > 100.0)    report.fail("rom-speed", "opening is not instant. " + detail);
+    else if (worstSound > 1500.0)  report.fail("rom-speed", "the first sound is late. " + detail);
+    else                           report.pass("rom-speed", detail);
+}
+
+void checkEffects(Report& report, const Options& opt)
+{
+    // THROUGH THE WHOLE PLUGIN: the preset's own effects are heard after the key is up, REVERB at nothing
+    // takes them away, each of the player's own adds something, and no chord goes over full scale.
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("effects", "no audible bank: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+    if (auto* p = proc.getState().getParameter(volumeId())) p->setValueNotifyingHost(p->getDefaultValue());
+    const auto fx = [&](const char* section, const char* control, float v) {
+        rig.setParamValue(ui::scopeParamId(params::Scope::Fx, section, control), v);
+    };
+    const int presets = static_cast<int>(proc.getPresetTree().presetCount());
+
+    // One note, its first half second and the second and a half after the key comes up.
+    struct Heard { double held, after; };
+    const auto play = [&]() -> Heard {
+        rig.cc(123, 0);
+        rig.renderBlocks(1500);      // whatever rang before is gone
+        rig.noteOn(60, 100);
+        const double held = rig.renderBlocks(94).rms();
+        rig.noteOff(60);
+        return { held, rig.renderBlocks(280).rms() };
+    };
+
+    int measured = 0, reverbOff = 0, delayOn = 0, chorusOn = 0, over = 0, chords = 0;
+    float loudest = 0.0f;
+    for (int i = 0; i < 12; ++i) {
+        if (!proc.setPartPreset(0, i * std::max(1, presets / 12) % std::max(1, presets))) continue;
+        fx("reverb", "mix", 18.0f); fx("delay", "mix", 0.0f); fx("chorus", "mix", 0.0f);
+        const Heard own = play();
+        if (!(own.held > 1.0e-4)) continue;
+        ++measured;
+        fx("reverb", "mix", 0.0f);
+        const Heard dry = play();
+        if (own.after > dry.after * 1.02) ++reverbOff;
+        fx("delay", "mix", 60.0f);
+        if (play().after > dry.after * 1.02) ++delayOn;
+        fx("delay", "mix", 0.0f); fx("chorus", "mix", 80.0f);
+        const Heard ch = play();
+        if (std::abs(ch.held - dry.held) > dry.held * 0.01) ++chorusOn;
+        fx("chorus", "mix", 0.0f); fx("reverb", "mix", 18.0f);
+
+        rig.cc(123, 0);
+        rig.chordOn(36, 10, 127);
+        const float peak = rig.renderBlocks(200).peak;
+        rig.chordOff(36, 10);
+        ++chords;
+        loudest = std::max(loudest, peak);
+        if (peak > 1.0f) ++over;
+    }
+    const std::string detail = std::to_string(measured) + " presets. The preset's own effect is heard after the key is up, and gone with Reverb at 0, on "
+        + std::to_string(reverbOff) + "; Delay is heard on " + std::to_string(delayOn) + "; Chorus on "
+        + std::to_string(chorusOn) + ". Ten-note chords at full velocity: loudest "
+        + juce::String(loudest, 3).toStdString() + " of full scale, " + std::to_string(over) + " of "
+        + std::to_string(chords) + " over.";
+    if (measured == 0)
+        report.pending("effects", "nothing sounded");
+    else if (over > 0 || reverbOff * 2 < measured || delayOn * 4 < measured * 3 || chorusOn * 4 < measured * 3)
+        report.fail("effects", detail);
+    else
+        report.pass("effects", detail);
 }
 
 void checkPresetParameters(Report& report, const Options& opt)
@@ -2819,6 +3022,10 @@ void checkPresetArp(Report& report, const Options& opt)
         return;
     }
     auto& proc = rig.processor();
+    // Dry: these are measurements of when notes stop, and a reverb is heard after they have.
+    // Not `bringUp`'s maximum either, where the output limiter would take part in every level read here.
+    if (auto* p = proc.getState().getParameter(volumeId())) p->setValueNotifyingHost(p->getDefaultValue());
+    proc.setEffectsOffForTest(true);
 
     // The library scans on its own thread and publishes through an AsyncUpdater, so pump.
     std::shared_ptr<const proteus::ui::PatternIndex> index;
@@ -3016,6 +3223,9 @@ void checkPresetArp(Report& report, const Options& opt)
         proc.setArpEnabled(false);
         return s;
     };
+    // Every layer's release as short as the performance strip makes it, or what follows a 1% gate is
+    // mostly release and not gate.
+    rig.setParam(ui::scopeParamId(params::Scope::Performance, "ampenv", "release"), 0.0f);
     const RenderStats atOne     = playAtGate(static_cast<float>(StockArpCorpus::kUnwrittenGate));
     const RenderStats atStock   = playAtGate(static_cast<float>(StockArpCorpus::kStockGatePercent));
     const RenderStats atLegato  = playAtGate(static_cast<float>(proteus::kPresetArpGateDefault));
@@ -3588,6 +3798,8 @@ void checkMultitimbralParts(Report& report, const Options& opt)
     }
 
     auto& proc = rig.processor();
+    // Dry: these are measurements of when notes stop, and a reverb is heard after they have.
+    proc.setEffectsOffForTest(true);
 
     // Master back off the +6 dB `bringUp` leaves it at: two parts sounding at once at +6 dB is a
     // clipped measurement, and the stacking case below deliberately plays two.
@@ -4777,8 +4989,8 @@ void checkPresetEdits(Report& report, const Options& opt)
             if (section == "lfo2") patch(proteus::ModSource::Lfo2Bipolar);
             if (section == "auxenv") patch(proteus::ModSource::AuxEnvPlus);
             if (section == "filtenv" && control != "amount") patch(proteus::ModSource::FilEnvPlus);
-            // And a decay needs somewhere lower to go.
-            if (section == "volenv" && control == "decay")
+            // And a decay needs somewhere lower to go, and so does what comes after a hold.
+            if (section == "volenv" && (control == "decay" || control == "hold"))
                 patched = { { "part1_l" + juce::String(layer) + "_volenv_sustain", 30.0f } };
 
             double best = 0.0;

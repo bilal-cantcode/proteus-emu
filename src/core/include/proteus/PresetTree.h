@@ -29,6 +29,7 @@
 // "krc@gehenna.com" are preset names in AstroTones, not categories.
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -44,9 +45,12 @@ inline constexpr const char* kUncategorised = "Uncategorised";
 /// of them and the plugin loads exactly one at a time, so without this the tree can only ever
 /// show whichever one a folder walk happened to pick first. It picked AstroTones: eight presets,
 /// three of which are the bank author's copyright line.
+struct PresetTree;
 struct RomEntry {
     std::string name;  ///< the ROM's own name, from the folder or the .exb stem
     std::string path;  ///< absolute path to the .exb
+    /// Every preset in it, read without loading it. Null when the file did not read.
+    std::shared_ptr<const PresetTree> tree;
 };
 
 struct PresetTree {
@@ -70,5 +74,10 @@ struct PresetTree {
 /// Groups a loaded bank. Never fails and never drops a preset: every entry in `bank.presets()`
 /// appears in exactly one category, so a picker built from this can reach the whole ROM.
 [[nodiscard]] PresetTree buildPresetTree(const Bank& bank);
+
+/// The same tree straight from the file, without loading the bank: names and categories only, a few
+/// milliseconds even for the largest ROM. This is what lets a picker list every ROM's presets at once.
+/// False, with `out` empty, when the file is not a readable bank.
+[[nodiscard]] bool readPresetTree(const std::string& exbPath, PresetTree& out);
 
 }  // namespace proteus

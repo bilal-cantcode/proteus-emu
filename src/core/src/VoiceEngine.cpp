@@ -126,7 +126,7 @@ bool VoiceEngine::publishPreset(int part, const Bank* bank, std::uint16_t preset
     slot.firstLayer  = p.firstLayer;
     slot.layerCount  = p.layerCount;
     slot.presetIndex = presetIndex;
-    slot.trimGain    = p.trimGain > 0.0f ? p.trimGain : 1.0f;
+    slot.preset      = &p;
     slot.pedalWired  = false;
     for (std::uint32_t i = 0; i < p.layerCount && !slot.pedalWired; ++i) {
         const LayerProgram* lp = bank->layerProgram(p.firstLayer + i);
@@ -282,6 +282,7 @@ void VoiceEngine::startVoice(int voice, const Pending& n) noexcept {
     // PLAYED, not when a stolen voice's fade happened to finish, and a part re-routed mid-note finishes
     // where it began, which is the rule the filter's type and Q already follow.
     g.setLaneBus(lane, n.bus);
+    g.setLaneSends(lane, sendLevel_[n.part]);
     g.setLanePanTrim(lane, n.panTrim);
     g.setLaneMacroOffsets(lane, macroOffsets_[n.part]);
     g.setLaneContext(lane, n.edits, n.allEdits, &controllers_[n.part]);
@@ -456,7 +457,8 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
     // load what this preset has to be scaled by to sit at the same level as its neighbours, and
     // this is the one place that figure is spent. It multiplies the WHOLE preset, so every
     // relationship between its layers is untouched.
-    const float partGain = (ps.volume < 0.0f ? 0.0f : ps.volume) * sel->trimGain;
+    const float trim = sel->preset != nullptr && sel->preset->trimGain > 0.0f ? sel->preset->trimGain : 1.0f;
+    const float partGain = (ps.volume < 0.0f ? 0.0f : ps.volume) * trim;
     const float gain = (static_cast<float>(velocity) * (1.0f / 127.0f)) * kVoiceHeadroom * partGain;
 
     int started = 0;
@@ -649,6 +651,32 @@ void VoiceEngine::allNotesOff(int part) noexcept {
     }
 }
 
+const PresetEffects* VoiceEngine::effectsOf(int part) const noexcept {
+    if (part < 0 || part >= kNumParts) return nullptr;
+    const PresetSelection* sel = live_[part].load(std::memory_order_acquire);
+    return sel != nullptr && sel->preset != nullptr ? &sel->preset->effects : nullptr;
+}
+
+void VoiceEngine::updateSends(int samples) noexcept {
+    if (sendOut_[3] == nullptr) return;
+    // Ten milliseconds from nothing to full, whatever the host's block size.
+    const float step = static_cast<float>(static_cast<double>(samples) / (0.01 * sampleRate_));
+    for (int p = 0; p < kNumParts; ++p) {
+        const PresetEffects* fx = effectsOf(p);
+        const PartControllers& c = controllers_[p];
+        for (int i = 0; i < 2; ++i) {
+            const float stored = fx != nullptr ? fx->send(i, 0, c.modWheel, c.pressure, c.pitchWheel) : 0.0f;
+            const float target = i == 0 ? EffectsRack::playerSend(stored, parts_[p].fxaSend, kNeutralSendA)
+                                        : EffectsRack::playerSend(stored, parts_[p].fxbSend, kNeutralSendB);
+            float& now = sendLevel_[p][i];
+            if (!sendsPrimed_)     now = target;
+            else if (now < target) now = std::min(target, now + step);
+            else                   now = std::max(target, now - step);
+        }
+    }
+    sendsPrimed_ = true;
+}
+
 void VoiceEngine::render(float* left, float* right, int numSamples) noexcept {
     // docs/11: "Denormals flushed per block. One denormal storm mid-set is
     // indistinguishable from a crash." Restored on scope exit, so the host's mode
@@ -656,14 +684,19 @@ void VoiceEngine::render(float* left, float* right, int numSamples) noexcept {
     ScopedFlushDenormals flush;
 
     for (int n = 0; n < numSamples; ++n) { left[n] = 0.0f; right[n] = 0.0f; }
+    for (float* out : sendOut_)
+        if (out != nullptr) for (int n = 0; n < numSamples; ++n) out[n] = 0.0f;
 
     int done = 0;
     while (done < numSamples) {
         const int len = (numSamples - done) < kRenderChunk ? (numSamples - done)
                                                            : kRenderChunk;
         advanceClock(len);
+        updateSends(len);
+        float* sends[4];
+        for (int i = 0; i < 4; ++i) sends[i] = sendOut_[i] != nullptr ? sendOut_[i] + done : nullptr;
         for (int g = 0; g < kNumGroups; ++g)
-            groups_[g].addToBus(left + done, right + done, len);
+            groups_[g].addToBus(left + done, right + done, len, sends[3] != nullptr ? sends : nullptr);
         done += len;
         launchPending();
     }
@@ -680,6 +713,8 @@ void VoiceEngine::renderBuses(float* const* busL, float* const* busR, int numBus
 
     for (int b = 0; b < numBuses; ++b)
         for (int n = 0; n < numSamples; ++n) { busL[b][n] = 0.0f; busR[b][n] = 0.0f; }
+    for (float* out : sendOut_)
+        if (out != nullptr) for (int n = 0; n < numSamples; ++n) out[n] = 0.0f;
 
     int done = 0;
     while (done < numSamples) {
@@ -692,8 +727,11 @@ void VoiceEngine::renderBuses(float* const* busL, float* const* busR, int numBus
         for (int b = 0; b < numBuses; ++b) { l[b] = busL[b] + done; r[b] = busR[b] + done; }
 
         advanceClock(len);
+        updateSends(len);
+        float* sends[4];
+        for (int i = 0; i < 4; ++i) sends[i] = sendOut_[i] != nullptr ? sendOut_[i] + done : nullptr;
         for (int g = 0; g < kNumGroups; ++g)
-            groups_[g].addToBuses(l, r, numBuses, len);
+            groups_[g].addToBuses(l, r, numBuses, len, sends[3] != nullptr ? sends : nullptr);
         done += len;
         launchPending();
     }

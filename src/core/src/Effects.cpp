@@ -640,12 +640,20 @@ void EffectsRack::prepare(double sampleRate, int /*maxBlock: work is done in fix
     reset();
 }
 
+void EffectsRack::silence() noexcept
+{
+    a_.silencing = a_.awake;
+    b_.silencing = b_.awake;
+    chorus_.silencing = chorus_.awake;
+    delay_.silencing = delay_.awake;
+}
+
 void EffectsRack::reset() noexcept
 {
     auto clear = [](auto& slot) {
         slot.unit.reset();
         slot.id = slot.pendingId = -1;
-        slot.awake = false;
+        slot.awake = slot.silencing = false;
         slot.fade = 0.0f;
         slot.quiet = 0;
     };
@@ -727,7 +735,7 @@ bool EffectsRack::run(Slot<Unit>& slot, const float* inL, const float* inR, floa
     }
     // While changing, the input is faded with the output: a line filled from a hard edge would
     // play that edge back one delay later.
-    const bool changing = slot.pendingId != slot.id;
+    const bool changing = slot.pendingId != slot.id || slot.silencing;
     const bool fading = changing || slot.fade < 1.0f;
     float gain[kChunk], rampL[kChunk], rampR[kChunk];
     if (fading) {
@@ -749,6 +757,7 @@ bool EffectsRack::run(Slot<Unit>& slot, const float* inL, const float* inR, floa
         }
         if (changing && slot.fade <= 0.0f) {
             slot.id = slot.pendingId;
+            slot.silencing = false;
             slot.unit.reset();
             slot.unit.set(slot.pending, true);
         }
@@ -757,7 +766,7 @@ bool EffectsRack::run(Slot<Unit>& slot, const float* inL, const float* inR, floa
     // Asleep once input and output have been quiet for longer than anything still in the lines.
     slot.quiet = (fed || heard > kSilent) ? 0 : slot.quiet + static_cast<std::size_t>(n);
     if (slot.quiet > slot.unit.tailWindow()) {
-        slot.awake = false;
+        slot.awake = slot.silencing = false;
         slot.id = slot.pendingId;
         slot.unit.reset();
         slot.unit.set(slot.pending, true);

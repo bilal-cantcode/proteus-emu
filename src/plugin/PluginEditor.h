@@ -97,7 +97,6 @@ private:
     juce::String chosenPresetName;
     /// The processor's publication counts, as of the last tick. Compared instead of copying the
     /// tree 40 times a second; see `timerCallback`.
-    std::uint64_t loadedTreeVersion{ 0 };
     std::uint64_t loadedRomsVersion{ 0 };
     /// The computer keyboard's base octave, moved by Z and X. 4 puts A on middle C. Clamped to
     /// 2..7 so the mapped row always lands inside the keyboard's available range.

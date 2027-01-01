@@ -227,6 +227,9 @@ ProteusEmuProcessor::ProteusEmuProcessor()
                                             "master", "volume"))
         masterVolumeFloorDb = spec->minValue;
 
+    for (std::size_t i = 0; i < params::kNumFxSpecs; ++i)
+        fxParams[i] = raw(scopeParamId(params::Scope::Fx, params::kFxSpecs[i].section, params::kFxSpecs[i].control));
+
     masterGain.setCurrentAndTargetValue(currentMasterGain());
 
     loaderThread = std::thread([this] { loaderThreadMain(); });
@@ -277,6 +280,7 @@ ProteusEmuProcessor::~ProteusEmuProcessor()
     // Joined here, never on the audio thread. By the time the destructor runs the host has stopped
     // calling processBlock, so every bank a voice could point into is safe to release.
     if (loaderThread.joinable()) loaderThread.join();
+    stopLevels();
     reclaimRetiredBanks(true);
 }
 
@@ -362,6 +366,9 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     // The second channel a mono host does not give us. Sized here, on the message thread, and
     // never resized on the audio thread.
     scratchRight.setSize(1, juce::jmax(samplesPerBlock, 512), false, false, true);
+    sendBuffer.setSize(4, scratchRight.getNumSamples(), false, false, true);
+    effects.prepare(sampleRate, scratchRight.getNumSamples());
+    for (auto& l : limiters) l.prepare(sampleRate);
 
     masterGain.reset(sampleRate, kGainRampSeconds);
     masterGain.setCurrentAndTargetValue(currentMasterGain());
@@ -378,6 +385,7 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 void ProteusEmuProcessor::releaseResources()
 {
     engine.allNotesOff();
+    effects.reset();
     for (auto& part : sounding) part.fill(kNotSounding);
     reclaimRetiredBanks(true);
     telemetry.reset();
@@ -401,8 +409,9 @@ float ProteusEmuProcessor::currentMasterGain() const noexcept
     // The engine is the right place and the only place. The top bar's knob is unchanged; it now
     // moves part 1's strip and nothing else, which is what its own label claims.
     if (engineParams.masterVolume == nullptr) return 1.0f;
-    return juce::Decibels::decibelsToGain(
-        engineParams.masterVolume->load(std::memory_order_relaxed), masterVolumeFloorDb);
+    return juce::Decibels::decibelsToGain(kHeadroomDb)
+         * juce::Decibels::decibelsToGain(
+               engineParams.masterVolume->load(std::memory_order_relaxed), masterVolumeFloorDb);
 }
 
 int ProteusEmuProcessor::latchedVoiceLimit() const noexcept
@@ -486,8 +495,8 @@ void ProteusEmuProcessor::latchParameters() noexcept
         ps.velHigh   = static_cast<std::uint8_t>(juce::jlimit(1, 127, readInt(pp.velHigh, 127)));
         ps.outputBus = static_cast<std::uint8_t>(
             juce::jlimit(0, proteus::VoiceEngine::kNumBuses - 1, readInt(pp.output, 0)));
-        ps.fxaSend   = readFloat(pp.sendA, 0.0f);   // inert: no FX bus yet
-        ps.fxbSend   = readFloat(pp.sendB, 0.0f);   // inert: no FX bus yet
+        ps.fxaSend   = readFloat(pp.sendA, proteus::VoiceEngine::kNeutralSendA);
+        ps.fxbSend   = readFloat(pp.sendB, proteus::VoiceEngine::kNeutralSendB);
         engine.setPart(part, ps);
     }
 
@@ -660,6 +669,7 @@ proteus::PlayerEdits ProteusEmuProcessor::readPlayerEdits() const noexcept
 bool ProteusEmuProcessor::anyCordUses(int layer1Based,
                                       std::initializer_list<proteus::ModSource> sources) const noexcept
 {
+    const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
     if (layer1Based < 1 || layer1Based > params::kNumLayers) return false;
     for (const auto& cord : layerParam[static_cast<std::size_t>(layer1Based - 1)].cord) {
         const auto src = static_cast<proteus::ModSource>(std::lround(cord[0]->load(std::memory_order_relaxed)));
@@ -764,6 +774,9 @@ void ProteusEmuProcessor::handleMidiForPart(int part, const std::uint8_t* data,
                     // host-wide panic path (reset(), releaseResources()) still clears everything.
                     engine.allNotesOff(part);
                     sounding[part].fill(kNotSounding);
+                    // The effects are shared, so only the one that asks for SILENCE reaches them. A
+                    // host sends All Notes Off whenever it stops, and a reverb should ring out then.
+                    if ((data[1] & 0x7F) == 120) effects.silence();
                     if ((data[1] & 0x7F) == 121) engine.setPartControllers(part, {});
                     return;
                 default:
@@ -829,22 +842,48 @@ void ProteusEmuProcessor::liftArpPedal(int offset) noexcept
     arpKeysOnPedal.fill(false);
 }
 
-void ProteusEmuProcessor::renderSpan(float* left, float* right, int count) noexcept
+void ProteusEmuProcessor::latchEffects() noexcept
 {
-    if (count <= 0) return;
-    if (right != nullptr) {
-        engine.render(left, right, count);
-        return;
-    }
-    // Mono host: the stereo render goes into the pre-sized scratch channel and is folded down,
-    // sliced to the scratch size so nothing is ever reallocated here.
-    float* scratch = scratchRight.getWritePointer(0);
-    const int capacity = juce::jmax(1, scratchRight.getNumSamples());
+    // ONE PRESET OWNS THE TWO PROCESSORS, as on the hardware, where a multisetup names it. Part 1 here.
+    // Every part decides for itself how much of it is sent to them.
+    if (const auto* fx = engine.effectsOf(0)) effects.setSettings(proteus::effectsSettings(*fx));
+
+    const auto v = [this](std::size_t i) {
+        return fxParams[i] != nullptr ? fxParams[i]->load(std::memory_order_relaxed)
+                                      : params::kFxSpecs[i].defaultValue;
+    };
+    proteus::EffectsAdjust a;      // in the order of `kFxSpecs`
+    a.reverbMix = v(0);  a.reverbTime = v(1);  a.reverbDamping = v(2);   a.reverbPredelay = v(3);
+    a.delayMix  = v(4);  a.delayTime  = v(5);  a.delayFeedback = v(6);   a.delayHfDamp    = v(7);
+    a.chorusMix = v(8);  a.chorusRate = v(9);  a.chorusDepth   = v(10);  a.chorusFeedback = v(11);
+    effects.setAdjust(a);
+}
+
+void ProteusEmuProcessor::renderSpan(float* const* left, float* const* right, int buses, int count) noexcept
+{
+    // Sliced to what `prepareToPlay` allocated, so a host that sends a longer block than it promised
+    // costs another turn of this loop and not an allocation.
+    const int capacity = sendBuffer.getNumSamples();
+    if (capacity <= 0) return;
     for (int offset = 0; offset < count;) {
         const int len = juce::jmin(capacity, count - offset);
-        engine.render(left + offset, scratch, len);
-        for (int n = 0; n < len; ++n)
-            left[offset + n] = 0.5f * (left[offset + n] + scratch[n]);
+        float* const sends[4] = { sendBuffer.getWritePointer(0), sendBuffer.getWritePointer(1),
+                                  sendBuffer.getWritePointer(2), sendBuffer.getWritePointer(3) };
+        engine.setSendBuffers(sends);
+
+        float* l[proteus::VoiceEngine::kNumBuses]{};
+        float* r[proteus::VoiceEngine::kNumBuses]{};
+        const bool mono = right[0] == nullptr;      // a mono host: render in stereo and fold down
+        for (int b = 0; b < buses; ++b) {
+            l[b] = left[b] + offset;
+            r[b] = mono ? scratchRight.getWritePointer(0) : right[b] + offset;
+        }
+        if (buses >= 2) engine.renderBuses(l, r, buses, len);
+        else            engine.render(l[0], r[0], len);
+        if (!effectsOff.load(std::memory_order_relaxed))
+            effects.process(l[0], r[0], sends[0], sends[1], sends[2], sends[3], l[0], r[0], len);
+        if (mono)
+            for (int n = 0; n < len; ++n) l[0][n] = 0.5f * (l[0][n] + r[0][n]);
         offset += len;
     }
 }
@@ -932,19 +971,17 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     // clear the span they write, so there is no separate clear of what they cover.
     auto renderChunkAt = [&](int offset, int count) {
         if (count <= 0) return;
-        if (multiBus) {
-            float* l[proteus::VoiceEngine::kNumBuses];
-            float* r[proteus::VoiceEngine::kNumBuses];
+        float* l[proteus::VoiceEngine::kNumBuses]{ left + offset };
+        float* r[proteus::VoiceEngine::kNumBuses]{ right != nullptr ? right + offset : nullptr };
+        if (multiBus)
             for (int b = 0; b < liveBuses; ++b) { l[b] = busL[b] + offset; r[b] = busR[b] + offset; }
-            engine.renderBuses(l, r, liveBuses, count);
-        } else {
-            renderSpan(left + offset, right != nullptr ? right + offset : nullptr, count);
-        }
+        renderSpan(l, r, multiBus ? liveBuses : 1, count);
     };
 
     // The arp rewrites `midi` in place when it is on: the player's keys go in, the pattern's
     // notes come out. Everything below is unchanged and does not know the arp exists.
     runArp(midi, numSamples);
+    latchEffects();
 
     int cursor = 0;
     for (const juce::MidiMessageMetadata metadata : midi) {
@@ -969,6 +1006,11 @@ void ProteusEmuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     // Master volume, ramped across the block.
     masterGain.setTargetValue(currentMasterGain());
     masterGain.applyGain(buffer, numSamples);
+    if (multiBus)
+        for (int b = 0; b < liveBuses; ++b)
+            limiters[static_cast<std::size_t>(b)].process(busL[b], busR[b], numSamples);
+    else
+        limiters[0].process(left, right, numSamples);
 
     // MIDI is left as it arrived: this plugin declares a MIDI output and the arpeggiator will add
     // its notes to this same buffer when it produces any. Clearing it instead would eat the
@@ -1011,7 +1053,11 @@ double ProteusEmuProcessor::getTailLengthSeconds() const
                              : 0.251969f;
     // The release time plus a margin, floored at the 0.25 s the previous wiring reported. A host
     // that trusts a shorter figure would cut the tail of a long release off.
-    return juce::jmax(0.25, static_cast<double>(proteus::envTimeFromRate01(rate01)) + 0.05);
+    // AND THE EFFECT ON TOP. Which preset part 1 is on can change at any time and a host asks once, so
+    // this is the longest the preset's own kind of reverb rings at the time the knob is set to.
+    const float time = fxParams[1] != nullptr ? fxParams[1]->load(std::memory_order_relaxed) : 2.2f;
+    return juce::jmax(0.25, static_cast<double>(proteus::envTimeFromRate01(rate01)) + 0.05)
+         + juce::jlimit(0.0, 30.0, static_cast<double>(time) * 2.0);
 }
 
 juce::AudioProcessorEditor* ProteusEmuProcessor::createEditor()
@@ -1165,8 +1211,12 @@ void ProteusEmuProcessor::scanRoms(const juce::File& banksFolder)
         const juce::File parent = f.getParentDirectory();
         const juce::String name = (parent != root && parent.isDirectory())
                                       ? parent.getFileName() : f.getFileNameWithoutExtension();
-        roms.push_back(proteus::RomEntry{ name.toStdString(),
-                                          f.getFullPathName().toStdString() });
+        // ITS PRESETS TOO, without loading it: about 3 ms a ROM. This is what lets the picker open any
+        // of them at a click instead of after a load.
+        auto presets = std::make_shared<proteus::PresetTree>();
+        if (!proteus::readPresetTree(f.getFullPathName().toStdString(), *presets)) presets.reset();
+        roms.push_back(proteus::RomEntry{ name.toStdString(), f.getFullPathName().toStdString(),
+                                          std::move(presets) });
     }
     std::sort(roms.begin(), roms.end(),
               [](const proteus::RomEntry& a, const proteus::RomEntry& b) {
@@ -1174,6 +1224,12 @@ void ProteusEmuProcessor::scanRoms(const juce::File& banksFolder)
               });
 
     const juce::ScopedLock sl(pathLock);
+    const bool same = std::equal(roms.begin(), roms.end(), uiRoms.begin(), uiRoms.end(),
+                                 [](const proteus::RomEntry& a, const proteus::RomEntry& b) {
+                                     return a.path == b.path && (a.tree == nullptr) == (b.tree == nullptr)
+                                         && (a.tree == nullptr || a.tree->presetCount() == b.tree->presetCount());
+                                 });
+    if (same) return;      // the picker keeps its list, and everything the player has open in it
     uiRoms = std::move(roms);
     romsVersion.fetch_add(1, std::memory_order_release);
 }
@@ -1190,13 +1246,32 @@ juce::String ProteusEmuProcessor::getLoadedRomPath() const
     return loadedRomPath;
 }
 
-void ProteusEmuProcessor::chooseRom(const juce::String& exbPath)
+juce::String ProteusEmuProcessor::getLoadingRomPath() const
+{
+    const juce::ScopedLock sl(pathLock);
+    return loadingRomPath;
+}
+
+void ProteusEmuProcessor::chooseRom(const juce::String& exbPath, int presetIndex)
 {
     const juce::File f{ exbPath };
     if (!f.existsAsFile()) return;
-    // Preset 0 of the new ROM: nothing else would be meaningful, since preset indices do not
-    // carry across ROMs.
-    requestBankLoad(f, 0);
+    requestBankLoad(f, presetIndex);
+}
+
+bool ProteusEmuProcessor::choosePreset(const juce::String& exbPath, int part, int presetIndex)
+{
+    bool here = false;
+    {
+        // With a load under way the click is about what comes after it, whichever ROM it names.
+        const std::lock_guard<std::mutex> loader(loaderMutex);
+        const juce::ScopedLock sl(pathLock);
+        here = !requestPending && !loaderBusy
+            && (exbPath.isEmpty() || exbPath == loadedRomPath);
+    }
+    if (here) return setPartPreset(part, presetIndex);
+    chooseRom(exbPath, presetIndex);
+    return false;
 }
 
 proteus::PresetTree ProteusEmuProcessor::getPresetTree() const
@@ -1308,6 +1383,7 @@ void ProteusEmuProcessor::loaderThreadMain()
             path           = requestedPath;
             preset         = requestedPreset;
             requestPending = false;
+            loaderBusy     = true;
         }
 
         reclaimRetiredBanks(false);
@@ -1316,6 +1392,23 @@ void ProteusEmuProcessor::loaderThreadMain()
             const juce::ScopedLock sl(pathLock);
             bankMessage = text;
         };
+        const auto setLoading = [this](const juce::String& romPath) {
+            const juce::ScopedLock sl(pathLock);
+            if (loadingRomPath == romPath) return;
+            loadingRomPath = romPath;
+            romsVersion.fetch_add(1, std::memory_order_release);
+        };
+        // However this request ends, the picker stops saying "loading".
+        struct Done {
+            const decltype(setLoading)& set;
+            ProteusEmuProcessor&        owner;
+            ~Done()
+            {
+                set({});
+                const std::lock_guard<std::mutex> lock(owner.loaderMutex);
+                owner.loaderBusy = false;
+            }
+        } done{ setLoading, *this };
 
         if (path.empty()) { say({}); continue; }
 
@@ -1325,94 +1418,121 @@ void ProteusEmuProcessor::loaderThreadMain()
             say("No .exb bank found in " + given.getFileName());
             continue;
         }
+        const juce::String exbPath = exb.getFullPathName();
+        setLoading(exbPath);
 
-        auto bank = std::make_unique<proteus::Bank>();
-        std::string error;
-        if (!bank->load(exb.getFullPathName().toStdString(), error)) {
-            // docs/11 section 1: a bank that fails validation is rejected, with a message, and
-            // whatever was live stays live. Nothing is half-built.
-            say(exb.getFileName() + ": " + juce::String(error));
-            continue;
+        // THE LIST FIRST. Every ROM's presets, so the picker is complete before anything is loaded.
+        juce::File folder;
+        { const juce::ScopedLock sl(pathLock); folder = banksRoot; }
+        if (folder == juce::File{} || !exb.isAChildOf(folder)) {
+            // Started from a .exb with no folder set: walk up to whatever holds `exb/`.
+            juce::File up = exb.getParentDirectory();
+            for (int i = 0; i < 4 && up.exists(); ++i) {
+                if (up.getChildFile("exb").isDirectory() || up.getFileName() == "exb") {
+                    folder = up.getFileName() == "exb" ? up.getParentDirectory() : up;
+                    const juce::ScopedLock sl(pathLock);
+                    if (banksRoot == juce::File{}) banksRoot = folder;
+                    break;
+                }
+                up = up.getParentDirectory();
+            }
+        }
+        // Once per folder, and again when the player picks a folder: the walk passes every sample file
+        // under it and takes a third of a second, which no click on a preset should have to wait for.
+        if (folder != juce::File{} && (given.isDirectory() || folder != romsFolder)) {
+            scanRoms(folder);
+            romsFolder = folder;
         }
 
-        // LEVEL MATCHING, the measured pass. `Bank::load` has already given every preset a trim
-        // from its own structure; this replaces those with trims measured by playing each preset,
-        // which is what brings the library's mean peak from a sixth of full scale up to 0.80 with
-        // nothing over 1.0 (see proteus/PresetLevels.h). Here and not inside `Bank::load` because
-        // it is synthesis, not parsing, and because the caller should be able to see what it
-        // costs: about 1.4 s on the largest ROM in the corpus, on this loader thread, against
-        // 100 ms to parse the bank. Nothing is playing from this bank yet.
-        // Calibrated FOR the stock filter and volume-envelope pages, which is where a preset is
-        // heard the moment it is selected. The envelope matters because 99 layers of the corpus
-        // fall back on it, and the plugin's own default is built from the volume-envelope page and
-        // is not the engine's built-in shape -- the literals below are the same parameter defaults
-        // `latchParameters` reads as its fallbacks a few hundred lines up.
-        proteus::CalibrationState calibration{};
-        calibration.defaultEnvelope = proteus::EnvShape::ahdsr(
-            proteus::envTimeFromRate01(0.0f),
-            proteus::envTimeFromRate01(0.0f),
-            proteus::envTimeFromRate01(0.503937f),
-            127.0f / 127.0f,
-            proteus::envTimeFromRate01(0.251969f));
-        proteus::calibrateBankLevels(*bank, calibration);
+        // A NEWER CLICK WINS. Checked wherever a load can still be dropped for nothing.
+        const auto superseded = [this] {
+            const std::lock_guard<std::mutex> lock(loaderMutex);
+            return requestPending || loaderQuit;
+        };
 
-        const auto presetCount = static_cast<int>(bank->presets().size());
+        const auto stamp = static_cast<std::uint64_t>(exb.getSize()) * 1000003u
+                         + static_cast<std::uint64_t>(exb.getLastModificationTime().toMilliseconds());
+        // The ROM that is already loaded, asked for again: only the preset changes.
+        const bool reuse = liveBank != nullptr && stamp == liveBankStamp
+                        && juce::String::fromUTF8(liveBank->path().c_str()) == exbPath;
+
+        std::unique_ptr<proteus::Bank> bank;
+        if (!reuse) {
+            say("Loading " + exb.getFileNameWithoutExtension() + "...");
+
+            // The presets' own settings, from the dumps beside the banks. Once per folder: about a
+            // second the first time a computer reads them, a sixth of one after that.
+            const juce::File syx = folder.getChildFile("syx");
+            if (folder != juce::File{} && dumpsFolder != syx.getFullPathName()) {
+                dumps = proteus::DumpLibrary{};
+                if (syx.isDirectory()) dumps.scan(syx.getFullPathName().toStdString());
+                dumpsFolder = syx.getFullPathName();
+            }
+            if (superseded()) continue;
+
+            bank = std::make_unique<proteus::Bank>();
+            std::string error;
+            if (!bank->load(exbPath.toStdString(), error, &dumps)) {
+                // docs/11 section 1: a bank that fails validation is rejected, with a message, and
+                // whatever was live stays live. Nothing is half-built.
+                say(exb.getFileName() + ": " + juce::String(error));
+                continue;
+            }
+            if (superseded()) continue;
+        }
+
+        const auto& incoming   = reuse ? *liveBank : *bank;
+        const auto presetCount = static_cast<int>(incoming.presets().size());
         if (presetCount == 0) {
             say(exb.getFileName() + ": no presets");
             continue;
         }
         const int index = (preset >= 0 && preset < presetCount) ? preset : 0;
 
-        auto* published = bank.get();
-        if (liveBank != nullptr) {
-            // Voices started from the outgoing bank are still holding pointers into it, so it is
-            // retired rather than freed. The audio thread is never blocked for this and never
-            // frees anything.
-            const std::lock_guard<std::mutex> lock(retiredMutex);
-            // 0, not a block stamp: eligibility is decided in `reclaimRetiredBanks` once no part
-            // names this bank any more, which is a condition that does not hold yet -- the new
-            // preset is published a few lines below.
-            retiredBanks.emplace_back(std::move(liveBank), std::uint64_t{ 0 });
+        // LEVELS. `Bank::load` gives every preset a trim from its own structure. Here the ones measured on
+        // an earlier day are put back, and the preset about to be heard is measured if it is not among
+        // them; `startLevels` below does the rest while the player plays.
+        if (!reuse) {
+            stopLevels();
+            // What was read from the dumps is part of what was measured.
+            std::uint64_t content = static_cast<std::uint64_t>(exb.getSize());
+            for (const auto& p : bank->presets())
+                for (const char c : p.dumpRom + (p.fromDump ? '1' : '0'))
+                    content = (content ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+            levelKey = proteus::calibrationKey(content, exb.getLastModificationTime().toMilliseconds(), levelState());
+            juce::MemoryBlock saved;
+            if (levelFile(levelKey).loadFileAsData(saved))
+                proteus::restoreLevels(*bank, levelKey, static_cast<const std::uint8_t*>(saved.getData()), saved.getSize());
         }
-        liveBank = std::move(bank);
+        proteus::calibratePreset(reuse ? *liveBank : *bank, static_cast<std::size_t>(index), levelState());
+        // A restored session opens on its parts' own presets and not on this one.
+        for (const auto& wanted : pendingPartPreset)
+            if (const int w = wanted.load(std::memory_order_acquire); w >= 0 && w < presetCount)
+                proteus::calibratePreset(reuse ? *liveBank : *bank, static_cast<std::size_t>(w), levelState());
 
-        // The picker's view of this bank, built here on the loader thread because grouping a
-        // thousand presets is file-load work, not paint work.
-        {
+        const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
+        if (!reuse) {
+            if (liveBank != nullptr) {
+                // Voices started from the outgoing bank are still holding pointers into it, so it is
+                // retired rather than freed. The audio thread is never blocked for this and never
+                // frees anything.
+                const std::lock_guard<std::mutex> lock(retiredMutex);
+                // 0, not a block stamp: eligibility is decided in `reclaimRetiredBanks` once no part
+                // names this bank any more, which is a condition that does not hold yet -- the new
+                // preset is published a few lines below.
+                retiredBanks.emplace_back(std::move(liveBank), std::uint64_t{ 0 });
+            }
+            liveBank      = std::move(bank);
+            liveBankStamp = stamp;
+
             proteus::PresetTree tree = proteus::buildPresetTree(*liveBank);
-            const juce::String livePath = juce::String::fromUTF8(liveBank->path().c_str());
             const juce::ScopedLock sl(pathLock);
             uiTree = std::move(tree);
             treeVersion.fetch_add(1, std::memory_order_release);
-            loadedRomPath = livePath;
-            // Which ROM is loaded is part of what the ROM list draws, so the list's version has
-            // to move with it or the picker keeps bolding the previous one.
+            loadedRomPath = exbPath;
             romsVersion.fetch_add(1, std::memory_order_release);
         }
-
-        // And the ROMs beside it, so the picker can offer the other sixteen. Cheap: a directory
-        // walk, on the loader thread, once per load.
-        {
-            juce::File folder;
-            { const juce::ScopedLock sl(pathLock); folder = banksRoot; }
-            if (folder == juce::File{}) {
-                // Started from a .exb with no folder set: walk up to whatever holds `exb/`.
-                juce::File up = juce::File{ juce::String::fromUTF8(liveBank->path().c_str()) }
-                                    .getParentDirectory();
-                for (int i = 0; i < 4 && up.exists(); ++i) {
-                    if (up.getChildFile("exb").isDirectory() || up.getFileName() == "exb") {
-                        folder = up.getFileName() == "exb" ? up.getParentDirectory() : up;
-                        break;
-                    }
-                    up = up.getParentDirectory();
-                }
-                if (folder != juce::File{}) {
-                    const juce::ScopedLock sl(pathLock);
-                    banksRoot = folder;
-                }
-            }
-            if (folder != juce::File{}) scanRoms(folder);
-        }
+        auto* published = liveBank.get();
 
         // Release store inside the engine: the audio thread sees a fully-built bank or no bank.
         // Voices already sounding keep playing from the retired bank and finish normally, which is
@@ -1463,7 +1583,62 @@ void ProteusEmuProcessor::loaderThreadMain()
             text += ", " + juce::String(static_cast<int>(published->diagnostics().size()))
                   + " diagnostics";
         say(text);
+        if (!reuse) startLevels();
     }
+}
+
+proteus::CalibrationState ProteusEmuProcessor::levelState()
+{
+    // Measured FOR the stock filter and volume-envelope pages, which is where a preset is heard the
+    // moment it is selected. The envelope matters because 99 layers of the corpus fall back on it, and
+    // the plugin's own default is built from the volume-envelope page and is not the engine's built-in
+    // shape -- the literals are the same parameter defaults `latchParameters` reads as its fallbacks.
+    proteus::CalibrationState state{};
+    state.defaultEnvelope = proteus::EnvShape::ahdsr(
+        proteus::envTimeFromRate01(0.0f), proteus::envTimeFromRate01(0.0f),
+        proteus::envTimeFromRate01(0.503937f), 127.0f / 127.0f,
+        proteus::envTimeFromRate01(0.251969f));
+    return state;
+}
+
+juce::File ProteusEmuProcessor::levelFile(std::uint64_t key)
+{
+    juce::File dir;
+    if (const char* env = std::getenv("PROTEUS_CACHE"); env != nullptr && *env != '\0')
+        dir = juce::File{ juce::String::fromUTF8(env) };
+    else {
+        dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
+       #if JUCE_MAC
+        dir = dir.getChildFile("Application Support");
+       #endif
+        dir = dir.getChildFile("Proteus Emu").getChildFile("levels");
+    }
+    return dir.getChildFile(juce::String::toHexString(static_cast<juce::int64>(key)) + ".lvl");
+}
+
+void ProteusEmuProcessor::startLevels()
+{
+    levelsStop.store(false, std::memory_order_release);
+    levelsSettled.store(false, std::memory_order_release);
+    levelThread = std::thread([this, bank = liveBank.get(), key = levelKey] {
+        // Two threads and no more, so the audio thread keeps its core.
+        const auto before = proteus::saveLevels(*bank, key);
+        const bool all    = proteus::calibrateBankLevels(*bank, levelState(), { &levelsStop, 2 });
+        const auto bytes  = proteus::saveLevels(*bank, key);
+        if (bytes != before || !levelFile(key).existsAsFile()) {
+            // A file that cannot be written costs the next load a little time and nothing else.
+            const juce::File f = levelFile(key);
+            if (f.getParentDirectory().createDirectory().wasOk())
+                f.replaceWithData(bytes.data(), bytes.size());
+        }
+        if (all) levelsSettled.store(true, std::memory_order_release);
+    });
+}
+
+void ProteusEmuProcessor::stopLevels()
+{
+    levelsStop.store(true, std::memory_order_release);
+    if (levelThread.joinable()) levelThread.join();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1699,10 +1874,13 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
 
 bool ProteusEmuProcessor::publishPartPreset(int part, int presetIndex)
 {
+    const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
     if (part < 0 || part >= proteus::VoiceEngine::kNumParts) return false;
     if (liveBank == nullptr) return false;
     const auto count = static_cast<int>(liveBank->presets().size());
     if (presetIndex < 0 || presetIndex >= count) return false;
+    // Measured already, nearly always. If not, now, so that it is never first heard at the wrong level.
+    proteus::calibratePreset(*liveBank, static_cast<std::size_t>(presetIndex), levelState());
 
     if (!engine.publishPreset(part, liveBank.get(), static_cast<std::uint16_t>(presetIndex)))
         return false;
@@ -1712,6 +1890,7 @@ bool ProteusEmuProcessor::publishPartPreset(int part, int presetIndex)
 
 bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
 {
+    const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
     // Before the publish, so no note of the new preset is played with the old one's edits.
     std::optional<EditPublish> publishing;
     if (part == 0 && liveBank != nullptr && presetIndex >= 0
@@ -1733,6 +1912,7 @@ bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
 
 void ProteusEmuProcessor::applyPendingPartPresets()
 {
+    const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
     // Nothing to apply them against yet. Left parked rather than consumed, because the load that
     // is still in flight will call this again the moment it has published -- consuming them here
     // would silently drop the restored session.
@@ -1775,6 +1955,7 @@ void ProteusEmuProcessor::applyPendingPartPresets()
 // `reapplyStockArp()` is the stopgap -- it is 'P' applied on demand.
 void ProteusEmuProcessor::applyPresetArp(int presetIndex)
 {
+    const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
     stockArp = StockArp{};
 
     // A PATCH'S CLAIM ON THE ARP LASTS EXACTLY AS LONG AS THE PATCH. Dropped here, before the new
@@ -2014,6 +2195,7 @@ void ProteusEmuProcessor::forEachLayerControl(int presetIndex, Fn&& fn)
 
 void ProteusEmuProcessor::publishEditBaseline(int presetIndex)
 {
+    const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
     const EditPublish publishing{ *this };
     editsValid.store(false, std::memory_order_release);
     if (liveBank == nullptr || presetIndex < 0
@@ -2040,6 +2222,7 @@ void moveTo(juce::RangedAudioParameter& p, float value)
 
 void ProteusEmuProcessor::publishPresetToParameters(int presetIndex)
 {
+    const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
     if (liveBank == nullptr || presetIndex < 0
         || presetIndex >= static_cast<int>(liveBank->presets().size())) return;
 
@@ -2056,6 +2239,7 @@ void ProteusEmuProcessor::publishPresetToParameters(int presetIndex)
 
 void ProteusEmuProcessor::adoptRestoredKnobs()
 {
+    const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
     const int preset = partPreset[0];
     const EditPublish publishing{ *this };
     if (!legacyKnobs.load(std::memory_order_acquire) || layerOf(preset, 1) == nullptr) {
@@ -2183,6 +2367,8 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
     // The same tempo for everything a preset times in note values. With no host tempo the internal one.
     engine.setTempo(transport.valid && transport.bpm > 1.0
                         ? transport.bpm : static_cast<double>(f(arpParams.tempo, 120.0f)));
+    effects.setTempo(transport.valid && transport.bpm > 1.0
+                         ? transport.bpm : static_cast<double>(f(arpParams.tempo, 120.0f)));
     if (rolling) engine.setSongPosition(transport.ppqPosition);
 
     // THE PAGE'S OWN SETTINGS. These eleven parameters were bound in the editor and read by

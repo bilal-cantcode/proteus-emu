@@ -775,8 +775,23 @@ PerformanceStrip::PerformanceStrip(juce::AudioProcessorValueTreeState& s)
     buildEnvPage(1, "Amp Env", "ampenv", false);
     buildEnvPage(2, "Filter Env", "filtenv", true);
 
+    // ---- page 3: the effects ----------------------------------------------------------------
+    // Every preset brings its own reverb and chorus. REVERB and TIME scale what it brought; the delay
+    // and the chorus here are the player's own, added on top, and start at nothing.
+    pages[3].name = "Effects";
+    struct Effect { const char* section; const char* control; const char* caption; };
+    static constexpr Effect kEffects[] = {
+        { "reverb", "mix", "Reverb" },  { "reverb", "time", "Rev Time" },    { "delay", "mix", "Delay" },
+        { "delay", "time", "Dly Time" }, { "delay", "feedback", "Feedback" }, { "chorus", "mix", "Chorus" },
+    };
+    for (const auto& e : kEffects) {
+        auto k = std::make_unique<ParamKnob>(state, scopeParamId(p::Scope::Fx, e.section, e.control), e.caption);
+        addChildComponent(*k);
+        pages[3].knobs.push_back(std::move(k));
+    }
+
     // ---- the tabs ----------------------------------------------------------------------------
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < static_cast<int>(pages.size()); ++i) {
         auto b = std::make_unique<juce::TextButton>(pages[static_cast<std::size_t>(i)].name);
         b->setClickingTogglesState(false);
         b->setConnectedEdges(juce::Button::ConnectedOnLeft | juce::Button::ConnectedOnRight);
@@ -791,7 +806,7 @@ void PerformanceStrip::setEnvelopePagesEnabled(bool enabled)
 {
     if (enabled == envelopesEnabled) return;
     envelopesEnabled = enabled;
-    for (std::size_t i = 1; i < pages.size(); ++i)
+    for (const std::size_t i : { std::size_t{ 1 }, std::size_t{ 2 } })
         for (auto& k : pages[i].knobs) k->setEnabled(enabled);
     repaint();
 }
@@ -826,7 +841,7 @@ void PerformanceStrip::setUiScale(float s)
 
 int PerformanceStrip::tabStripWidth() const
 {
-    return juce::jmax(34, juce::roundToInt(56.0f * uiScale)) * 3;
+    return juce::jmax(34, juce::roundToInt(56.0f * uiScale)) * static_cast<int>(tabs.size());
 }
 
 void PerformanceStrip::layOutPage(Page& page, juce::Rectangle<int> area)
@@ -855,9 +870,9 @@ void PerformanceStrip::resized()
 {
     // The tabs ride in the heading row, right-aligned, so the knobs keep the whole content area.
     auto heading = getLocalBounds().removeFromTop(headingHeight());
-    const int tabW = tabStripWidth() / 3;
+    const int tabW = tabStripWidth() / static_cast<int>(tabs.size());
     const int tabH = juce::jmax(12, heading.getHeight() - 2);
-    int x = heading.getRight() - juce::roundToInt(4.0f * uiScale) - tabW * 3;
+    int x = heading.getRight() - juce::roundToInt(4.0f * uiScale) - tabStripWidth();
     for (auto& b : tabs) {
         if (b != nullptr) {
             b->setBounds(x, heading.getY() + (heading.getHeight() - tabH) / 2, tabW, tabH);
@@ -878,6 +893,7 @@ void PerformanceStrip::paint(juce::Graphics& g)
     // occupy, so it has to stop where they start or it reads as a clipped word.
     const juce::String hint =
         activePage == 0 ? "incoming CC" + kDot + "route in Patch Cords as RT Knob N"
+        : activePage == 3 ? juce::String("added to each preset's own effects")
         : envelopesEnabled ? "every layer of part 1's preset" + kDot + "centre is as stored"
                            : juce::String("these edit PART 1 only");
     g.setColour(t::textDim.withAlpha(0.7f));

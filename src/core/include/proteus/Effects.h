@@ -158,6 +158,8 @@ public:
     /// A HARD CUT: drops every tail in one sample, which clicks if anything is sounding. For a
     /// host reset (transport, sample rate, offline render) only; never for a preset change.
     void reset() noexcept;
+    /// For All Sound Off: every tail fades out over `kFadeSeconds` and is gone, without a click.
+    void silence() noexcept;
 
     /// A changed algorithm fades out, clears and fades in; other changes are smoothed. Settings
     /// equal to the current ones return at once, so it may be called on every block.
@@ -193,6 +195,7 @@ private:
         float fade{0.0f};
         std::size_t quiet{0};
         bool awake{false};
+        bool silencing{false};
     };
 
     template <class Unit> void change(Slot<Unit>& slot, int id, const typename Unit::Params& p) noexcept;

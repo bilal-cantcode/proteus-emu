@@ -104,7 +104,7 @@ bool calibrateBankLevels(Bank& bank, CalibrationState state = {}, CalibrationRun
 
 /// RAISE THIS whenever a change to the engine, the filters or the calibration can move a level.
 /// Saved levels from another version are refused, and the bank is measured afresh.
-inline constexpr std::uint32_t kCalibrationVersion = 1;
+inline constexpr std::uint32_t kCalibrationVersion = 2;
 
 /// Identifies what a set of saved levels belongs to: this file, as it was, under this version and
 /// this calibration state. Times in any unit, as long as it is always the same one.

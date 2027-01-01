@@ -69,6 +69,8 @@ void checkPresetArp(Report&, const Options&);
 void checkMacros(Report&, const Options&);
 void checkArpEnableFollowsPreset(Report&, const Options&);
 void checkRomPicker(Report&, const Options&);
+/// Every ROM opened and played from by real mouse presses, against the clock.
+void checkRomSpeed(Report&, const Options&);
 /// Do the editor's knobs follow the selected patch?
 void checkPresetParameters(Report&, const Options&);
 /// Every preset in every ROM, played: silent, clipping, non-finite or stuck.
@@ -127,6 +129,8 @@ void checkSustain(Report&, const Options&);
 
 /// Glide through the processor, turned on by a cord in the matrix.
 void checkGlide(Report&, const Options&);
+/// Effects reach the output and can be turned off; big chords stay under full scale.
+void checkEffects(Report&, const Options&);
 
 /// A hash of what every sampled preset sounds like with nothing touched, for comparing two builds.
 void checkFingerprint(Report&, const Options&);

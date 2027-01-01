@@ -1031,7 +1031,27 @@ void VoiceGroup<Lanes>::renderChunk(int len) noexcept {
 }
 
 template <int Lanes>
-void VoiceGroup<Lanes>::addToBus(float* left, float* right, int numSamples) noexcept {
+void VoiceGroup<Lanes>::addToSends(float* const* sends, int at, int len, int numBuses) noexcept {
+    for (int l = 0; l < Lanes; ++l) {
+        if (!active_[l] || laneSends_[l] == nullptr) continue;
+        if (laneBus_[l] != 0 && laneBus_[l] < numBuses) continue;      // out on a Sub: not effected
+        for (int i = 0; i < 2; ++i) {
+            const float level = laneSends_[l][i];
+            if (!(level > 0.0f)) continue;
+            const float gl = level * gainL_[l], gr = level * gainR_[l];
+            float* const outL = sends[2 * i] + at;
+            float* const outR = sends[2 * i + 1] + at;
+            for (int n = 0; n < len; ++n) {
+                outL[n] += srcL_[l][n] * envBuf_[l][n] * gl;
+                outR[n] += srcR_[l][n] * envBuf_[l][n] * gr;
+            }
+        }
+    }
+}
+
+template <int Lanes>
+void VoiceGroup<Lanes>::addToBus(float* left, float* right, int numSamples,
+                                 float* const* sends) noexcept {
     if (!anyActive()) return;
 
     // FTZ/DAZ for the whole render, restored on scope exit. ZPlaneVoiceFilter sets it
@@ -1058,6 +1078,7 @@ void VoiceGroup<Lanes>::addToBus(float* left, float* right, int numSamples) noex
             left[done + n]  += scrubDenormal(sumL);
             right[done + n] += scrubDenormal(sumR);
         }
+        if (sends != nullptr) addToSends(sends, done, len, 1);
 
         done += len;
 
@@ -1068,7 +1089,7 @@ void VoiceGroup<Lanes>::addToBus(float* left, float* right, int numSamples) noex
 
 template <int Lanes>
 void VoiceGroup<Lanes>::addToBuses(float* const* busL, float* const* busR, int numBuses,
-                                   int numSamples) noexcept {
+                                   int numSamples, float* const* sends) noexcept {
     if (!anyActive() || numBuses <= 0) return;
 
     // Every ACTIVE lane on one bus is the ordinary case: a single-part session, a
@@ -1083,7 +1104,7 @@ void VoiceGroup<Lanes>::addToBuses(float* const* busL, float* const* busR, int n
         else if (uniform != b) { uniform = -1; break; }
     }
     if (uniform >= 0) {
-        addToBus(busL[uniform], busR[uniform], numSamples);
+        addToBus(busL[uniform], busR[uniform], numSamples, uniform == 0 ? sends : nullptr);
         return;
     }
 
@@ -1108,6 +1129,7 @@ void VoiceGroup<Lanes>::addToBuses(float* const* busL, float* const* busR, int n
                 busR[b][done + n] += scrubDenormal(sumR[b]);
             }
         }
+        if (sends != nullptr) addToSends(sends, done, len, numBuses);
 
         done += len;
 

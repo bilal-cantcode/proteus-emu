@@ -31,6 +31,10 @@
 #include "proteus/PresetArp.h"
 #include "proteus/Bank.h"
 #include "proteus/PresetTree.h"
+#include "proteus/DumpPreset.h"
+#include "proteus/Effects.h"
+#include "proteus/OutputLimiter.h"
+#include "proteus/PresetLevels.h"
 #include "proteus/Envelope.h"
 #include "proteus/ParameterIds.h"
 #include "proteus/VoiceEngine.h"
@@ -86,6 +90,7 @@ public:
     /// The patch a part is on, by name. For the host rig. Message thread.
     [[nodiscard]] std::string partPresetNameForTest(int part) const
     {
+        const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
         const int i = partPresetIndex(part);
         return liveBank != nullptr && i >= 0 ? liveBank->presets()[static_cast<std::size_t>(i)].name
                                              : std::string{};
@@ -158,8 +163,19 @@ public:
     [[nodiscard]] std::uint64_t getRomsVersion() const noexcept
     { return romsVersion.load(std::memory_order_acquire); }
     [[nodiscard]] juce::String getLoadedRomPath() const;
-    /// Loads one of them. Message thread; returns immediately, the loader does the work.
-    void chooseRom(const juce::String& exbPath);
+    /// The ROM being loaded right now, or empty.
+    [[nodiscard]] juce::String getLoadingRomPath() const;
+    /// Loads one of them, on this preset. Message thread; returns immediately, the loader does the
+    /// work. Asking again while it loads changes which preset it will open on and starts nothing twice;
+    /// asking for another ROM abandons the one in progress.
+    void chooseRom(const juce::String& exbPath, int presetIndex = 0);
+    /// What a click on a preset in the picker means: the part goes to it at once if its ROM is the loaded
+    /// one, and otherwise the ROM is loaded on that preset. True when it has already happened.
+    bool choosePreset(const juce::String& exbPath, int part, int presetIndex);
+    /// Leaves both effects processors out. For the host rig, where a check is about when notes stop.
+    void setEffectsOffForTest(bool off) noexcept { effectsOff.store(off, std::memory_order_relaxed); }
+    /// False while presets are still being measured for loudness in the background. For the host rig.
+    [[nodiscard]] bool levelsSettledForTest() const noexcept { return levelsSettled.load(std::memory_order_acquire); }
 
     /// Editor-local view state that must survive the editor being closed and reopened: the
     /// selected page, layer, step and browser facets. Not parameters — automating "which tab is
@@ -178,6 +194,19 @@ private:
     /// thread, and never resized on the audio thread: if a host hands us a longer block than it
     /// promised, renderSpan slices instead of reallocating.
     juce::AudioBuffer<float> scratchRight;
+
+    /// The two effects processors, set up from part 1's preset, and what the twelve fx_ parameters add.
+    proteus::EffectsRack     effects;
+    juce::AudioBuffer<float> sendBuffer;                       ///< A's stereo pair, then B's
+    std::array<std::atomic<float>*, params::kNumFxSpecs> fxParams{};
+    void latchEffects() noexcept;
+    std::atomic<bool> effectsOff{ false };
+    /// One per stereo output, after the master volume.
+    std::array<proteus::OutputLimiter, proteus::VoiceEngine::kNumBuses> limiters;
+    /// ROOM FOR A CHORD. Presets are levelled so one note peaks just under full scale, so six notes peak
+    /// at twice it or more. This is how far under full scale the instrument sits with the master volume
+    /// at 0 dB, so the limiter stays a safety net and not part of the sound.
+    static constexpr float kHeadroomDb = -9.0f;
 
     /// Master volume as a linear gain, ramped. A hard jump on a 64-voice pad is a click, and
     /// docs/11 ranks clicks with dropouts.
@@ -352,7 +381,28 @@ private:
     /// Frees retired banks the audio thread can no longer be inside. Loader/message threads only.
     void reclaimRetiredBanks(bool force);
 
-    std::unique_ptr<proteus::Bank> liveBank;              ///< loader thread only
+    /// The loaded bank. The loader replaces it; the message thread reads it to change a part's preset.
+    /// Both hold `bankMutex` while they do. Never the audio thread, which goes by what was published.
+    std::unique_ptr<proteus::Bank> liveBank;
+    mutable std::recursive_mutex   bankMutex;
+    std::uint64_t liveBankStamp{ 0 };                     ///< loader only: the file's size and time
+
+    /// The `.syx` dumps the presets' own settings come from, read once per folder. Loader thread only.
+    proteus::DumpLibrary dumps;
+    juce::String         dumpsFolder;
+    juce::File           romsFolder;                      ///< loader only: the folder `uiRoms` lists
+
+    /// LEVELS. A preset is measured the moment it is chosen, if it has not been, and the rest of the bank
+    /// behind the player's back. `stopLevels` MUST be called before `liveBank` is retired: the thread
+    /// works on that bank. Answers are kept on disk, so a ROM is only ever measured once.
+    void startLevels();
+    void stopLevels();
+    static proteus::CalibrationState levelState();
+    static juce::File levelFile(std::uint64_t key);
+    std::thread       levelThread;
+    std::atomic<bool> levelsStop{ false };
+    std::atomic<bool> levelsSettled{ true };
+    std::uint64_t     levelKey{ 0 };                      ///< loader only
     /// A retired bank and the completed-block count at which it becomes safe to free; 0 means
     /// "not eligible yet", which is the state it returns to whenever a part names it again.
     std::vector<std::pair<std::unique_ptr<proteus::Bank>, std::uint64_t>> retiredBanks;
@@ -365,6 +415,7 @@ private:
     int requestedPreset{ 0 };                             ///< guarded by loaderMutex
     bool requestPending{ false };                         ///< guarded by loaderMutex
     bool loaderQuit{ false };                             ///< guarded by loaderMutex
+    bool loaderBusy{ false };                             ///< guarded by loaderMutex; a request is being carried out
 
     // The edited pattern, and the copy the audio thread reads.
     //
@@ -438,6 +489,7 @@ private:
     /// Guarded by `pathLock` with the rest of the UI-facing state.
     std::vector<proteus::RomEntry> uiRoms;
     juce::String                   loadedRomPath;
+    juce::String                   loadingRomPath;
     /// Finds every `.exb` under a banks folder. Loader thread; a directory walk is file IO and
     /// docs/11 keeps that off the message thread.
     void scanRoms(const juce::File& banksFolder);
@@ -478,7 +530,8 @@ private:
     bool arpPedalDown{ false };
     std::array<bool, 128> arpKeysOnPedal{};
     /// Renders `count` samples. `right` is null on a mono host. Audio thread.
-    void renderSpan(float* left, float* right, int count) noexcept;
+/// Renders every part into the buses, and the effects into the first of them. Any length.
+    void renderSpan(float* const* left, float* const* right, int buses, int count) noexcept;
 
 public:
     /// Points one part at one preset of the live bank. Message thread: it validates the index and

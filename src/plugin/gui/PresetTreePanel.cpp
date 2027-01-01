@@ -1,12 +1,14 @@
 #include "PresetTreePanel.h"
 
+#include <algorithm>
+
 namespace proteus::ui {
 namespace {
 
 /// One preset. A leaf: picking it is the whole point of the panel.
 class PresetItem : public juce::TreeViewItem {
 public:
-    PresetItem(juce::String text, int presetIndex, std::function<void(int)>* chosen)
+    PresetItem(juce::String text, int presetIndex, const std::function<void(int)>* chosen)
         : label(std::move(text)), index(presetIndex), callback(chosen) {}
 
     bool mightContainSubItems() override { return false; }
@@ -35,14 +37,34 @@ public:
 private:
     juce::String             label;
     int                      index{ 0 };
-    std::function<void(int)>* callback{ nullptr };
+    const std::function<void(int)>* callback{ nullptr };
+};
+
+/// A row that opens. JUCE draws its arrow for a light background, which on this one cannot be seen.
+class FolderItem : public juce::TreeViewItem {
+public:
+    void paintOpenCloseButton(juce::Graphics& g, const juce::Rectangle<float>& area, juce::Colour,
+                              bool isMouseOver) override
+    {
+        juce::Path p;
+        p.addTriangle(0.0f, 0.0f, 1.0f, isOpen() ? 0.0f : 0.5f, isOpen() ? 0.5f : 0.0f, 1.0f);
+        g.setColour(juce::Colours::white.withAlpha(isMouseOver ? 0.9f : 0.55f));
+        g.fillPath(p, p.getTransformToScaleToFit(area.withSizeKeepingCentre(8.0f, 8.0f), true));
+    }
+
+    // ONE CLICK ANYWHERE ON THE ROW. The second click of a double is the same wish and not its opposite.
+    void itemClicked(const juce::MouseEvent& e) override
+    {
+        if (e.getNumberOfClicks() == 1) setOpen(!isOpen());
+    }
+    void itemDoubleClicked(const juce::MouseEvent&) override {}
 };
 
 /// One category, holding its presets.
-class CategoryItem : public juce::TreeViewItem {
+class CategoryItem : public FolderItem {
 public:
     CategoryItem(const proteus::PresetTree::Category& cat, const juce::String& filter,
-                 std::function<void(int)>* chosen)
+                 const std::function<void(int)>* chosen)
         : name(cat.name)
     {
         for (const auto& p : cat.presets) {
@@ -73,73 +95,69 @@ private:
     int          shown{ 0 };
 };
 
-/// One ROM. The loaded one holds its categories; the rest are a click away from being loaded.
-class RomItem : public juce::TreeViewItem {
+/// One ROM, loaded or not: every one of them holds its presets, read from the file without loading it.
+/// OPENING IT CHANGES NOTHING ANYONE CAN HEAR. Loading used to be how you looked inside, so a look meant
+/// a wait and the sound under your hands being swapped. Now only choosing a preset loads its ROM.
+class RomItem : public FolderItem {
 public:
-    RomItem(juce::String romName, juce::String romPath, bool isLoaded,
-            const proteus::PresetTree& tree, const juce::String& filter,
-            std::function<void(int)>* chosen, std::function<void(juce::String)>* romChosen)
-        : name(std::move(romName)), path(std::move(romPath)), loaded(isLoaded),
-          callback(romChosen)
+    RomItem(const proteus::RomEntry& rom, const juce::String& filter,
+            const std::function<void(juce::String, int)>* chosen)
+        : name(juce::String::fromUTF8(rom.name.c_str())),
+          path(juce::String::fromUTF8(rom.path.c_str())), readable(rom.tree != nullptr)
     {
-        if (!loaded) return;
-        for (const auto& cat : tree.categories) {
-            auto* item = new CategoryItem(cat, filter, chosen);
+        pick = [this, chosen](int index) { if (chosen != nullptr && *chosen) (*chosen)(path, index); };
+        if (rom.tree == nullptr) return;
+        for (const auto& cat : rom.tree->categories) {
+            auto item = std::make_unique<CategoryItem>(cat, filter, &pick);
             // A category with nothing left after filtering is noise, not information.
-            if (item->shownCount() == 0) { delete item; continue; }
-            addSubItem(item);
+            if (item->shownCount() == 0) continue;
+            shown += item->shownCount();
+            addSubItem(item.release());
         }
     }
 
-    // An unloaded ROM shows a twisty too: it has presets, they are just not in memory yet, and a
-    // row with no twisty reads as "this one is empty".
-    bool mightContainSubItems() override { return loaded ? getNumSubItems() > 0 : true; }
+    bool mightContainSubItems() override { return getNumSubItems() > 0; }
     int  getItemHeight() const override  { return 26; }
+
+    void setState(const juce::String& loadedPath, const juce::String& loadingPath)
+    {
+        const bool isLoaded = path == loadedPath, isLoading = path == loadingPath;
+        if (isLoaded == loaded && isLoading == loading) return;
+        loaded  = isLoaded;
+        loading = isLoading;
+        repaintItem();
+    }
 
     void paintItem(juce::Graphics& g, int width, int height) override
     {
-        g.setColour(juce::Colours::white.withAlpha(loaded ? 1.0f : 0.55f));
+        g.setColour(juce::Colours::white.withAlpha(loaded || loading ? 1.0f : 0.7f));
         g.setFont(juce::Font(juce::FontOptions{}).boldened());
-        g.drawFittedText(loaded ? name : name + "   (click to load)",
-                         4, 0, width - 8, height, juce::Justification::centredLeft, 1);
-    }
-
-    void itemClicked(const juce::MouseEvent&) override
-    {
-        if (!loaded && callback != nullptr && *callback) (*callback)(path);
-    }
-
-    // Opening an unloaded ROM is the same intent as clicking it: the player wants to see inside.
-    void itemOpennessChanged(bool isNowOpen) override
-    {
-        if (isNowOpen && !loaded && callback != nullptr && *callback) (*callback)(path);
+        const juce::String note = !readable ? "   (cannot be read)" : loading ? "   loading..."
+                                : loaded ? "   (playing)" : juce::String();
+        g.drawFittedText(name + note, 4, 0, width - 8, height, juce::Justification::centredLeft, 1);
     }
 
     juce::String getUniqueName() const override { return "r" + path; }
+    int shownCount() const { return shown; }
+    int categoryCount() const { return getNumSubItems(); }
 
 private:
     juce::String name, path;
-    bool         loaded{ false };
-    std::function<void(juce::String)>* callback{ nullptr };
+    bool         readable{ false }, loaded{ false }, loading{ false };
+    int          shown{ 0 };
+    std::function<void(int)> pick;
 };
 
 /// The invisible root: every ROM hangs off it.
 class BankItem : public juce::TreeViewItem {
 public:
-    BankItem(const proteus::PresetTree& tree, const std::vector<proteus::RomEntry>& roms,
-             const juce::String& loadedRom, const juce::String& filter,
-             std::function<void(int)>* chosen, std::function<void(juce::String)>* romChosen)
+    BankItem(const std::vector<proteus::RomEntry>& roms, const juce::String& filter,
+             const std::function<void(juce::String, int)>* chosen)
     {
-        if (roms.empty()) {
-            // No folder scanned yet: show the one bank that is loaded rather than nothing.
-            addSubItem(new RomItem(juce::String::fromUTF8(tree.bank.c_str()), {}, true,
-                                   tree, filter, chosen, romChosen));
-            return;
-        }
         for (const auto& r : roms) {
-            const juce::String path = juce::String::fromUTF8(r.path.c_str());
-            addSubItem(new RomItem(juce::String::fromUTF8(r.name.c_str()), path,
-                                   path == loadedRom, tree, filter, chosen, romChosen));
+            auto item = std::make_unique<RomItem>(r, filter, chosen);
+            if (filter.isNotEmpty() && item->shownCount() == 0) continue;
+            addSubItem(item.release());
         }
     }
 
@@ -173,25 +191,45 @@ PresetTreePanel::~PresetTreePanel()
     tree.setRootItem(nullptr);
 }
 
-void PresetTreePanel::setTree(const proteus::PresetTree& newTree)
+void PresetTreePanel::setRoms(const std::vector<proteus::RomEntry>& newRoms,
+                              const juce::String& loadedPath, const juce::String& loadingPath)
 {
-    model = newTree;
-    rebuild();
+    const bool sameList = std::equal(roms.begin(), roms.end(), newRoms.begin(), newRoms.end(),
+                                     [](const auto& a, const auto& b) { return a.path == b.path && a.tree == b.tree; });
+    const bool newlyLoaded = loadedPath != loadedRom;
+    loadedRom  = loadedPath;
+    loadingRom = loadingPath;
+    if (!sameList) {
+        roms = newRoms;
+        rebuild();
+    }
+    showState();
+
+    // The one that is playing when the window first opens is the one worth having open. After that,
+    // what is open is the player's business.
+    if (newlyLoaded && !openedFirst)
+        for (int i = 0; i < root->getNumSubItems(); ++i)
+            if (auto* item = root->getSubItem(i); item->getUniqueName() == "r" + loadedRom) {
+                item->setOpen(true);
+                openedFirst = true;
+            }
 }
 
-void PresetTreePanel::setRoms(const std::vector<proteus::RomEntry>& newRoms,
-                              const juce::String& loadedPath)
+void PresetTreePanel::showState()
 {
-    roms      = newRoms;
-    loadedRom = loadedPath;
-    rebuild();
+    for (int i = 0; i < root->getNumSubItems(); ++i)
+        static_cast<RomItem*>(root->getSubItem(i))->setState(loadedRom, loadingRom);
 }
 
 void PresetTreePanel::setFilter(const juce::String& text)
 {
     if (filter == text) return;
+    // What was open before a search is open again after it.
+    if (filter.isEmpty()) beforeSearch = tree.getOpennessState(true);
     filter = text;
     rebuild();
+    showState();
+    if (filter.isEmpty() && beforeSearch != nullptr) tree.restoreOpennessState(*beforeSearch, false);
 }
 
 void PresetTreePanel::setUiScale(float scale)
@@ -202,59 +240,33 @@ void PresetTreePanel::setUiScale(float scale)
 
 void PresetTreePanel::rebuild()
 {
-    // WHAT THE PLAYER OPENED SURVIVES A REBUILD.
-    //
-    // Every rebuild throws the item tree away and builds a new one, so without this the ROMs and
-    // categories the player had expanded all slammed shut again -- and a rebuild happens on every
-    // bank load and every ROM scan. Clicking a ROM to load it rebuilt the tree and closed it, so
-    // the click looked like it had done nothing and the player clicked again. JUCE keys openness
-    // off `getUniqueName`, which every item here implements, so a save and restore around the
-    // swap is all it takes.
+    // Only when the list itself or the search changes. What is loaded or loading is drawn by `showState`
+    // on the items that are there, so a load never moves the list under the mouse.
     std::unique_ptr<juce::XmlElement> openness;
-    if (root != nullptr) openness = tree.getOpennessState(false);
+    if (root != nullptr && filter.isEmpty()) openness = tree.getOpennessState(true);
 
     tree.setRootItem(nullptr);
-    root = std::make_unique<BankItem>(model, roms, loadedRom, filter,
-                                      &onPresetChosen, &onRomChosen);
+    root = std::make_unique<BankItem>(roms, filter, &onPresetChosen);
     tree.setRootItem(root.get());
+    if (openness != nullptr) tree.restoreOpennessState(*openness, true);
 
-    if (openness != nullptr) tree.restoreOpennessState(*openness, false);
-
-    juce::TreeViewItem* live = nullptr;
-    for (int i = 0; i < root->getNumSubItems(); ++i) {
-        auto* item = root->getSubItem(i);
-        if (item->getNumSubItems() > 0) live = item;
-    }
-    // The loaded ROM is the one worth opening -- but only when the loaded ROM has CHANGED.
-    // Forcing it open on every rebuild means a player who collapses it watches it reopen itself.
-    const bool romChanged = loadedRom != opennessRom;
-    if (live != nullptr && romChanged) live->setOpen(true);
-    opennessRom = loadedRom;
-
-    const int cats = live != nullptr ? live->getNumSubItems() : 0;
     int shown = 0;
-    for (int i = 0; i < cats; ++i) shown += live->getSubItem(i)->getNumSubItems();
+    for (int i = 0; i < root->getNumSubItems(); ++i) {
+        auto* rom = static_cast<RomItem*>(root->getSubItem(i));
+        shown += rom->shownCount();
+        // With a search running the player is looking for a name, not browsing, so matches are on show.
+        if (filter.isNotEmpty()) {
+            rom->setOpen(true);
+            for (int c = 0; c < rom->getNumSubItems(); ++c) rom->getSubItem(c)->setOpen(true);
+        }
+    }
 
-    if (model.categories.empty()) {
+    if (roms.empty())
         summary.setText("No bank loaded", juce::dontSendNotification);
-    } else {
-        juce::String text = juce::String(static_cast<int>(roms.size())) + " ROMs | "
-                          + juce::String::fromUTF8(model.bank.c_str()) + " -- "
-                          + juce::String(shown) + " of "
-                          + juce::String(static_cast<int>(model.presetCount())) + " presets, "
-                          + juce::String(cats) + " categories";
-        summary.setText(text, juce::dontSendNotification);
-    }
-
-    // With a search running, open everything: the player is looking for a name, not browsing a
-    // hierarchy, and a filtered tree that is still collapsed shows them nothing. Only when the
-    // search itself changed, though -- this used to run on every rebuild and shut every category
-    // the player had opened by hand.
-    if (live != nullptr && (!opennessForced || filter != opennessFilter || romChanged)) {
-        for (int i = 0; i < cats; ++i) live->getSubItem(i)->setOpen(filter.isNotEmpty());
-        opennessFilter = filter;
-        opennessForced = true;
-    }
+    else
+        summary.setText(juce::String(static_cast<int>(roms.size())) + " ROMs, " + juce::String(shown)
+                            + (filter.isNotEmpty() ? " matches" : " presets"),
+                        juce::dontSendNotification);
 }
 
 void PresetTreePanel::resized()

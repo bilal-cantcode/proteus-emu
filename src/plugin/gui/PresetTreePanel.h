@@ -21,19 +21,14 @@ public:
     PresetTreePanel();
     ~PresetTreePanel() override;
 
-    /// Replaces the whole tree. Called when a bank finishes loading, not per repaint.
-    void setTree(const proteus::PresetTree& tree);
+    /// Every ROM there is, each with its presets, which one is playing and which is being loaded. Only a
+    /// changed list rebuilds anything, so this may be called as often as the state moves.
+    void setRoms(const std::vector<proteus::RomEntry>& roms, const juce::String& loadedPath,
+                 const juce::String& loadingPath);
 
-    /// The ROMs that can be loaded, and which one is loaded now. The top level of the tree:
-    /// `banks/exb/` holds seventeen and the plugin loads one at a time, so without this the
-    /// picker can only ever show whichever one a folder walk picked.
-    void setRoms(const std::vector<proteus::RomEntry>& roms, const juce::String& loadedPath);
-
-    /// Called with a ROM's .exb path when the player picks one that is not loaded.
-    std::function<void(juce::String)> onRomChosen;
-
-    /// Called with a preset's index into `Bank::presets()` when the player picks one.
-    std::function<void(int)> onPresetChosen;
+    /// Called with a ROM's .exb path and an index into its `Bank::presets()` when the player picks a
+    /// preset, whether or not that ROM is loaded.
+    std::function<void(juce::String, int)> onPresetChosen;
 
     /// Narrows the tree to presets whose name contains this text, case-insensitively. Empty shows
     /// everything. A player hunting "Rhodes" across 1,057 presets should not have to know which
@@ -47,19 +42,12 @@ public:
 
 private:
     void rebuild();
+    void showState();
 
-    proteus::PresetTree            model;
-    std::vector<proteus::RomEntry> roms;
-    juce::String                   loadedRom;
-    juce::String        filter;
-    /// The filter as of the last time openness was forced, and whether that has happened yet.
-    /// Compared so a rebuild that did not change the search leaves the player's expansions alone.
-    juce::String        opennessFilter;
-    bool                opennessForced{ false };
-    /// The ROM that was loaded when openness was last forced, so switching ROM opens the new one
-    /// and nothing else does. Starts at a byte no file path can hold, so the first build counts
-    /// as a change even before any ROM is loaded.
-    juce::String        opennessRom{ "\x01" };
+    std::vector<proteus::RomEntry>    roms;
+    juce::String                      loadedRom, loadingRom, filter;
+    std::unique_ptr<juce::XmlElement> beforeSearch;      ///< what was open when the search began
+    bool                              openedFirst{ false };
     float               uiScale{ 1.0f };
 
     juce::TreeView                      tree;

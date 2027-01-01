@@ -184,10 +184,11 @@ public:
     // the filter page: each is a single aligned scalar, so a reader sees the old value or the new
     // one and never half of each. Nothing here allocates or locks.
     //
-    // `fxaSend`/`fxbSend` are DECLARED AND INERT. There is no FXA/FXB bus yet (ADR 0004 lists
-    // building one, with FXB feeding FXA, as outstanding). They are here now because adding a
-    // per-part parameter to a frozen contract later costs an ADR and a state migration under
-    // CLAUDE.md rule 4, and adding two dead floats today costs nothing.
+    // `fxaSend`/`fxbSend` are the part's own send faders, 0..100, over what the preset stores. See
+    // `EffectsRack::playerSend` and `kNeutralSendA`.
+    /// Where the two faders leave the preset's sends alone: their parameters' defaults.
+    static constexpr float kNeutralSendA = 25.0f;
+    static constexpr float kNeutralSendB = 0.0f;
     struct PartState {
         float        volume{1.0f};      ///< linear, applied as a note-on gain
         float        pan{0.0f};         ///< -64..+63, the hardware's units; added to the preset's
@@ -197,8 +198,8 @@ public:
         std::uint8_t keyLow{0}, keyHigh{127};
         std::uint8_t velLow{1}, velHigh{127};
         std::uint8_t outputBus{0};      ///< 0 Main, 1 Sub 1, 2 Sub 2
-        float        fxaSend{0.0f};     ///< inert: no FX bus yet
-        float        fxbSend{0.0f};     ///< inert: no FX bus yet
+        float        fxaSend{kNeutralSendA};
+        float        fxbSend{kNeutralSendB};
     };
 
     /// Not safe to call while rendering for anything but these scalars; see the note above.
@@ -300,6 +301,15 @@ public:
     /// docs/11: "A stuck note is a bug of the same severity as a crash."
     void allNotesOff() noexcept;
 
+    /// Where the effect sends go for the renders that follow: processor A's stereo pair, then B's. Each
+    /// render overwrites as many samples as it makes. All four null (the default) means no effects.
+    /// Only voices on the Main bus are sent, as on the hardware.
+    void setSendBuffers(float* const (&buffers)[4]) noexcept {
+        for (int i = 0; i < 4; ++i) sendOut_[i] = buffers[i];
+    }
+    /// The effect settings of the preset a part is on, or null. Audio thread.
+    [[nodiscard]] const PresetEffects* effectsOf(int part) const noexcept;
+
     /// Clears `left`/`right` and renders every part into them, whatever each part's output
     /// assignment. This is the stereo-only host layout, and ADR 0004 requires it to keep working:
     /// "it never forces a 17-bus setup on someone who only wants to play."
@@ -341,9 +351,10 @@ private:
         std::uint32_t firstLayer{0};
         std::uint32_t layerCount{0};
         std::uint16_t presetIndex{0};
-        /// `Bank::Preset::trimGain`, copied in with the rest of the selection so the audio
-        /// thread reads one cache line and never walks back into the Bank for a level.
-        float         trimGain{1.0f};
+        /// The preset in the bank. Its `trimGain` is read at every note-on and not copied here: a
+        /// background thread replaces the estimate with a measured level while the bank plays, and a
+        /// copy would leave the preset at the wrong loudness until it was chosen again.
+        const Bank::Preset* preset{nullptr};
         /// Some layer of this preset has a cord to Key Sustain. See `sustained`.
         bool          pedalWired{false};
     };
@@ -454,6 +465,11 @@ private:
     PlayerEdits     edits_[kEditSlots]{};
     int             editSlot_ = 0;
     PartControllers controllers_[kNumParts]{};
+    float* sendOut_[4]{};
+    /// How much of each part goes to A and B now, moving to where the preset and the faders put it.
+    float  sendLevel_[kNumParts][2]{};
+    bool   sendsPrimed_{false};
+    void   updateSends(int samples) noexcept;
     /// The Synth page's four tabs are the preset's first four layers. Layers past the fourth, which
     /// only kits have, answer the performance strip and have no page of their own.
     [[nodiscard]] const LayerEdits* layerEditsFor(int part, std::uint32_t layer) const noexcept {

@@ -185,6 +185,7 @@ int main(int argc, char** argv)
     if (want("macros"))    proteus::rig::checkMacros(report, opt);
     if (want("arpenable")) proteus::rig::checkArpEnableFollowsPreset(report, opt);
     if (want("roms"))      proteus::rig::checkRomPicker(report, opt);
+    if (want("romspeed"))  proteus::rig::checkRomSpeed(report, opt);
     if (want("presetparams")) proteus::rig::checkPresetParameters(report, opt);
     if (want("sweep"))     proteus::rig::checkPresetSweep(report, opt);
     if (want("parts"))     proteus::rig::checkMultitimbralParts(report, opt);
@@ -196,6 +197,7 @@ int main(int argc, char** argv)
     if (want("presetedits")) proteus::rig::checkPresetEdits(report, opt);
     if (want("sustain")) proteus::rig::checkSustain(report, opt);
     if (want("glide"))   proteus::rig::checkGlide(report, opt);
+    if (want("effects")) proteus::rig::checkEffects(report, opt);
     if (command == "fingerprint") { ran = true; proteus::rig::checkFingerprint(report, opt); }
     if (want("cpu"))       proteus::rig::checkWorstCaseCpu(report, opt);
     if (want("ui"))        proteus::rig::checkUiNonBlocking(report, opt);

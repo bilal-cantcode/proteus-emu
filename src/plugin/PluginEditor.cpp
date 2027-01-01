@@ -36,20 +36,15 @@ ProteusEmuEditor::ProteusEmuEditor(ProteusEmuProcessor& proc)
 
     // --- the picker and the keyboard -----------------------------------------------------
     addAndMakeVisible(presetPanel);
-    presetPanel.onPresetChosen = [this](int presetIndex) {
+    presetPanel.onPresetChosen = [this](juce::String romPath, int presetIndex) {
         // THE SELECTED PART, not part 0. This was hardcoded to 0, which is what made the whole
         // sixteen-part engine unreachable from the window: the picker could only ever re-point
         // part 1, so "put a bass on part 2" had no path through the UI at all. Re-pointing a part
         // is atomic and safe under a held chord (see setPartPreset), so this is safe to do while
         // something is sounding.
-        if (!proteus.setPartPreset(selectedPart, presetIndex)) return;
+        // In a ROM that is not loaded, this loads it; the part line follows when it lands.
+        if (!proteus.choosePreset(romPath, selectedPart, presetIndex)) return;
         chosenPresetName = presetNameFor(presetIndex);
-    };
-
-    presetPanel.onRomChosen = [this](juce::String exbPath) {
-        // Loading is the loader thread's work and takes a moment; the tree refreshes itself when
-        // the new bank's stamp changes, so there is nothing to do here but ask.
-        proteus.chooseRom(exbPath);
     };
 
     addAndMakeVisible(keyboard);
@@ -419,15 +414,10 @@ void ProteusEmuEditor::timerCallback()
     // a category needed several clicks to take: the clicks were landing on a stalled message
     // thread. The processor now counts its own publications and we copy only when the count moves.
     {
-        const std::uint64_t treeV = proteus.getPresetTreeVersion();
-        if (treeV != loadedTreeVersion) {
-            loadedTreeVersion = treeV;
-            presetPanel.setTree(proteus.getPresetTree());
-        }
         const std::uint64_t romsV = proteus.getRomsVersion();
         if (romsV != loadedRomsVersion) {
             loadedRomsVersion = romsV;
-            presetPanel.setRoms(proteus.getRoms(), proteus.getLoadedRomPath());
+            presetPanel.setRoms(proteus.getRoms(), proteus.getLoadedRomPath(), proteus.getLoadingRomPath());
             // A bank that has just landed published a preset to all sixteen parts, so the part
             // line is stale until the name is looked up again.
             chosenPresetName = presetNameFor(proteus.partPresetIndex(selectedPart));

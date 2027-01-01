@@ -251,7 +251,8 @@ public:
 
     /// Adds every active lane into the stereo bus. Does not clear it. Every lane goes to this
     /// one pair whatever its `laneBus`, which is what the single-output host layout wants.
-    void addToBus(float* left, float* right, int numSamples) noexcept;
+    /// `sends` is four buffers, processor A's stereo pair then B's, or null for no effects.
+    void addToBus(float* left, float* right, int numSamples, float* const* sends = nullptr) noexcept;
 
     /// Adds every active lane into the bus its lane was routed to. `busL` and `busR` are
     /// `numBuses` channel pointers each and none may be null. Does not clear them.
@@ -262,7 +263,11 @@ public:
     /// only appears once one group really does hold voices bound for different buses, which a
     /// SHARED voice pool makes possible and a per-part pool would not (ADR 0004).
     void addToBuses(float* const* busL, float* const* busR, int numBuses,
-                    int numSamples) noexcept;
+                    int numSamples, float* const* sends = nullptr) noexcept;
+
+    /// The two send levels of the part a lane belongs to. Same lifetime rule as the lane's other
+    /// pointers: it outlives the group and is rewritten in place, so a held note follows it.
+    void setLaneSends(int lane, const float* levels) noexcept { laneSends_[lane] = levels; }
 
     // --- diagnostics, not on the audio path ---
     std::uint64_t phase(int lane) const noexcept { return phase_[lane]; }
@@ -369,6 +374,8 @@ private:
     std::uint32_t wraps_[Lanes]{};
     float gainL_[Lanes]{};
     float gainR_[Lanes]{};
+    const float* laneSends_[Lanes]{};
+    void addToSends(float* const* sends, int at, int len, int numBuses) noexcept;
     std::uint8_t laneBus_[Lanes]{};   ///< latched at note-on; see setLaneBus()
     float        panTrim_[Lanes]{};   ///< the part's pan, added to the program's; see above
     bool  looping_[Lanes]{};

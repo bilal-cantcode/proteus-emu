@@ -187,7 +187,7 @@ public:
     void paint(juce::Graphics&) override;
     void setUiScale(float);
 
-    /// 0 macros, 1 amp envelope, 2 filter envelope. Out of range is ignored.
+    /// 0 macros, 1 amp envelope, 2 filter envelope, 3 effects. Out of range is ignored.
     void setPage(int page);
     [[nodiscard]] int page() const noexcept { return activePage; }
     /// The envelope pages edit part 1, like the Synth page, so they go insensitive with it when the
@@ -204,13 +204,13 @@ private:
     };
 
     void layOutPage(Page&, juce::Rectangle<int> area);
-    /// Width of the three tabs together, so `resized` and `paint` cannot disagree about where
+    /// Width of the tabs together, so `resized` and `paint` cannot disagree about where
     /// they start -- the hint text in the heading is right-aligned into the same corner.
     [[nodiscard]] int tabStripWidth() const;
 
     juce::AudioProcessorValueTreeState& state;
-    std::array<Page, 3> pages;
-    std::array<std::unique_ptr<juce::TextButton>, 3> tabs;
+    std::array<Page, 4> pages;
+    std::array<std::unique_ptr<juce::TextButton>, 4> tabs;
     int activePage{ 0 };
     bool envelopesEnabled{ true };
     std::vector<std::unique_ptr<juce::ParameterAttachment>> ccWatches;

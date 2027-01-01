@@ -1,6 +1,8 @@
 #include "proteus/PresetTree.h"
 
 #include "proteus/Bank.h"
+#include "proteus/Chunk.h"
+#include "proteus/Chunk.h"
 
 #include <algorithm>
 #include <cctype>
@@ -46,20 +48,20 @@ std::size_t PresetTree::presetCount() const noexcept {
     return n;
 }
 
-PresetTree buildPresetTree(const Bank& bank) {
+namespace {
+
+struct Named { std::string name, group; };
+
+PresetTree group(std::string bankName, const std::vector<Named>& presets) {
     PresetTree tree;
-    tree.bank = bank.name();
+    tree.bank = std::move(bankName);
 
     // Keyed by the folded name so spellings merge; the value remembers the first spelling seen,
     // which is what the player is shown.
     std::map<std::string, PresetTree::Category> byKey;
-
-    const auto& presets = bank.presets();
     for (std::size_t i = 0; i < presets.size(); ++i) {
-        const Bank::Preset& p = presets[i];
-
-        std::string display = p.groupName;
-        if (display.empty()) display = namePrefix(p.name);
+        std::string display = presets[i].group;
+        if (display.empty()) display = namePrefix(presets[i].name);
         if (display.empty()) display = kUncategorised;
 
         const std::string key = foldKey(display);
@@ -67,7 +69,7 @@ PresetTree buildPresetTree(const Bank& bank) {
         if (it == byKey.end())
             it = byKey.emplace(key, PresetTree::Category{ display, {} }).first;
         it->second.presets.push_back(
-            PresetTree::Entry{ p.name, static_cast<std::uint16_t>(i) });
+            PresetTree::Entry{ presets[i].name, static_cast<std::uint16_t>(i) });
     }
 
     tree.categories.reserve(byKey.size());
@@ -82,6 +84,48 @@ PresetTree buildPresetTree(const Bank& bank) {
                   return foldKey(a.name) < foldKey(b.name);
               });
     return tree;
+}
+
+}  // namespace
+
+PresetTree buildPresetTree(const Bank& bank) {
+    std::vector<Named> presets;
+    presets.reserve(bank.presets().size());
+    for (const Bank::Preset& p : bank.presets()) presets.push_back({ p.name, p.groupName });
+    return group(bank.name(), presets);
+}
+
+bool readPresetTree(const std::string& exbPath, PresetTree& out) {
+    out = PresetTree{};
+    MappedFile file;
+    std::string error;
+    if (file.open(exbPath, error) != MappedFile::Status::Ok) return false;
+    const ByteView view = file.view();
+    Container container;
+    if (!readContainer(view, exbPath, container, error)) return false;
+
+    std::vector<Named> presets;
+    for (const TocEntry& entry : container.toc) {
+        if (entry.tag != tags::E5P1) continue;
+        Named named{ entry.name, {} };
+        Chunk preset{};
+        preset.tag    = entry.tag;
+        preset.size   = entry.payloadSize + 2;
+        preset.offset = entry.fileOffset;
+        // The category is the second name in `Phdr`; see `readPresetParams`. The preset's own name is the
+        // contents table's, as `Bank` has it.
+        ChunkWalker walker(view, preset.body(), preset.end());
+        Chunk child{};
+        while (walker.next(child)) {
+            if (child.tag != makeFourCC('P', 'h', 'd', 'r')) continue;
+            std::string text;
+            if (view.readName(child.payload() + 68, 32, text)) named.group = text;
+            break;
+        }
+        presets.push_back(std::move(named));
+    }
+    out = group(Bank::stemFor(exbPath), presets);
+    return true;
 }
 
 }  // namespace proteus
