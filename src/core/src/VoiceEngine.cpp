@@ -249,7 +249,7 @@ int VoiceEngine::chooseVictim(int preferPart) const noexcept {
 
 void VoiceEngine::startVoice(int voice, int part, const SampleRef* sample, std::uint8_t rootKey,
                              std::uint8_t note, std::uint8_t velocity, float gain,
-                             const LayerProgram* program) noexcept {
+                             const LayerProgram* program, std::uint32_t layer) noexcept {
     note_[voice]  = note;
     part_[voice]  = static_cast<std::uint8_t>(part);
     order_[voice] = nextOrder_++;
@@ -260,7 +260,7 @@ void VoiceEngine::startVoice(int voice, int part, const SampleRef* sample, std::
     // and Q already follow.
     group(voice).setLaneBus(laneOf(voice), parts_[part].outputBus);
     group(voice).setLanePanTrim(laneOf(voice), parts_[part].pan);
-    attachLane(voice, part);
+    attachLane(voice, part, layer);
     group(voice).startModulated(laneOf(voice), sample, rootKey, note, velocity, gain, program,
                                 defaultEnv_);
 }
@@ -280,7 +280,7 @@ void VoiceEngine::launchPending() noexcept {
         // move a note the player has already committed to.
         group(v).setLaneBus(laneOf(v), p.bus);
         group(v).setLanePanTrim(laneOf(v), p.panTrim);
-        attachLane(v, p.part);
+        attachLane(v, p.part, p.layer);
         group(v).startModulated(laneOf(v), p.sample, p.rootKey, p.note, p.velocity, p.gain,
                                 p.program, p.env);
     }
@@ -331,6 +331,9 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
         const Bank::Layer& layer = layers[sel->firstLayer + li];
         if (layer.firstZone + layer.zoneCount > zones.size()) continue;
 
+        // The Synth page's On switch. Off costs no voice and no zone slot.
+        const int enable = part == 0 && li < kEditLayers ? edits_[editSlot_].layer[li].enable : 0;
+        if (enable < 0) continue;
 
         for (std::uint32_t zi = 0; zi < layer.zoneCount && started < kMaxZonesPerNote; ++zi) {
             const Bank::Zone& zone = zones[layer.firstZone + zi];
@@ -378,7 +381,8 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
             // 140 zones on key 36 and 91 of them audible, yet played nothing at all: its first
             // eight layers are the turned-off ones, so the cap spent every slot before reaching a
             // layer that sounds. Skipped WITHOUT counting, which is the whole point.
-            if (program != nullptr && program->volumeDb <= -96.0f && !program->risesFromSilence)
+            if (program != nullptr && program->volumeDb <= -96.0f && !program->risesFromSilence
+                && enable <= 0)
                 continue;
 
             // Velocity reaches the amplifier through the preset's own cord when the preset has
@@ -391,7 +395,7 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
             int voice = allocateVoice();
             if (voice >= 0) {
                 startVoice(voice, part, zone.sample, zone.rootKey, note, velocity, voiceGain,
-                           program);
+                           program, li);
             } else {
                 voice = chooseVictim(part);
                 if (pending_[voice].valid) ++dropped_;
@@ -409,6 +413,7 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
                 p.panTrim  = ps.pan;
                 p.gain     = voiceGain;
                 p.program  = program;
+                p.layer    = li;
                 p.valid    = true;
             }
             ++started;

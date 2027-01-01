@@ -1589,9 +1589,11 @@ TEST_CASE("the engine routes the filter to every voice it owns", "[voice][filter
         e.setDefaultEnvelope(EnvShape::ahdsr(0.002f, 0.0f, 0.0f, 1.0f, 0.100f));
         // A preset's layers bring their own filters, so what the player does arrives as an edit.
         PlayerEdits edits;
-        edits.filterType   = type > 0 ? type : -1;
-        edits.filterFreq01 = freq01 - 1.0f;
-        edits.filterQ01    = q01;
+        for (LayerEdits& l : edits.layer) {
+            l.filterType   = type > 0 ? type : -1;
+            l.filterFreq01 = freq01 - 1.0f;
+            l.filterQ01    = q01;
+        }
         e.setPlayerEdits(edits);
         e.noteOn(60, 110);
         std::vector<float> left(static_cast<std::size_t>(n), 0.0f);

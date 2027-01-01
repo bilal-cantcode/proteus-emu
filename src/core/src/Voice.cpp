@@ -143,6 +143,10 @@ void VoiceGroup<Lanes>::retire(int lane) noexcept {
     // The modulation sources leave with the voice. A reused lane must not inherit the previous
     // note's envelope level or cord list, or its first block is modulated by a note that ended.
     program_[lane] = nullptr;
+    waitSamples_[lane] = 0;
+    editGain_[lane]    = 1.0f;
+    cordsEdited_[lane] = false;
+    lfoRateMoved_[0][lane] = lfoRateMoved_[1][lane] = false;
     filtEnv_.kill(lane);
     auxEnv_.kill(lane);
     mod_.clear(lane);
@@ -261,23 +265,35 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     const float savedQ    = filterQ01_;
     const float savedFreq = filterFreq01_;
 
-    const PlayerEdits* edits = edits_[lane];
+    const LayerEdits*       edits = edits_[lane];
+    const PerformanceEdits* all   = allEdits_[lane];
     const FilterTypeInfo type = filterTypeForCode(program->filterTypeCode);
     filterType_   = type.modelIndex;            // 0 for bypass
     filterQ01_    = program->filterQ01;
     filterFreq01_ = program->filterFreq01;
     if (edits != nullptr) {
         if (edits->filterType > 0) filterType_ = edits->filterType;
-        // A layer with no filter and a player closing the cutoff: give them one to close.
-        else if (filterType_ == 0 && edits->filterFreq01 < 0.0f) filterType_ = 2;   // Classic
         filterQ01_ = clampf(filterQ01_ + edits->filterQ01, 0.0f, 1.0f);
+    }
+    // A layer with no filter and a player closing the cutoff: give them one to close.
+    if (filterType_ == 0) {
+        bool wantsOne = all != nullptr && all->filterEnvAmount < 0.0f;
+        if (edits != nullptr) {
+            wantsOne = wantsOne || edits->filterFreq01 < 0.0f || edits->filterEnvAmount < 0.0f;
+            if (edits->anyCord)
+                for (const CordEdit& c : edits->cord)
+                    wantsOne = wantsOne || c.dest == static_cast<int>(ModDest::FilterFreq);
+        }
+        if (wantsOne) filterType_ = 2;   // Classic
     }
     const float presetFreq01 = filterFreq01_;
 
     // The amplitude envelope is the preset's volume envelope; the layer's own volume and the
     // engine's headroom multiply into the gain.
     // A layer that rises from the floor gets its whole level in `updateModulation`.
-    const float layerGain = program->risesFromSilence ? 1.0f : dbToGain(program->volumeDb);
+    // One the player switched on from the floor has no level of its own to go back to, so it gets 0 dB.
+    const bool raised = edits != nullptr && edits->enable > 0 && program->volumeDb <= -96.0f;
+    const float layerGain = program->risesFromSilence || raised ? 1.0f : dbToGain(program->volumeDb);
     start(lane, sample, rootKey, note, extraGain * layerGain,
           program->hasVolumeEnvelope ? program->env[static_cast<int>(ProgramEnv::Volume)]
                                      : fallbackEnv);
@@ -294,7 +310,8 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     // Pitch: transpose shifts the keyboard assignment without resampling, so it is already in the
     // note `VoiceEngine` passed; coarse and fine DO resample and multiply the increment.
     const double detune = static_cast<double>(program->coarseTuneSemis)
-                        + static_cast<double>(program->fineTuneCents) / 100.0;
+                        + static_cast<double>(program->fineTuneCents) / 100.0
+                        + (edits != nullptr ? static_cast<double>(edits->coarseSemis) : 0.0);
     if (detune != 0.0 && baseInc_[lane] != 0) {
         double ratio = std::exp2(detune / 12.0);
         if (!(ratio > 0.0)) ratio = 1.0;
@@ -306,33 +323,62 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
         inc_[lane] = baseInc_[lane];
     }
 
-    lfo1_.noteOn(lane, program->lfo[0]);
-    lfo2_.noteOn(lane, program->lfo[1]);
-    baseLfoIndex_[0][lane] = lfoIndexFromRate(program->lfo[0].rateHz);
-    baseLfoIndex_[1][lane] = lfoIndexFromRate(program->lfo[1].rateHz);
+    program_[lane]     = program;
+    fallbackEnv_[lane] = fallbackEnv;
+    editGain_[lane]    = edits != nullptr ? (edits->enable < 0 ? 0.0f : edits->gain) : 1.0f;
+    anyModulated_      = true;
 
-    program_[lane] = program;
-    anyModulated_  = true;
+    const float wait = edits != nullptr ? edits->startDelaySeconds : 0.0f;
+    if (wait > 0.0f) {
+        waitSamples_[lane] = static_cast<int>(static_cast<double>(wait) * sampleRate_);
+        env_.arm(lane);
+        return;
+    }
+    beginSounding(lane);
+}
 
-    applyNoteOnModulation(lane, *program);
+template <int Lanes>
+void VoiceGroup<Lanes>::beginSounding(int lane) noexcept {
+    const LayerProgram& program = *program_[lane];
+    const LayerEdits*   edits   = edits_[lane];
+    waitSamples_[lane] = 0;
+
+    for (int n = 0; n < 2; ++n) {
+        LfoSettings s = program.lfo[n];
+        baseLfoIndex_[n][lane] = lfoIndexFromRate(s.rateHz);
+        if (edits != nullptr) {
+            const auto& e = edits->lfo[n];
+            if (e.shape >= 0) s.shapeIndex = static_cast<std::uint8_t>(e.shape);
+            s.delaySeconds += e.delaySeconds;
+            s.variation = clampf(s.variation + e.variation, 0.0f, 1.0f);
+        }
+        (n == 0 ? lfo1_ : lfo2_).noteOn(lane, s);
+    }
+
+    applyNoteOnModulation(lane, program);
 
     // The envelopes start LAST, because their rates are modulation destinations: "Attack" and
     // "Dcy/Rls" are knobs on most factory presets and velocity into attack is common.
-    if (program->hasVolumeEnvelope) env_.noteOn(lane, shapeFor(lane, *program, 0));
-    filtEnv_.noteOn(lane, shapeFor(lane, *program, 1));
-    auxEnv_.noteOn(lane, shapeFor(lane, *program, 2));
+    env_.noteOn(lane, shapeFor(lane, program, 0));
+    filtEnv_.noteOn(lane, shapeFor(lane, program, 1));
+    auxEnv_.noteOn(lane, shapeFor(lane, program, 2));
 }
 
 template <int Lanes>
 EnvShape VoiceGroup<Lanes>::shapeFor(int lane, const LayerProgram& program,
                                      int slot) const noexcept {
-    EnvShape shape = program.env[slot];
+    // A layer whose volume envelope did not read plays the engine's. Its page shows the parameter
+    // defaults, so those are the rates a turn of the knob moves from.
+    static constexpr float kStockRates[kEnvSegments] = { 0.0f, 0.0f, 0.503937f, 0.0f, 0.251969f, 0.0f };
+    const bool   stock = slot == 0 && !program.hasVolumeEnvelope;
+    const float* rates = stock ? kStockRates : program.envRate01[slot];
+    EnvShape shape = stock ? fallbackEnv_[lane] : program.env[slot];
 
     // What the cords add to one destination, from the sources as they stand at note-on.
     const auto cordSum = [&](ModDest dest) {
         float sum = 0.0f;
-        for (std::size_t i = 0; i < program.cords.count; ++i) {
-            const ModCord& c = program.cords.cord[i];
+        for (std::size_t i = 0; i < mod_.cordCount(lane); ++i) {
+            const ModCord& c = mod_.cord(lane, i);
             if (c.dest == dest && c.source != ModSource::Off)
                 sum += mod_.sourceValue(lane, c.source) * mod_.effectiveAmount(lane, i);
         }
@@ -346,31 +392,48 @@ EnvShape VoiceGroup<Lanes>::shapeFor(int lane, const LayerProgram& program,
     // The cord moves the RATE, so a positive amount is FASTER and the stored number, where larger
     // is slower, goes down. That is the only reading under which the factory "Attack" knob does
     // anything: it is patched negative, and the attacks it is patched to are mostly already zero.
-    const float all = cordSum(kRates[slot][0]);
-    const float byStage[3] = { all + cordSum(kRates[slot][1]), all + cordSum(kRates[slot][2]),
-                               all + cordSum(kRates[slot][3]) };
+    const float all = stock ? 0.0f : cordSum(kRates[slot][0]);
+    float byStage[3] = {};
+    for (int p = 0; p < 3 && !stock; ++p) byStage[p] = all + cordSum(kRates[slot][p + 1]);
 
-    const PlayerEdits* e = slot < 2 ? edits_[lane] : nullptr;
-    const float* edit = e != nullptr ? e->env[slot] : nullptr;
-    // Which of attack, hold, decay, sustain, release the player's knob moves each stage by.
-    static constexpr int kEditFor[kEnvSegments] = { 0, 1, 2, -1, 4, -1 };
+    // The layer's own page and the performance strip, added together.
+    float edit[5] = {};
+    for (int k = 0; k < 5; ++k) {
+        if (edits_[lane] != nullptr) edit[k] += edits_[lane]->env[slot][k];
+        if (allEdits_[lane] != nullptr && slot < 2) edit[k] += allEdits_[lane]->env[slot][k];
+    }
+    // Which of attack, hold, decay, sustain, release the player's knob moves each stage by. Decay
+    // and Release each cover both of their stages: many presets do all their decaying in the second.
+    static constexpr int kEditFor[kEnvSegments] = { 0, 1, 2, 2, 4, 4 };
 
     for (int s = 0; s < kEnvSegments; ++s) {
-        float shift = -byStage[s / 2] * modscale::kEnvRateSpanAtFullScale;
-        if (edit != nullptr && kEditFor[s] >= 0) shift += edit[kEditFor[s]];
+        const float moved = edit[kEditFor[s]];
+        const float shift = moved - byStage[s / 2] * modscale::kEnvRateSpanAtFullScale;
         if (shift == 0.0f) continue;        // exactly the compiled stage, including skipped ones
-        // A second stage that holds the first one's level is a skipped stage on the hardware.
+        // A second stage that holds the first one's level is a skipped stage on the hardware. The
+        // player's knob brings back the stage it is named for, and only that one.
         const bool skipped = s > 0 && shape.level[s] == shape.level[s - 1];
-        const bool playerMoved = edit != nullptr && kEditFor[s] >= 0 && edit[kEditFor[s]] != 0.0f;
-        if (skipped && !playerMoved) continue;
-        const float rate = clampf(program.envRate01[slot][s] + shift, 0.0f, 1.0f);
-        shape.seconds[s] = envTimeFromRate01(rate, ladderForStage(slot, s));
+        if (skipped && (moved == 0.0f || s == 3 || s == 5)) continue;
+        shape.seconds[s] = envTimeFromRate01(clampf(rates[s] + shift, 0.0f, 1.0f),
+                                             ladderForStage(slot, s));
     }
-    if (edit != nullptr && edit[3] != 0.0f) {
+    if (edit[3] != 0.0f) {
         const float floor = slot == 0 ? 0.0f : -1.0f;
         shape.level[2] = shape.level[3] = clampf(shape.level[3] + edit[3], floor, 1.0f);
+        // A decay that was skipped because it went nowhere now has somewhere to go.
+        if (shape.seconds[2] == 0.0f && shape.level[2] != shape.level[1])
+            shape.seconds[2] = envTimeFromRate01(clampf(rates[2] + edit[2], 0.0f, 1.0f),
+                                                 ladderForStage(slot, 2));
     }
     return shape;
+}
+
+template <int Lanes>
+void VoiceGroup<Lanes>::setAuxSources(int lane) noexcept {
+    mod_.setPolarityGroup(lane, ModSource::AuxEnvPlus, auxEnv_.level(lane));
+    if (edits_[lane] == nullptr || edits_[lane]->auxEnvAmount == 0.0f) return;
+    for (ModSource s : { ModSource::AuxEnvPlus, ModSource::AuxEnvBipolar, ModSource::AuxEnvLess })
+        mod_.setSource(lane, s, mod_.sourceValue(lane, s) * (1.0f + edits_[lane]->auxEnvAmount));
 }
 
 template <int Lanes>
@@ -398,11 +461,22 @@ void VoiceGroup<Lanes>::applyNoteOnModulation(int lane, const LayerProgram& prog
     // patched to Filter Resonance sets the resonance from its level at note-on and no later.
     mod_.setPolarityGroup(lane, ModSource::VolEnvPlus, env_.level(lane));
     mod_.setPolarityGroup(lane, ModSource::FilEnvPlus, filtEnv_.level(lane));
-    mod_.setPolarityGroup(lane, ModSource::AuxEnvPlus, auxEnv_.level(lane));
+    setAuxSources(lane);
     mod_.setBipolarGroup(lane, ModSource::Lfo1Plus, lfo1_.value(lane));
     mod_.setBipolarGroup(lane, ModSource::Lfo2Plus, lfo2_.value(lane));
 
-    mod_.noteOn(lane, program.cords);
+    const LayerEdits* edits = edits_[lane];
+    if (edits != nullptr && edits->anyCord) {
+        LayerCords cords = program.cords;
+        if (cords.count < static_cast<std::size_t>(kUserCordCount))
+            cords.count = static_cast<std::size_t>(kUserCordCount);
+        for (int k = 0; k < kUserCordCount; ++k)
+            cords.cord[k] = editedCord(program.cords.cord[k], edits->cord[k]);
+        mod_.noteOn(lane, cords);
+        cordsEdited_[lane] = true;
+    } else {
+        mod_.noteOn(lane, program.cords);
+    }
 
     // FILTER RESONANCE IS THE LATCH. It is summed once, here, into the Q the filter already took
     // at `start()`, and `updateModulation` can never reach it because it writes only the live
@@ -658,7 +732,7 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         // own block-rate matrix does.
         mod_.setPolarityGroup(l, ModSource::VolEnvPlus, env_.level(l));
         mod_.setPolarityGroup(l, ModSource::FilEnvPlus, filtEnv_.level(l));
-        mod_.setPolarityGroup(l, ModSource::AuxEnvPlus, auxEnv_.level(l));
+        setAuxSources(l);
         mod_.setBipolarGroup(l, ModSource::Lfo1Plus, lfo1_.value(l));
         mod_.setBipolarGroup(l, ModSource::Lfo2Plus, lfo2_.value(l));
         const float noise = 2.0f * nextRandom01() - 1.0f;
@@ -670,6 +744,19 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
             mod_.setSource(l, ModSource::ModWheel, c->modWheel);
             mod_.setSource(l, ModSource::Pressure, c->pressure);
         }
+    }
+
+    // The patch-cord page's amounts, under a held note.
+    for (int l = 0; l < Lanes; ++l) {
+        const LayerEdits* e = edits_[l];
+        const bool edited = e != nullptr && e->anyCord;
+        if (program_[l] == nullptr || waitSamples_[l] > 0 || (!edited && !cordsEdited_[l])) continue;
+        for (int k = 0; k < kUserCordCount; ++k) {
+            const ModCord& stored = program_[l]->cords.cord[k];
+            mod_.setCordAmount(l, static_cast<std::size_t>(k),
+                               edited ? editedCord(stored, e->cord[k]).amount01 : stored.amount01);
+        }
+        cordsEdited_[l] = edited;
     }
 
     mod_.updateBlock();
@@ -697,7 +784,8 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         const float semis = modv(l, ModDest::Pitch) * modscale::kPitchSemitonesAtFullScale
                           + modv(l, ModDest::FinePitch)
                                 * modscale::kFinePitchCentsAtFullScale * 0.01f
-                          + bendSemis;
+                          + bendSemis
+                          + (edits_[l] != nullptr ? edits_[l]->fineCents * 0.01f : 0.0f);
         if (semis != 0.0f && baseInc_[l] != 0) {
             double ratio = std::exp2(static_cast<double>(semis) / 12.0);
             if (!(ratio > 0.0)) ratio = 1.0;
@@ -713,13 +801,17 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         // --- filter frequency: THE MORPH AXIS, and the one live filter control ---------------
         float freqSum = baseFreq01_[l]
                       + modv(l, ModDest::FilterFreq) * modscale::kFilterFreqSpanAtFullScale;
-        if (const PlayerEdits* e = edits_[l]) {
+        const LayerEdits* e = edits_[l];
+        float envDepth = allEdits_[l] != nullptr ? allEdits_[l]->filterEnvAmount : 0.0f;
+        if (e != nullptr) {
             // Turning the cutoff DOWN starts from what is heard. A layer whose stored cutoff plus
             // its filter knob comes to more than fully open would otherwise eat the first part of
             // the turn and the control would feel dead.
             if (e->filterFreq01 < 0.0f && freqSum > 1.0f) freqSum = 1.0f;
-            freqSum += e->filterFreq01 + e->filterEnvAmount * filtEnv_.level(l);
+            freqSum += e->filterFreq01;
+            envDepth += e->filterEnvAmount;
         }
+        freqSum += envDepth * filtEnv_.level(l);
         const float freq = clampf(freqSum, 0.0f, 1.0f);
         laneFreq01_[l] = freq;
         if (laneModel_[l] > 0) {
@@ -736,7 +828,12 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         else if (volMod != 0.0f)
             gain *= clampf(1.0f + volMod * modscale::kAmpVolumeGainOffsetAtFullScale,
                            0.0f, modscale::kAmpVolumeGainCeiling);
-        const float pan = basePan_[l] + panMod * modscale::kAmpPanUnitsAtFullScale;
+        // Level and On/Off, ramped over a few milliseconds so a switch does not click.
+        const float wanted = e == nullptr ? 1.0f : (e->enable < 0 ? 0.0f : e->gain);
+        editGain_[l] += clampf(wanted - editGain_[l], -0.1f, 0.1f);
+        gain *= editGain_[l];
+        const float pan = basePan_[l] + panMod * modscale::kAmpPanUnitsAtFullScale
+                        + (e != nullptr ? e->pan : 0.0f);
         if (pan != 0.0f) {
             float pl = 1.0f, pr = 1.0f;
             panGains(pan, pl, pr);
@@ -752,14 +849,19 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         // --- LFO rates ------------------------------------------------------------------------
         // The cord moves the hardware's rate INDEX, not the frequency: the index-to-Hz curve is
         // exponential, so a fixed amount has to mean a fixed interval at both ends of the range.
-        const float r1 = modv(l, ModDest::Lfo1Rate);
-        if (r1 != 0.0f)
-            lfo1_.setRateHz(l, lfoRateFromIndex(baseLfoIndex_[0][l]
-                                                + r1 * modscale::kLfoRateIndexAtFullScale));
-        const float r2 = modv(l, ModDest::Lfo2Rate);
-        if (r2 != 0.0f)
-            lfo2_.setRateHz(l, lfoRateFromIndex(baseLfoIndex_[1][l]
-                                                + r2 * modscale::kLfoRateIndexAtFullScale));
+        for (int n = 0; n < 2; ++n) {
+            const float cords = modv(l, n == 0 ? ModDest::Lfo1Rate : ModDest::Lfo2Rate);
+            const float knob  = e != nullptr ? e->lfo[n].rateIndex : 0.0f;
+            const bool  moved = cords != 0.0f || knob != 0.0f;
+            // Back to the preset's own rate once nothing is moving it, or the macro knob's last
+            // position would stay in the sound after the knob is centred again.
+            if (moved || lfoRateMoved_[n][l])
+                (n == 0 ? lfo1_ : lfo2_).setRateHz(
+                    l, moved ? lfoRateFromIndex(baseLfoIndex_[n][l] + knob
+                                                + cords * modscale::kLfoRateIndexAtFullScale)
+                             : program_[l]->lfo[n].rateHz);
+            lfoRateMoved_[n][l] = moved;
+        }
     }
 }
 
@@ -771,7 +873,17 @@ void VoiceGroup<Lanes>::renderChunk(int len) noexcept {
     if (anyModulated_) updateModulation(len);
 
     for (int l = 0; l < Lanes; ++l) {
-        if (!active_[l] || silent_[l]) {
+        // `Sustain` is where `arm` parked it: a key-up or a steal has moved it on, and then the
+        // note must never start.
+        if (active_[l] && waitSamples_[l] > 0 && env_.stage(l) == EnvStage::Sustain) {
+            // Waiting out the layer's start delay. Counted in chunks, so the note can start up to
+            // 0.7 ms late and never early.
+            waitSamples_[l] -= len;
+            for (int n = 0; n < len; ++n) { srcL_[l][n] = 0.0f; srcR_[l][n] = 0.0f; }
+            if (waitSamples_[l] <= 0) beginSounding(l);
+            continue;
+        }
+        if (!active_[l] || silent_[l] || waitSamples_[l] > 0) {
             for (int n = 0; n < len; ++n) { srcL_[l][n] = 0.0f; srcR_[l][n] = 0.0f; }
             continue;
         }

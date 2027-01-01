@@ -203,6 +203,7 @@ bool isNoteOnLatchedId(const juce::String& parameterId)
             }
         for (int m = 1; m <= p::kNumMacros; ++m)
             collect(p::kMacroSpecs, p::kNumMacroSpecs, 0, 0, m);
+        collect(p::kPerformanceSpecs, p::kNumPerformanceSpecs, 0, 0, 0);
 
         return ids;
     }();
@@ -310,6 +311,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout buildParameterLayout()
             }
         }
 
+        layout.add(std::move(g));
+    }
+
+    // --- Performance strip envelopes --------------------------------------------------------
+    // LAST, so that no parameter that existed before them changes its place in a host's list.
+    {
+        auto g = std::make_unique<juce::AudioProcessorParameterGroup>("perf", "Performance Envelopes", "|");
+        addGrouped(*g, p::kPerformanceSpecs, p::kNumPerformanceSpecs, 0, 0, 0, "perf");
         layout.add(std::move(g));
     }
 

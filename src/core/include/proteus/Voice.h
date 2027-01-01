@@ -266,17 +266,24 @@ public:
     {
         macroOffsets_[lane] = perDest;
     }
-    /// Same lifetime rule: both outlive the group. `edits` is null for a part the editor's knobs
-    /// do not reach.
-    void setLaneContext(int lane, const PlayerEdits* edits, const PartControllers* controls) noexcept
+    /// Same lifetime rule: all three outlive the voice. `edits` is null for a layer with no tab,
+    /// `all` for a part the editor's knobs do not reach.
+    void setLaneContext(int lane, const LayerEdits* edits, const PerformanceEdits* all,
+                        const PartControllers* controls) noexcept
     {
         edits_[lane]    = edits;
+        allEdits_[lane] = all;
         controls_[lane] = controls;
     }
 
 private:
+    /// Starts the LFOs, the matrix and the envelopes of a lane whose sample is ready. At note-on,
+    /// or later when the layer has a start delay.
+    void beginSounding(int lane) noexcept;
     /// Applies one lane's note-on-latched destinations while the voice is being started.
     void applyNoteOnModulation(int lane, const LayerProgram& program) noexcept;
+    /// The auxiliary envelope's level onto its three sources, scaled by the page's Amount.
+    void setAuxSources(int lane) noexcept;
     /// One envelope as this note plays it: the preset's, moved by its cords and the player.
     EnvShape shapeFor(int lane, const LayerProgram& program, int slot) const noexcept;
     /// Runs the filter over the chunk pass 1 just produced. Returns with srcL_/srcR_
@@ -350,7 +357,13 @@ private:
     /// costs no patch-cord slot: a preset using all 24 of its cords still answers the knobs.
     /// Null until the engine sets it, and a null pointer simply means no macro contribution.
     const float* macroOffsets_[Lanes]{};
-    const PlayerEdits*     edits_[Lanes]{};
+    const LayerEdits*       edits_[Lanes]{};
+    const PerformanceEdits* allEdits_[Lanes]{};
+    EnvShape fallbackEnv_[Lanes]{};      ///< for a layer with no volume envelope of its own
+    int      waitSamples_[Lanes]{};      ///< start delay still to run; the lane is silent until 0
+    float    editGain_[Lanes]{};         ///< Level and On/Off as heard now, ramped to where they are set
+    bool     cordsEdited_[Lanes]{};      ///< the running cords differ from the preset's
+    bool     lfoRateMoved_[2][Lanes]{};  ///< the running rate differs from the preset's
     const PartControllers* controls_[Lanes]{};
     std::uint32_t rng_ = 0x9E3779B9u;   ///< note-on random sources and noise; never zero
     float nextRandom01() noexcept {

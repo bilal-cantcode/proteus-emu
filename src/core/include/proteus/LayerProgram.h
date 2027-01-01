@@ -23,19 +23,68 @@
 
 namespace proteus {
 
-/// What the player has changed since the preset was loaded, as DIFFERENCES from the preset.
-///
-/// Differences, because every layer of a preset has its own filter and envelopes and there is one
-/// set of knobs. Adding the knob's movement to each layer keeps the layers' relationships, and with
-/// nothing touched every field is neutral and the preset plays exactly as stored.
-struct PlayerEdits {
-    int   filterType{-1};        ///< 1..50 replaces every layer's filter; -1 leaves them alone
+// What the player has changed since the preset was loaded, as DIFFERENCES from the preset. With
+// nothing touched every field is neutral and the preset plays exactly as stored (ADR 0007).
+
+/// One row of the patch-cord page. -1 leaves that end of the stored cord alone.
+struct CordEdit {
+    std::int8_t source{-1};      ///< a ModSource
+    std::int8_t dest{-1};        ///< a ModDest
+    float       amount01{0.0f};  ///< added to the stored amount
+    bool operator==(const CordEdit&) const = default;
+};
+
+/// The Synth page's L1..L4 tabs: each edits that one layer of the preset and no other.
+struct LayerEdits {
+    int   filterType{-1};        ///< 1..50 replaces the layer's filter; -1 leaves it alone
     float filterFreq01{0.0f};
     float filterQ01{0.0f};
-    /// [0] volume envelope, [1] filter envelope; attack, hold, decay, sustain, release, each 0..1.
-    float env[2][5]{};
+    /// Indexed by ProgramEnv, then attack, hold, decay, sustain, release, each in 0..1 units.
+    float env[3][5]{};
     float filterEnvAmount{0.0f}; ///< extra filter-envelope-to-cutoff depth, -1..1
+    /// -1..1. Scales what the auxiliary envelope sends down the layer's cords: -1 is none of it,
+    /// +1 is twice as much. The aux envelope has no fixed destination to add depth to.
+    float auxEnvAmount{0.0f};
+
+    float coarseSemis{0.0f};
+    float fineCents{0.0f};
+    float startDelaySeconds{0.0f};
+
+    float gain{1.0f};            ///< the Level knob, multiplied into the layer's own volume
+    float pan{0.0f};             ///< added, in the hardware's -64..+63 units
+    std::int8_t enable{0};       ///< -1 the player switched the layer off, +1 on, 0 untouched
+
+    struct Lfo {
+        float rateIndex{0.0f};   ///< in the hardware's 0..127 rate steps
+        int   shape{-1};         ///< an LfoSettings::shapeIndex; -1 leaves it alone
+        float delaySeconds{0.0f};
+        float variation{0.0f};   ///< 0..1
+        bool operator==(const Lfo&) const = default;
+    } lfo[2];
+
+    bool     anyCord{false};     ///< false means `cord` is all neutral and need not be looked at
+    CordEdit cord[kUserCordCount]{};
+    bool operator==(const LayerEdits&) const = default;
 };
+
+/// The performance strip's envelope pages, which move EVERY layer of the preset alike, including
+/// the ones past the fourth that have no tab.
+struct PerformanceEdits {
+    float env[2][5]{};           ///< volume and filter envelope, as LayerEdits::env
+    float filterEnvAmount{0.0f};
+    bool operator==(const PerformanceEdits&) const = default;
+};
+
+inline constexpr int kEditLayers = 4;
+
+struct PlayerEdits {
+    LayerEdits       layer[kEditLayers]{};
+    PerformanceEdits all{};
+    bool operator==(const PlayerEdits&) const = default;
+};
+
+/// What a cord is once the player's edit of its row is applied.
+[[nodiscard]] ModCord editedCord(const ModCord& stored, const CordEdit& edit) noexcept;
 
 /// The performance controls one part is receiving right now.
 struct PartControllers {

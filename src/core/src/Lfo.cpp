@@ -1,5 +1,6 @@
 #include "proteus/Lfo.h"
 
+#include "proteus/ParameterIds.h"
 #include "proteus/PresetParams.h"
 
 #include <cmath>
@@ -81,6 +82,44 @@ float lfoIndexFromRate(float hz) noexcept {
     return i < 0.0f ? 0.0f : (i > 127.0f ? 127.0f : i);
 }
 
+float lfoDelayFromIndex(float index0to127) noexcept {
+    const float i = index0to127 < 0.0f ? 0.0f : (index0to127 > 127.0f ? 127.0f : index0to127);
+    return 0.14875f * (std::pow(2.0f, i / 17.6f) - 1.0f);
+}
+
+float lfoIndexFromDelay(float seconds) noexcept {
+    if (!(seconds > 0.0f)) return 0.0f;
+    const float i = 17.6f * std::log2(1.0f + seconds / 0.14875f);
+    return i > 127.0f ? 127.0f : i;
+}
+
+namespace {
+/// In `params::kLfoShapes` order.
+constexpr std::uint8_t kShapeForChoice[] = {
+    static_cast<std::uint8_t>(LfoShape::Triangle),    static_cast<std::uint8_t>(LfoShape::Sine),
+    static_cast<std::uint8_t>(LfoShape::Sawtooth),    static_cast<std::uint8_t>(LfoShape::Square),
+    static_cast<std::uint8_t>(LfoShape::Pulse33),     static_cast<std::uint8_t>(LfoShape::Pulse25),
+    static_cast<std::uint8_t>(LfoShape::Random),      kLfoShapeRandomSmooth,
+    static_cast<std::uint8_t>(LfoShape::Pulse16),     static_cast<std::uint8_t>(LfoShape::Pulse12),
+    static_cast<std::uint8_t>(LfoShape::PatOctaves),  static_cast<std::uint8_t>(LfoShape::PatFifthOctave),
+    static_cast<std::uint8_t>(LfoShape::PatSus4Trip), static_cast<std::uint8_t>(LfoShape::PatNeener),
+    static_cast<std::uint8_t>(LfoShape::Sine12),      static_cast<std::uint8_t>(LfoShape::Sine135),
+    static_cast<std::uint8_t>(LfoShape::SinePlusNoise), static_cast<std::uint8_t>(LfoShape::HemiQuaver),
+};
+constexpr int kNumShapeChoices = static_cast<int>(sizeof(kShapeForChoice));
+static_assert(kNumShapeChoices == static_cast<int>(params::kNumLfoShapes));
+}  // namespace
+
+std::uint8_t lfoShapeForChoice(int choice) noexcept {
+    return kShapeForChoice[choice >= 0 && choice < kNumShapeChoices ? choice : 0];
+}
+
+int lfoChoiceForShape(std::uint8_t shapeIndex) noexcept {
+    for (int c = 0; c < kNumShapeChoices; ++c)
+        if (kShapeForChoice[c] == shapeIndex) return c;
+    return 0;   // an unknown byte plays as a triangle, and so that is what the page shows
+}
+
 template <int Lanes>
 float LfoBank<Lanes>::shapeValue(std::uint8_t shapeIndex, float phase01,
                                  std::uint32_t& rng) noexcept {
@@ -141,11 +180,13 @@ void LfoBank<Lanes>::reset() noexcept {
     for (int lane = 0; lane < Lanes; ++lane) {
         phase_[lane]    = 0.0f;
         rateHz_[lane]   = 4.0815f;
+        rateScale_[lane] = 1.0f;
         value_[lane]    = 0.0f;
         delay_[lane]    = 0;
         shape_[lane]    = static_cast<std::uint8_t>(LfoShape::Triangle);
         keySync_[lane]  = true;
         held_[lane]     = 0.0f;
+        heldBefore_[lane] = 0.0f;
         lastStep_[lane] = 0xFF;
         // A per-lane seed, so four lanes on the same random shape are not the same noise and a
         // reset reproduces exactly.
@@ -171,13 +212,13 @@ void LfoBank<Lanes>::noteOn(int lane, const LfoSettings& settings) noexcept {
     // LFO". A per-note multiplier on the rate, drawn once here, centred on 1 so variation 0 is
     // exactly the programmed rate. +-50% at variation 1.0, which is the widest reading of
     // "slightly different modulation rate" that still leaves the rate recognisable.
-    float rate = settings.rateHz;
+    rateScale_[lane] = 1.0f;
     if (settings.variation > 0.0f) {
         const std::uint32_t r = nextRandom(lane);
         const float u = static_cast<float>(static_cast<std::int32_t>(r)) * (1.0f / 2147483648.0f);
-        rate *= 1.0f + 0.5f * settings.variation * u;
+        rateScale_[lane] = 1.0f + 0.5f * settings.variation * u;
     }
-    rateHz_[lane] = clampRate(rate);
+    rateHz_[lane] = clampRate(settings.rateHz * rateScale_[lane]);
 
     const double delay = settings.delaySeconds > 0.0f ? settings.delaySeconds : 0.0f;
     delay_[lane] = static_cast<std::int32_t>(delay * sampleRate_);
@@ -194,7 +235,7 @@ void LfoBank<Lanes>::noteOff(int) noexcept {
 template <int Lanes>
 void LfoBank<Lanes>::setRateHz(int lane, float hz) noexcept {
     if (lane < 0 || lane >= Lanes) return;
-    rateHz_[lane] = clampRate(hz);
+    rateHz_[lane] = clampRate(hz * rateScale_[lane]);
 }
 
 template <int Lanes>
@@ -228,15 +269,18 @@ void LfoBank<Lanes>::advance(int samples) noexcept {
         const bool wrapped = phase_[lane] < before;
 
         const std::uint8_t shape = shape_[lane];
-        if (shape == static_cast<std::uint8_t>(LfoShape::Random)) {
+        if (shape == static_cast<std::uint8_t>(LfoShape::Random) || shape == kLfoShapeRandomSmooth) {
             // Sample and hold, once per cycle: the shape is a staircase, not noise.
             if (wrapped || lastStep_[lane] == 0xFF) {
                 std::uint32_t r = rng_[lane];
-                held_[lane] = shapeValue(shape, phase_[lane], r);
+                heldBefore_[lane] = held_[lane];
+                held_[lane] = shapeValue(static_cast<std::uint8_t>(LfoShape::Random), phase_[lane], r);
                 rng_[lane] = r;
                 lastStep_[lane] = 0;
             }
-            value_[lane] = held_[lane];
+            value_[lane] = shape == kLfoShapeRandomSmooth
+                               ? heldBefore_[lane] + (held_[lane] - heldBefore_[lane]) * phase_[lane]
+                               : held_[lane];
             continue;
         }
 

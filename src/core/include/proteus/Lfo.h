@@ -117,12 +117,14 @@ private:
 
     float         phase_[Lanes]{};       ///< [0,1)
     float         rateHz_[Lanes]{};
+    float         rateScale_[Lanes]{};   ///< this note's Variation, 1 when there is none
     float         value_[Lanes]{};
     std::int32_t  delay_[Lanes]{};       ///< samples left before the wave starts
     std::uint8_t  shape_[Lanes]{};
     bool          keySync_[Lanes]{};
     /// Sample-and-hold state for the random shapes, and the step index for the patterned ones.
     float         held_[Lanes]{};
+    float         heldBefore_[Lanes]{};  ///< where a smooth random slides from
     std::uint8_t  lastStep_[Lanes]{};
     std::uint32_t rng_[Lanes]{};
 };
@@ -138,6 +140,19 @@ using LfoQuad = LfoBank<4>;
 /// 0.00063 Hz including both endpoints (docs/12 §5): index 0 is 0.081 Hz and index 127 is
 /// 18.147 Hz. A formula, not a table.
 [[nodiscard]] float lfoRateFromIndex(float index0to127) noexcept;
+
+/// The LFO Delay control's 0..127 in seconds, and back. Fitted to the 34 delays that presets present
+/// in both file formats store, to within 2%: 7 is 47 ms, 40 is 0.57 s, 79 is 3.2 s.
+[[nodiscard]] float lfoDelayFromIndex(float index0to127) noexcept;
+[[nodiscard]] float lfoIndexFromDelay(float seconds) noexcept;
+
+/// Our own extra shape: random, but sliding from one value to the next. No preset stores it.
+inline constexpr std::uint8_t kLfoShapeRandomSmooth = 17;
+
+/// Between the shape list a player chooses from (`params::kLfoShapes`, append-only) and the shape
+/// index the record and the engine use.
+[[nodiscard]] std::uint8_t lfoShapeForChoice(int choice) noexcept;
+[[nodiscard]] int          lfoChoiceForShape(std::uint8_t shapeIndex) noexcept;
 
 /// The inverse, for modulating the rate. A `LFO n Rate` cord moves the INDEX, not the frequency,
 /// because the curve is strongly non-linear and a fixed cord amount has to mean a fixed musical

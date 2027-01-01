@@ -257,6 +257,11 @@ inline constexpr int kUserCordCount = 24;
 
 [[nodiscard]] const char* modDestName(ModDest d) noexcept;
 
+/// False for the entries of the two lists that this engine does not act on yet, so the patch-cord
+/// page can grey them out instead of offering a choice that would do nothing.
+[[nodiscard]] bool isModSourceLive(ModSource s) noexcept;
+[[nodiscard]] bool isModDestLive(ModDest d) noexcept;
+
 /// How often a destination may move.
 ///
 /// There is no `Sample`. See the header: the filter's control block is 32 samples and the voice's
@@ -400,6 +405,13 @@ public:
     /// hardware's "the PatchCord amounts themselves can be controlled by any modulation source",
     /// and it is why the destination list ends with 24 entries.
     [[nodiscard]] float effectiveAmount(int lane, std::size_t cordIndex) const noexcept;
+
+    /// Moves one running cord's own amount, for the patch-cord page's Amount slider under a held
+    /// note. Its source and destination stay as they were latched.
+    void setCordAmount(int lane, std::size_t cordIndex, float amount01) noexcept {
+        if (lane >= 0 && lane < Lanes && cordIndex < count_[lane])
+            cord_[lane][cordIndex].amount01 = amount01;
+    }
 
     [[nodiscard]] std::size_t cordCount(int lane) const noexcept { return count_[lane]; }
     [[nodiscard]] const ModCord& cord(int lane, std::size_t i) const noexcept {

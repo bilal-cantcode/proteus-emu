@@ -216,6 +216,55 @@ bool isNoteOnSource(ModSource s) noexcept {
     }
 }
 
+bool isModSourceLive(ModSource s) noexcept {
+    switch (s) {
+        case ModSource::ReleaseVelocity:
+        case ModSource::Pedal:
+        case ModSource::PresetLagOut:
+        case ModSource::PresetRampOut:
+        case ModSource::FootSwitch1:
+        case ModSource::FootSwitch2:
+        case ModSource::FootSwitch3:
+        case ModSource::FootSwitchFlipFlop1:
+        case ModSource::FootSwitchFlipFlop2:
+        case ModSource::FootSwitchFlipFlop3:
+        case ModSource::MidiVolume:
+        case ModSource::MidiPan:
+        case ModSource::KeyGlide:
+        case ModSource::ClockOctalWhole:
+        case ModSource::ClockQuadWhole:
+        case ModSource::ClockDoubleWhole:
+        case ModSource::ClockWhole:
+        case ModSource::ClockHalf:
+        case ModSource::ClockQuarter:
+        case ModSource::ClockEighth:
+        case ModSource::ClockSixteenth:
+        case ModSource::ProcFlipFlop:
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool isModDestLive(ModDest d) noexcept {
+    switch (d) {
+        case ModDest::KeySustain:
+        case ModDest::Glide:
+        case ModDest::ChorusAmount:
+        case ModDest::SampleLoop:
+        case ModDest::SampleRetrigger:
+        case ModDest::RealtimeCrossfade:
+        case ModDest::FilEnvTrigger:
+        case ModDest::AuxEnvTrigger:
+        case ModDest::Lfo1Trigger:
+        case ModDest::Lfo2Trigger:
+        case ModDest::ProcFlipFlop:
+            return false;
+        default:
+            return true;
+    }
+}
+
 ModRate modDestRate(ModDest d) noexcept {
     switch (d) {
         // The manual marks these note-on, with a leading apostrophe on its own list for the two

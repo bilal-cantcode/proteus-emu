@@ -3,13 +3,7 @@
 // SCOPE. This file owns the JUCE side and nothing else (ADR 0001). All the DSP is in src/core;
 // this class slices the block, feeds `proteus::VoiceEngine` and gets out of the way.
 //
-// WHAT IS CONNECTED AND WHAT IS NOT, stated plainly because the parameter contract is far ahead of
-// the engine. 597 parameters exist and are frozen; the engine behind them is being built. The
-// parameters that actually reach the engine today are listed at the top of PluginProcessor.cpp.
-// Everything else is inert: the value is stored, automated and recalled correctly, and changing it
-// changes nothing audible yet. A fake connection would be worse than an honest gap, because a
-// player would spend a set wondering why a control does nothing in particular rather than nothing
-// at all.
+// WHAT IS CONNECTED AND WHAT IS NOT is listed at the top of PluginProcessor.cpp.
 //
 // WHAT processBlock IS ALLOWED TO DO (docs/11-live-performance.md). It reads atomics, splits the
 // block at MIDI event positions, renders, applies a smoothed gain and stores telemetry. It does
@@ -103,6 +97,13 @@ public:
     }
 
     std::function<void()> onPatternChanged;
+
+    /// How many layers part 1's preset has, and so how many of the Synth page's tabs have something
+    /// to edit. Kits can have over ninety; the tabs are the first four.
+    [[nodiscard]] int editableLayerCount() const noexcept { return layerCount.load(std::memory_order_relaxed); }
+    /// True when one of a layer's patch cords takes one of these sources somewhere. An LFO or an
+    /// envelope no cord uses makes no sound however it is set, and its panel says so.
+    [[nodiscard]] bool anyCordUses(int layer1Based, std::initializer_list<proteus::ModSource>) const noexcept;
 
     /// What the selected preset's own arpeggiator block says, and where it came from. Empty when
     /// no preset is selected or no `.syx` dump for it was found. Message thread only; the Arp
@@ -204,18 +205,60 @@ private:
     };
     EngineParams engineParams{};
 
-    /// The on-screen filter and envelope controls that EDIT the loaded preset, and the value each
-    /// one has when the preset is untouched. The engine is given the DIFFERENCE, so loading a
-    /// preset, which moves these knobs, is not mistaken for the player turning them.
-    enum EditControl { kEditType, kEditFreq, kEditQ,
-                       kEditVolA, kEditVolH, kEditVolD, kEditVolS, kEditVolR,
-                       kEditFilA, kEditFilH, kEditFilD, kEditFilS, kEditFilR, kEditFilAmount,
-                       kNumEditControls };
-    std::array<std::atomic<float>*, kNumEditControls> editParam{};
-    std::array<std::atomic<float>, kNumEditControls>  editBaseline{};
-    /// False while a preset is being published, when knobs and baselines disagree.
-    std::atomic<bool> editsReady{ false };
+    // --- the Synth page's edits (ADR 0007) ------------------------------------------------------
+    //
+    // Every control of every layer tab, and the value each one has when the preset is untouched. The
+    // engine is given the DIFFERENCE, so loading a preset, which moves these knobs, is not mistaken
+    // for the player turning them.
+
+    /// One layer's controls in their own units, in `kLayerSpecs` order, then its 24 cord rows.
+    struct LayerPanel {
+        std::array<float, params::kNumLayerSpecs> control{};
+        struct Cord { float source{ 0.0f }, dest{ 0.0f }, amount{ 0.0f }; };
+        std::array<Cord, params::kNumCords> cord{};
+    };
+    template <typename T> struct LayerStore {
+        std::array<T, params::kNumLayerSpecs> control{};
+        std::array<std::array<T, 3>, params::kNumCords> cord{};    ///< source, dest, amount
+    };
+    std::array<LayerStore<std::atomic<float>*>, params::kNumLayers> layerParam{};
+    std::array<LayerStore<std::atomic<float>>, params::kNumLayers>  layerBaseline{};
+    std::array<std::atomic<float>*, params::kNumPerformanceSpecs>   performanceParam{};
+    std::atomic<int> layerCount{ 0 };
+
+    /// What a layer's page shows when nothing has been touched. THE ONE PLACE that turns a preset into
+    /// knob positions: both the knobs and the baselines are written from it, so they cannot disagree.
+    [[nodiscard]] static LayerPanel panelFor(const proteus::LayerProgram*, int layer1Based);
+    /// The preset's layer, or null when it has no such layer or its record did not read.
+    [[nodiscard]] const proteus::LayerProgram* layerOf(int presetIndex, int layer1Based) const;
+    /// Calls `fn(parameter, atomic baseline, value)` for every control on all four tabs.
+    template <typename Fn> void forEachLayerControl(int presetIndex, Fn&& fn);
     void publishEditBaseline(int presetIndex);
+    /// A reloaded session keeps the knob positions it was saved with, and against its preset's own
+    /// values those are the player's edits. An older session's are converted first.
+    void adoptRestoredKnobs();
+    /// What the knobs say the player has changed. Audio thread; reads atomics only.
+    [[nodiscard]] proteus::PlayerEdits readPlayerEdits() const noexcept;
+
+    /// Held while knobs and baselines are being rewritten and so disagree. The audio thread leaves the
+    /// edits alone meanwhile, and starts a clean set for the new preset when it sees the generation move.
+    struct EditPublish {
+        explicit EditPublish(ProteusEmuProcessor& p) : owner(p)
+        {
+            owner.editPublishers.fetch_add(1, std::memory_order_acq_rel);
+            owner.editGeneration.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~EditPublish() { owner.editPublishers.fetch_sub(1, std::memory_order_acq_rel); }
+        ProteusEmuProcessor& owner;
+    };
+    std::atomic<int>           editPublishers{ 0 };
+    std::atomic<std::uint32_t> editGeneration{ 0 };
+    std::uint32_t              seenEditGeneration{ 0 };   ///< audio thread only
+    /// False until a preset's values are in the baselines, and again while a restored session waits
+    /// for its bank: until then there is nothing to measure an edit against.
+    std::atomic<bool> editsValid{ false };
+    /// The session just restored was saved before the layers could be edited one at a time.
+    std::atomic<bool> legacyKnobs{ false };
 
     /// Per-part parameter pointers, resolved once in the constructor for the same reason
     /// `engineParams` is: `getRawParameterValue` hashes a string and has no business on the audio
@@ -394,6 +437,8 @@ private:
     /// Finds every `.exb` under a banks folder. Loader thread; a directory walk is file IO and
     /// docs/11 keeps that off the message thread.
     void scanRoms(const juce::File& banksFolder);
+    /// The half of `setBanksRoot` that does not load a bank: remembers the folder and scans its arps.
+    void adoptBanksFolder(const juce::File&);
 
     void publishPattern();
     static ArpPattern makeDefaultPattern();
@@ -519,10 +564,7 @@ public:
     /// thread, called from `setPartPreset`. Part 0 only: `kDeepEditParts` is 1, so only part 0
     /// has per-layer parameters to write into.
     ///
-    /// THIS IS DISPLAY, NOT YET CONTROL. The engine plays from the preset's compiled layer
-    /// programs, not from these parameters, so moving a knob afterwards does not change the
-    /// sound. Showing the patch's real numbers is still strictly better than showing numbers
-    /// belonging to nothing, and it is the half that has to exist first.
+    /// What the player changes afterwards reaches the engine as the difference from these values.
     void publishPresetToParameters(int presetIndex);
 
 private:
@@ -635,6 +677,8 @@ private:
     static void migrateStateToV2(juce::ValueTree& params);
     /// ADR 0006: force Classic into a tree written before the mode parameter existed.
     static void migrateStateToClassicMode(juce::ValueTree& params);
+    /// ADR 0007: the parameters a session older than version 4 has never heard of.
+    static void migrateStateToLayerEdits(juce::ValueTree& params);
     /// Master volume as a linear gain. Reads one atomic; safe from any thread.
     [[nodiscard]] float currentMasterGain() const noexcept;
     /// The voice-limit parameter, for the UI readout. Reads one atomic; safe from any thread.

@@ -163,6 +163,15 @@ void EnvelopeBank<Lanes>::noteOn(int lane, const EnvShape& shape) noexcept {
 }
 
 template <int Lanes>
+void EnvelopeBank<Lanes>::arm(int lane) noexcept {
+    for (int s = 0; s < kEnvSegments; ++s) {
+        shape_[lane].level[s]   = 0.0f;
+        shape_[lane].seconds[s] = 0.0f;
+    }
+    hold(lane, EnvStage::Sustain, 0.0f);
+}
+
+template <int Lanes>
 void EnvelopeBank<Lanes>::noteOff(int lane) noexcept {
     if (stage_[lane] == EnvStage::Idle || stage_[lane] == EnvStage::Finished) return;
     if (stage_[lane] == EnvStage::Rls1 || stage_[lane] == EnvStage::Rls2) return;

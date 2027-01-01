@@ -116,8 +116,12 @@ bool writeStateFixture(const juce::File& file, int version);
 /// whether loading a preset is mistaken for the player editing it.
 void checkLibrary(Report&, const Options&);
 
-/// The on-screen filter and envelope knobs against real presets: each must change the sound, and an
-/// edit must end with the preset it was made to.
+/// Every control of the Synth page on each of its four layer tabs, and the performance strip's
+/// envelope pages, against real presets: each must change the sound of its own layer and no other, an
+/// edit must end with the preset it was made to, and a saved session must bring it back.
 void checkPresetEdits(Report&, const Options&);
+
+/// A hash of what every sampled preset sounds like with nothing touched, for comparing two builds.
+void checkFingerprint(Report&, const Options&);
 
 }  // namespace proteus::rig

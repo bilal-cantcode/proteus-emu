@@ -15,6 +15,16 @@ constexpr float clampf(float v, float lo, float hi) noexcept {
 
 }  // namespace
 
+ModCord editedCord(const ModCord& stored, const CordEdit& edit) noexcept {
+    ModCord c = stored;
+    if (edit.source >= 0 && edit.source < static_cast<int>(ModSource::Count))
+        c.source = static_cast<ModSource>(edit.source);
+    if (edit.dest >= 0 && edit.dest < static_cast<int>(ModDest::Count))
+        c.dest = static_cast<ModDest>(edit.dest);
+    c.amount01 = clampf(c.amount01 + edit.amount01, -1.0f, 1.0f);
+    return c;
+}
+
 float envTimeFromRate01(float rate01, EnvRateLadder ladder) noexcept {
     if (!(rate01 > 0.0f)) return 0.0f;
     const float r = rate01 > 1.0f ? 1.0f : rate01;

@@ -155,6 +155,8 @@ public:
     void paint(juce::Graphics&) override;
     void setUiScale(float s) { uiScale = s; repaint(); }
     void setHeading(juce::String h) { heading = std::move(h); repaint(); }
+    /// A short line beside the heading, for what a player has to know before turning anything here.
+    void setNote(const juce::String& n) { if (n != note) { note = n; repaint(); } }
 
     /// The area inside the heading, where a subclass puts its children.
     [[nodiscard]] juce::Rectangle<int> contentArea() const;
@@ -164,7 +166,7 @@ protected:
     float uiScale{ 1.0f };
 
 private:
-    juce::String heading;
+    juce::String heading, note;
 };
 
 /// Builds the id of a layer parameter without every call site repeating the string shape.

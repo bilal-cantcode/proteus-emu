@@ -135,6 +135,9 @@ public:
 
     /// Starts `lane` from zero. Copies the shape; allocates nothing.
     void noteOn(int lane, const EnvShape& shape) noexcept;
+    /// Occupies `lane` at zero until `noteOn` is called on it: a note waiting out its start delay.
+    /// A key-up meanwhile finishes the lane, so a note whose key is already up never starts.
+    void arm(int lane) noexcept;
     /// Key-up: jump to Release 1 from wherever the envelope is, as the manual says.
     void noteOff(int lane) noexcept;
     /// Voice stealing: a short ramp to zero from the current level, then Finished.

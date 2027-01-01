@@ -245,10 +245,16 @@ public:
     void setFilterQ01(float q01) noexcept;
     void setFilterFreq01(float freq01) noexcept;
 
-    /// What the player has changed about the loaded preset, for the part the editor shows. Audio
-    /// thread, once per block. Neutral by default, and then presets play exactly as stored.
-    void setPlayerEdits(const PlayerEdits& edits) noexcept { edits_ = edits; }
-    [[nodiscard]] const PlayerEdits& playerEdits() const noexcept { return edits_; }
+    /// What the player has changed about part 1's preset. Audio thread, once per block. Neutral by
+    /// default, and then presets play exactly as stored.
+    void setPlayerEdits(const PlayerEdits& edits) noexcept { edits_[editSlot_] = edits; }
+    /// A new preset has arrived: notes from here on start with no edits, and notes still sounding
+    /// from the last one keep the edits they have instead of jumping back to their preset.
+    void beginPlayerEdits() noexcept {
+        editSlot_ = (editSlot_ + 1) % kEditSlots;
+        edits_[editSlot_] = PlayerEdits{};
+    }
+    [[nodiscard]] const PlayerEdits& playerEdits() const noexcept { return edits_[editSlot_]; }
     /// One part's wheels and pressure. Audio thread; a held note follows them.
     void setPartControllers(int part, const PartControllers& c) noexcept {
         if (part >= 0 && part < kNumParts) controllers_[part] = c;
@@ -342,6 +348,7 @@ private:
         std::uint8_t velocity{0};
         std::uint8_t part{0};
         std::uint8_t bus{0};
+        std::uint32_t layer{0};   ///< which of the preset's layers, 0-based
         float panTrim{0.0f};
         float gain{0.0f};
         bool valid{false};
@@ -363,7 +370,7 @@ private:
 
     void startVoice(int voice, int part, const SampleRef* sample, std::uint8_t rootKey,
                     std::uint8_t note, std::uint8_t velocity, float gain,
-                    const LayerProgram* program) noexcept;
+                    const LayerProgram* program, std::uint32_t layer) noexcept;
     void launchPending() noexcept;
 
     VoiceGroup<kLanes>& group(int voice) noexcept { return groups_[voice / kLanes]; }
@@ -389,15 +396,22 @@ private:
     void recomputeMacroOffsets() noexcept;
 
     float macroOffsets_[kNumParts][kNumModDests]{};
-    PlayerEdits     edits_{};
+    static constexpr int kEditSlots = 4;
+    PlayerEdits     edits_[kEditSlots]{};
+    int             editSlot_ = 0;
     PartControllers controllers_[kNumParts]{};
     /// Everything a lane has to be pointed at before its note starts. ONE function, called from
     /// both places a voice starts: the macros used to be wired in only one of them, the one that
     /// runs after a voice is stolen, so on an ordinary note the macro knobs did nothing.
-    void attachLane(int voice, int part) noexcept {
+    ///
+    /// The Synth page's four tabs are the preset's first four layers. Layers past the fourth, which
+    /// only kits have, answer the performance strip and have no page of their own.
+    void attachLane(int voice, int part, std::uint32_t layer) noexcept {
+        const PlayerEdits& e = edits_[editSlot_];
         group(voice).setLaneMacroOffsets(laneOf(voice), macroOffsets_[part]);
-        group(voice).setLaneContext(laneOf(voice), part == 0 ? &edits_ : nullptr,
-                                    &controllers_[part]);
+        group(voice).setLaneContext(laneOf(voice),
+                                    part == 0 && layer < kEditLayers ? &e.layer[layer] : nullptr,
+                                    part == 0 ? &e.all : nullptr, &controllers_[part]);
     }
     float macroValue_[kNumMacros]{};
     /// The part the knobs reach, or -1 for every part. Defaults to part 0, which is the only

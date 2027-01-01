@@ -150,6 +150,9 @@ public:
 
     /// Renders `blocks` blocks, delivering whatever is in the MIDI queue at its queued offset.
     RenderStats renderBlocks(int blocks);
+    /// When set, every rendered sample is appended here, left then right of each block. Two runs can
+    /// then be subtracted, which sees a change of pitch or phase that a level measurement cannot.
+    std::vector<float>* capture{ nullptr };
 
     /// Queues MIDI for the next block. `offset` is the sample within that block.
     void noteOn(int note, int velocity, int offset = 0);
