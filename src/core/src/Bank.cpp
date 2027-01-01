@@ -4,6 +4,8 @@
 #include <cmath>
 #include <utility>
 
+#include "proteus/FilterModel.h"
+#include "proteus/FilterTypeCode.h"
 #include "proteus/PresetParams.h"
 
 namespace proteus {
@@ -91,6 +93,64 @@ bool readRange(const ByteView& view, const Chunk& chunk, Bank::Range& out) {
         && view.readU8(chunk.payload() + kEtwLow + 1, out.lowFade)
         && view.readU8(chunk.payload() + kEtwLow + 2, out.highFade)
         && view.readU8(chunk.payload() + kEtwLow + 3, out.high);
+}
+
+/// What a cord is worth when the preset loads: its stored amount plus whatever the preset's own knobs
+/// add to it. Many cords are stored at zero and brought up by a second cord that points at their
+/// amount.
+float amountAtLoad(const LayerProgram& program, std::size_t cord) noexcept {
+    float amount = program.cords.cord[cord].amount01;
+    for (std::size_t i = 0; i < program.cords.count; ++i) {
+        const ModCord& on = program.cords.cord[i];
+        if (cordAmountIndex(on.dest) != static_cast<int>(cord) + 1) continue;
+        for (int k = 0; k < kNumRealtimeControllers; ++k)
+            if (on.source == realtimeControllerSource(k))
+                amount += on.amount01 * program.controller01[k];
+    }
+    return amount;
+}
+
+/// How far above its plain level a layer could be driven, at most, by its filter and by the cords
+/// into its amplifier. For the level a preset has BEFORE it has been measured, which has to err
+/// towards quiet: without this, one preset in 24 went over full scale on it, one of them by 16x.
+float mostItCouldRise(const LayerProgram& program) noexcept {
+    float resonance = program.filterQ01, lift = 0.0f;
+    for (std::size_t i = 0; i < program.cords.count; ++i) {
+        const ModCord& c = program.cords.cord[i];
+        if (c.source == ModSource::Off) continue;
+        if (c.dest != ModDest::FilterRes && c.dest != ModDest::AmpVolume) continue;
+        float most = amountAtLoad(program, i);
+        bool  knob = false;
+        for (int k = 0; k < kNumRealtimeControllers; ++k)
+            if (c.source == realtimeControllerSource(k)) { most *= program.controller01[k]; knob = true; }
+        // The "<" forms only ever take away; every other source reaches 1.
+        const bool lessOnly = c.source == ModSource::VelocityLess || c.source == ModSource::VolEnvLess
+                           || c.source == ModSource::FilEnvLess   || c.source == ModSource::AuxEnvLess;
+        // The wheels and pressure are at rest until someone moves them.
+        const bool atRest = c.source == ModSource::ModWheel || c.source == ModSource::PitchWheel
+                         || c.source == ModSource::Pressure;
+        if (lessOnly) most = std::max(0.0f, -most);
+        if (atRest || (!knob && most < 0.0f && c.source != ModSource::Lfo1Bipolar
+                       && c.source != ModSource::Lfo2Bipolar))
+            most = 0.0f;
+        (c.dest == ModDest::FilterRes ? resonance : lift) += std::fabs(most) * (knob && most < 0.0f ? -1.0f : 1.0f);
+    }
+    resonance = std::min(1.0f, std::max(0.0f, resonance));
+
+    float amp = std::min(modscale::kAmpVolumeGainCeiling, 1.0f + std::max(0.0f, lift));
+    if (program.risesFromSilence)
+        amp = std::pow(10.0f, 0.05f * std::min(10.0f, program.volumeDb + 96.0f * std::max(0.0f, lift)));
+
+    const int model = filterTypeForCode(program.filterTypeCode).modelIndex;
+    float filter = 1.0f;
+    if (model > 0) {
+        const FilterModel& m = filterModel(model);
+        if (m.qIsGain)         filter = std::pow(10.0f, 0.05f * std::max(0.0f, 47.6f * resonance - 24.0f));
+        else if (m.cls == FilterClass::VOW) filter = 5.0f + 4.0f * resonance;
+        else if (m.qStops > 0) filter = 3.0f + 4.0f * resonance;      // the peaky ones
+        else                   filter = 1.2f + 6.0f * resonance;
+    }
+    return amp * filter;
 }
 
 }  // namespace
@@ -195,23 +255,25 @@ void Bank::computePresetTrims() noexcept {
             if (program == nullptr || !program->valid) continue;
             float slope = 0.0f;
             for (std::size_t ci = 0; ci < program->cords.count; ++ci) {
-                const ModCord& cord = program->cords.cord[ci];
+                ModCord cord = program->cords.cord[ci];
+                cord.amount01 = amountAtLoad(*program, ci);
                 if (!cord.isActive()) continue;
                 const bool fromVelocity = cord.source == ModSource::VelocityPlus
                                           || cord.source == ModSource::VelocityBipolar
                                           || cord.source == ModSource::VelocityLess;
                 if (!fromVelocity) continue;
 
-                // Velocity into the FILTER is the third cause, and the least obvious: Freq is the
-                // morph axis and a Z-plane model's passband gain is not flat along it, so moving
-                // the morph with velocity moves the LEVEL too, and not monotonically.
-                // `Proteus X Composer`'s `Mute Gtr vsw` peaks at velocity 96 and is 1.4x quieter
-                // at 127. 726 presets (9.9%) have one.
-                if (cord.dest == ModDest::FilterFreq || cord.dest == ModDest::FilterRes) {
+                // Velocity into ANYTHING ELSE is the third cause. Into the filter it moves the
+                // morph, and a Z-plane model's gain is not flat along that; into the sample start
+                // it skips the attack that a softer note plays; into an attack rate, a pitch or
+                // another cord it does the same by other roads. `Proteus X Composer`'s
+                // `Mute Gtr vsw` peaks at velocity 96 and is 1.4x quieter at 127.
+                // Panning is left out: it moves the level by no more than it was already counted.
+                if (cord.dest == ModDest::AmpPan) continue;
+                if (cord.dest != ModDest::AmpVolume) {
                     velocitySwitched = true;
                     break;
                 }
-                if (cord.dest != ModDest::AmpVolume) continue;
                 slope += cord.source == ModSource::VelocityBipolar
                              ? 2.0f * cord.amount01   // spans -1..+1 over the same travel
                              : cord.amount01;
@@ -243,6 +305,8 @@ void Bank::computePresetTrims() noexcept {
                     gain = program->volumeDb <= -96.0f
                                ? 0.0f
                                : std::pow(10.0f, program->volumeDb * 0.05f);
+                    if (program->risesFromSilence) gain = 1.0f;     // all of it is in the next line
+                    gain *= mostItCouldRise(*program);
                     pan = panBoost(program->pan);
                 }
                 for (std::uint32_t zi = 0; zi < layer.zoneCount && started < kMaxZonesPerNote; ++zi) {
@@ -293,6 +357,7 @@ void Bank::clear() noexcept {
     silentZones_ = 0;
     multisetups_ = 0;
     loaded_ = false;
+    levelsCalibrated_ = false;
     hasInfo_ = false;
     pool_.clear();
     map_.close();
