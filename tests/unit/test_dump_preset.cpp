@@ -5,11 +5,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
 
+#include "proteus/Bank.h"
 #include "proteus/DumpPreset.h"
+#include "proteus/LayerProgram.h"
 #include "proteus/PresetParams.h"
 
 using namespace proteus;
@@ -111,13 +114,84 @@ TEST_CASE("applying a dump layer keeps what belongs to the samples", "[dump]") {
     CHECK(keep.envelope[0].stage[0].rate01 == Catch::Approx(0.9f));
 }
 
-TEST_CASE("glide times are the printed ones", "[dump]") {
-    CHECK(glideSecondsPerOctave(0) == 0.0f);
-    CHECK(glideSecondsPerOctave(1) == Catch::Approx(0.002f));
-    CHECK(glideSecondsPerOctave(127) == Catch::Approx(32.738f));
-}
-
 TEST_CASE("every preset dump in the library decodes", "[dump][corpus]") {
     if (library().size() == 0) SKIP("PROTEUS_TEST_BANKS is not set.");
     CHECK(library().size() == 11904);
+}
+
+TEST_CASE("choosing a preset loads its dump's settings, every one of them", "[dump][corpus]") {
+    if (library().size() == 0) SKIP("PROTEUS_TEST_BANKS is not set.");
+    const std::string exb = std::string(std::getenv("PROTEUS_TEST_BANKS")) + "/exb/Vintage Pro/Vintage Pro.exb";
+    Bank converted, bank;
+    std::string error;
+    REQUIRE(converted.load(exb, error));
+    REQUIRE(bank.load(exb, error, &library()));
+
+    std::vector<std::string> names;
+    for (const auto& p : bank.presets()) names.push_back(p.name);
+    const auto origin = library().originOf(names);
+
+    int fromDump = 0, layers = 0, wrong = 0, changed = 0, named = 0;
+    for (std::size_t i = 0; i < bank.presets().size(); ++i) {
+        const Bank::Preset& p = bank.presets()[i];
+        if (!p.fromDump) continue;
+        ++fromDump;
+        CHECK(p.dumpRom == "VROM");
+        named += p.effects.a.algorithm != 0;
+        // Each layer of the loaded preset must be a layer of the dump, setting for setting.
+        const DumpPreset* d = nullptr;
+        {
+            std::vector<LayerParams> probe(p.layerCount);
+            for (std::uint32_t k = 0; k < p.layerCount; ++k) {
+                const LayerProgram& l = *bank.layerProgram(p.firstLayer + k);
+                probe[k].filter.typeCode = l.filterTypeCode;
+                probe[k].filter.frequency01 = l.filterFreq01;
+                probe[k].filter.q01 = l.filterQ01;
+            }
+            d = library().find(p.name, probe, origin).preset;
+        }
+        if (d == nullptr) { ++wrong; continue; }
+        for (std::uint32_t k = 0; k < p.layerCount; ++k) {
+            const LayerProgram& got = *bank.layerProgram(p.firstLayer + k);
+            const LayerProgram& was = *converted.layerProgram(p.firstLayer + k);
+            ++layers;
+            bool found = false;
+            for (const DumpLayer& want : d->layer) {
+                LayerParams w;
+                w.envelope[0] = EnvelopeParams{};
+                applyDumpLayer(want, w);
+                LayerProgram c;
+                compileLayerProgram(w, c);
+                applyInitialControllers([&] {
+                    static std::uint8_t knobs[16];
+                    for (int n = 0; n < 16; ++n) knobs[n] = d->controller[n] < 0 ? 255 : static_cast<std::uint8_t>(d->controller[n]);
+                    return std::cref(knobs);
+                }().get(), c);
+                bool same = c.filterTypeCode == got.filterTypeCode && c.filterFreq01 == got.filterFreq01
+                         && c.filterQ01 == got.filterQ01 && c.controllerFreq01 == got.controllerFreq01
+                         && c.cords.count == got.cords.count;
+                for (std::size_t n = 0; same && n < 24; ++n)
+                    same = c.cords.cord[n].source == got.cords.cord[n].source && c.cords.cord[n].dest == got.cords.cord[n].dest
+                        && c.cords.cord[n].amount01 == got.cords.cord[n].amount01;
+                for (int e = 1; same && e < 3; ++e)
+                    for (int n = 0; same && n < 6; ++n)
+                        same = c.env[e].level[n] == got.env[e].level[n] && c.env[e].seconds[n] == got.env[e].seconds[n];
+                for (int n = 0; same && n < 2; ++n)
+                    same = c.lfo[n].rateHz == got.lfo[n].rateHz && c.lfo[n].shapeIndex == got.lfo[n].shapeIndex;
+                found = found || same;
+            }
+            wrong += !found;
+            // A filter envelope that now runs more than a tenth faster or slower at some stage.
+            bool differs = false;
+            for (int n = 0; n < 6; ++n)
+                differs = differs || std::fabs(was.env[1].seconds[n] - got.env[1].seconds[n]) > 0.1f * (0.1f + was.env[1].seconds[n]);
+            changed += differs;
+        }
+    }
+    std::printf("\n[dump] Vintage Pro: %d of %zu presets from their dumps, %d layers, %d not matching a dump layer, "
+                "%d layers whose filter envelope times differ audibly from the converted copy, %d presets with a named effect\n",
+                fromDump, bank.presets().size(), layers, wrong, changed, named);
+    CHECK(fromDump >= 500);
+    CHECK(named == fromDump);
+    CHECK(wrong <= layers / 50);
 }

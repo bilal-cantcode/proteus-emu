@@ -1,6 +1,7 @@
 #include "proteus/PresetEffects.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <cstring>
 
 namespace proteus {
@@ -165,6 +166,43 @@ bool readPresetEffects(const sysex::PresetRecord& record, PresetEffects& out) no
                 static_cast<float>(std::clamp(amount, -100, 100)));
     }
     return true;
+}
+
+void approximateEffects(PresetEffects& fx, std::string_view category, std::string_view name) noexcept
+{
+    if (fx.a.algorithm != 0) return;
+
+    // The three-letter tag in front of most names, and the first three letters of the category word.
+    char tag[2][4] = {};
+    const auto lower3 = [](std::string_view from, char* to) {
+        for (std::size_t i = 0; i < 3 && i < from.size(); ++i)
+            to[i] = static_cast<char>(from[i] >= 'A' && from[i] <= 'Z' ? from[i] + 32 : from[i]);
+    };
+    if (name.size() > 3 && name[3] == ':') lower3(name, tag[0]);
+    lower3(category, tag[1]);
+    const auto is = [&](std::initializer_list<const char*> tags) {
+        for (const char* t : tags)
+            if (std::strcmp(tag[0], t) == 0 || (tag[0][0] == '\0' && std::strcmp(tag[1], t) == 0)) return true;
+        return false;
+    };
+
+    // Algorithm, decay 0..90, HF damping 0..127, and the send a preset with no send cord gets.
+    struct Room { int algorithm, decay, damp, percent; };
+    Room r{ 14, 54, 64, 10 };                                                         // Warm Room, the Master
+    if (is({ "kit", "prc", "dru", "per", "hit", "bts", "bpm", "bea", "lnk", "drm", "clp", "han", "tun" })) r = { 1, 36, 70, 7 };    // Room 1
+    else if (is({ "bas", "sub", "sbs" }))                                                    r = { 1, 30, 90, 3 };
+    else if (is({ "pad", "str", "vox", "voi", "cho", "orc", "sfx", "fx ", "amb", "win", "wnd", "brs", "bra", "air", "swp" }))
+        r = { 18, 60, 60, 16 };                                                                         // Warm Hall
+    else if (is({ "led", "lea", "syn", "arp", "pno", "pia", "key", "kbd", "org", "gtr", "gui", "bel", "mal", "epo", "apo", "plk", "git", "ele" }))
+        r = { 14, 56, 60, 12 };
+
+    bool patched = false;
+    for (int i = 0; i < fx.cordCount; ++i) patched = patched || fx.cord[i].processor == 0;
+    fx.a.algorithm = r.algorithm;
+    fx.a.param[0]  = r.decay;
+    fx.a.param[1]  = r.damp;
+    fx.a.param[2]  = 0;
+    for (int& mix : fx.a.mix) mix = patched ? 0 : r.percent;
 }
 
 }  // namespace proteus

@@ -26,6 +26,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 #include "proteus/Chunk.h"
 #include "proteus/Effects.h"
@@ -74,5 +75,12 @@ bool readPresetEffects(const ByteView& view, const Chunk& e5p1, PresetEffects& o
 
 /// From a hardware preset dump.
 bool readPresetEffects(const sysex::PresetRecord& record, PresetEffects& out) noexcept;
+
+/// For a preset whose own effect was lost: the converter wrote "Master" into every preset of most
+/// ROMs, and not all of them have a dump. APPROXIMATED from what kind of sound it is, which is all
+/// there is to go on: a small room for drums, next to nothing on a bass, a hall on pads and strings.
+/// Sends the preset does store are kept. `category` is the hardware's category word, `name` the
+/// preset's. Does nothing to a preset that names its own effect.
+void approximateEffects(PresetEffects& fx, std::string_view category, std::string_view name) noexcept;
 
 }  // namespace proteus

@@ -13,11 +13,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include "proteus/PresetEffects.h"
 #include "proteus/Sysex.h"
 
 namespace proteus {
@@ -55,7 +57,7 @@ struct DumpPreset {
     std::int16_t keyboardTuning{0}, tempoOffset{2};
     DumpCord     cord[12];
     std::int16_t arp[19]{};
-    std::int16_t effects[16]{};
+    PresetEffects effects{};
     DumpLink     link[2];
     DumpLayer    layer[4];
 };
@@ -63,9 +65,6 @@ struct DumpPreset {
 /// Decodes one dump. False when a packet fails its checksum or the header's counts are not the ones
 /// this layout is for; nothing is half-filled.
 [[nodiscard]] bool readDumpPreset(const sysex::PresetRecord& record, DumpPreset& out);
-
-/// Seconds per octave for a stored glide rate, from the specification's printed tables.
-[[nodiscard]] float glideSecondsPerOctave(int rate0to127) noexcept;
 
 /// Writes a dump layer's settings over a layer read from the .exb.
 ///
@@ -91,7 +90,13 @@ public:
     };
     /// A NAME IS NOT ENOUGH. ROM revisions reuse names for different sounds, so a dump counts only
     /// when at least three quarters of the layers carry the same filter settings.
-    [[nodiscard]] Match find(std::string_view presetName, const std::vector<LayerParams>& layers) const;
+    /// Two ROMs can hold the same preset or reuse its name; equal matches go to the ROM with the
+    /// higher count in `origin`.
+    [[nodiscard]] Match find(std::string_view presetName, const std::vector<LayerParams>& layers,
+                             const std::map<std::string, int>& origin = {}) const;
+
+    /// How many of these preset names each ROM's dumps hold: where a bank came from.
+    [[nodiscard]] std::map<std::string, int> originOf(const std::vector<std::string>& names) const;
 
     static constexpr float kMinAgreement = 0.75f;
 

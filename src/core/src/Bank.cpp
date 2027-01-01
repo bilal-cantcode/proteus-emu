@@ -1,5 +1,7 @@
 #include "proteus/Bank.h"
 
+#include "proteus/DumpPreset.h"
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -365,8 +367,9 @@ void Bank::clear() noexcept {
     name_.clear();
 }
 
-bool Bank::load(const std::string& exbPath, std::string& error) {
+bool Bank::load(const std::string& exbPath, std::string& error, const DumpLibrary* dumps) {
     clear();
+    dumps_ = dumps;
 
     const MappedFile::Status status = map_.open(exbPath, error);
     if (status != MappedFile::Status::Ok) {
@@ -443,11 +446,12 @@ bool Bank::load(const std::string& exbPath, std::string& error) {
     }
 
     // ---- presets, layers, zones ---------------------------------------------------
-    std::size_t presetCount = 0;
-    for (const TocEntry& entry : container.toc) {
-        if (entry.tag == tags::E5P1) ++presetCount;
-    }
-    presets_.reserve(presetCount);
+    std::vector<std::string> presetNames;
+    for (const TocEntry& entry : container.toc)
+        if (entry.tag == tags::E5P1) presetNames.push_back(entry.name);
+    presets_.reserve(presetNames.size());
+    dumpOrigin_.clear();
+    if (dumps_ != nullptr) dumpOrigin_ = dumps_->originOf(presetNames);
 
     for (const TocEntry& entry : container.toc) {
         if (entry.tag != tags::E5P1) continue;
@@ -504,6 +508,7 @@ bool Bank::load(const std::string& exbPath, std::string& error) {
                                        "declared: " + ids + " (silent, as on the hardware)");
     }
 
+    dumps_ = nullptr;
     computePresetTrims();
 
     loaded_ = true;
@@ -573,6 +578,25 @@ bool Bank::parsePreset(const ByteView& view, const Chunk& chunk, const TocEntry&
             // The category the hardware stores. Read since the parser was written and dropped
             // on the floor ever since; a picker cannot group a bank without it.
             preset.groupName = params.groupName;
+            readPresetEffects(view, chunk, preset.effects);
+
+            // THE PRESET ITSELF, when we have it. Everything it is programmed with comes from the
+            // original dump; what the converter folded in from the instrument stays. A layer with no
+            // counterpart in the dump keeps its own settings.
+            if (dumps_ != nullptr)
+                if (const auto match = dumps_->find(preset.name, params.layers, dumpOrigin_); match.preset != nullptr) {
+                    for (std::size_t i = 0; i < params.layers.size(); ++i)
+                        if (match.layerFor[i] >= 0)
+                            applyDumpLayer(match.preset->layer[match.layerFor[i]], params.layers[i]);
+                    for (std::size_t k = 0; k < 16; ++k) {
+                        const int v = match.preset->controller[k];
+                        params.initialController[k] = static_cast<std::uint8_t>(v < 0 ? 255 : v);
+                    }
+                    preset.effects  = match.preset->effects;
+                    preset.fromDump = true;
+                    preset.dumpRom  = match.preset->rom;
+                }
+            approximateEffects(preset.effects, preset.groupName, preset.name);
             const std::size_t n = params.layers.size() < count ? params.layers.size() : count;
             for (std::size_t i = 0; i < n; ++i) {
                 LayerProgram& prog = layerPrograms_[first + i];

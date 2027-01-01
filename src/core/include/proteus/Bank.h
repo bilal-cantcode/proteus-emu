@@ -41,15 +41,19 @@
 #include <cstddef>
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "proteus/Chunk.h"
 #include "proteus/LayerProgram.h"
+#include "proteus/PresetEffects.h"
 #include "proteus/SamplePool.h"
 
 namespace proteus {
+
+class DumpLibrary;   // DumpPreset.h
 
 /// One value written by one thread and read by others. An atomic that can also be copied and moved,
 /// so that the structs holding it stay ordinary; copying is for building the bank, before anything
@@ -123,6 +127,14 @@ public:
         std::uint32_t firstLayer{0};
         std::uint32_t layerCount{0};
 
+        /// The two effect processors and how much of the preset is sent to each.
+        PresetEffects effects{};
+
+        /// True when this preset's settings came from its original .syx dump (`DumpPreset.h`), and the
+        /// folder that dump was in. False: everything is the .exb's converted copy.
+        bool        fromDump{false};
+        std::string dumpRom;
+
         /// THE PRESET'S OWN LEVEL TRIM, computed at load by `computePresetTrims()`.
         ///
         /// The library is not level-matched and never was: measured across 7,331 presets and
@@ -180,7 +192,10 @@ public:
     /// Loads `exbPath` and the SamplePool beside it (`<dir>/SamplePool`, stem taken from
     /// the .exb filename). Returns false with a message on corruption, having changed
     /// nothing a caller can observe except that this object is empty.
-    bool load(const std::string& exbPath, std::string& error);
+    ///
+    /// WITH `dumps`, a preset whose original dump is found there takes its settings from it: the .exb
+    /// is the sound, the dump is the preset. Not kept; needed only while loading.
+    bool load(const std::string& exbPath, std::string& error, const DumpLibrary* dumps = nullptr);
 
     /// How many zones one key may start. Lives here because `computePresetTrims()` has to
     /// estimate exactly what a key starts and `VoiceEngine::kMaxZonesPerNote` is this same
@@ -317,6 +332,8 @@ private:
     std::vector<std::uint16_t> sampleIds_;  ///< sorted
     std::vector<DanglingReference> dangling_;
     std::vector<std::string> diagnostics_;
+    const DumpLibrary* dumps_{nullptr};         ///< valid only inside load()
+    std::map<std::string, int> dumpOrigin_;     ///< ditto: which ROMs this bank's presets came from
     std::size_t silentZones_{0};
     std::size_t multisetups_{0};
     SharedCell<bool> levelsCalibrated_{false};
