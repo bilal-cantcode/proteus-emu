@@ -98,14 +98,16 @@ On the swept EQs the Q parameter is the band's gain, -24 to +23.6 dB. The specif
 curve for the 12-pole types, so those use their class's.
 
 **What is ours and not E-MU's:** every shape that is not one of the twelve textbook ones. They have
-the right class, pole count and axis, and they do what the manual says they do. They are not measured
+the right class, pole count and axis, and each was designed to one short line in the manual, as we read
+it. That line is rarely more than a few words, so most of the detail is our choice. None is measured
 against a unit, because there is no recording of one.
 
 ---
 
 ## What each one has to do
 
-The manual's line on each filter, in our own words and as something that can be measured.
+The manual's line on each filter, in our own words and as something that can be measured. The idea in
+each row is the manual's; every NUMBER in it (dB, octaves, how many peaks) is ours unless it says so.
 `tests/unit/test_zplane.cpp` measures all of it, tag `[brief]`, at low, middle and high Freq and at both
 ends of Q. "Layers" is how many audible layers of the 17 ROMs use it.
 
@@ -151,9 +153,11 @@ ends of Q. "Layers" is how many audible layers of the 17 ROMs use it.
 
 **Judgement calls, where the manual leaves room.** The notches of the phasers and flangers are 11 dB
 deep at Q 0, because most presets that use them store Q 0 and a flat phaser would be no phaser.
-AceOfBass boosts at the bottom of Freq and cuts at the top, the order the manual gives the words in; most
-of its presets sit at the top. FreakShifta, CruzPusher and TB-OrNot-TB have almost no description and
-are mostly ours.
+AceOfBass boosts at the bottom of Freq and cuts at the top, the order the manual gives the words in. Most
+of its layers are drum kits at the top, so the cut is held to about 6 dB in case the order is the other way.
+ContraBand's dip running against its band is our reading of an ambiguous line. BlissBatz (556 layers) is
+described only as the Emulator 4's "Bat" phaser, so its shape is invented. FreakShifta, CruzPusher and
+TB-OrNot-TB have almost no description and are mostly ours.
 
 **How a model is written.** `FilterModel` holds two frames that Freq morphs between. On most of these Q
 is not a resonance, so a model may give its frames at up to four positions of Q and the note takes the

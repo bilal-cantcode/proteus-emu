@@ -131,7 +131,8 @@ FilterTypeInfo filterTypeForCode(std::uint8_t code) noexcept {
     info.bypass       = isFilterBypassCode(code);
     info.name         = info.bypass ? kBypassName : kKnownNames[code];
     info.known        = info.name != nullptr;
-    info.modelIndex   = info.known ? kKnownModelIndex[code] : 0;
+    // A code no document lists still means "there is a filter here": play the plainest one.
+    info.modelIndex   = info.known ? kKnownModelIndex[code] : 2;   // Classic
     info.corpusLayers = censusLayersFor(code);
     return info;
 }
