@@ -112,8 +112,12 @@ private:
     float freq01_[Lanes]{};
     float freq01Prev_[Lanes]{};          // for the end-of-block predictor
     float qMul_[Lanes]{};                // latched at note-on, never moves after
-    float bandGain_[Lanes]{};    ///< swept EQ gain per section; negative == not one of those
+    bool  ownFrames_[Lanes]{};           // true: the frames below; false: the model's own
+    ModelFrame frameA_[Lanes]{};         // this note's frames, for models whose Q is not a plain
+    ModelFrame frameB_[Lanes]{};         // resonance; worked out at note-on and then held
+    float drive_[Lanes]{};
     float makeup_[Lanes]{};
+    float refOct_[Lanes]{};              // the model's reference frequency, octaves above 1 kHz
     int   numSec_[Lanes]{};
     bool  parallel_[Lanes]{};
 
