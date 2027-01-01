@@ -40,5 +40,8 @@ because the aux envelope has no destination of its own.
 - The session now also records which ROM was loaded. Without it a saved preset number and its knob positions
   were applied to the first ROM in the folder.
 - `kLfoShapes` gains ten entries at the end, so that every shape a preset stores can be shown. Indices do
-  not move.
+  not move, but the range of those eight parameters grows from 0..7 to 0..17, and hosts record automation as
+  a fraction of the range. **Automation of an LFO shape recorded before version 4 will pick different
+  shapes.** Saved sessions are unaffected, because the plugin stores the values themselves. Accepted:
+  nothing was released with the old range, and the alternative was shapes the page could not show.
 - The new parameters are laid out after all existing ones, so no existing parameter changes place.

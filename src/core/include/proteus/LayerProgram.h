@@ -282,31 +282,9 @@ void applyInitialControllers(const std::uint8_t (&stored)[16], LayerProgram& out
 /// step here bends the approach by the same amount, fast at first and settling at the end.
 [[nodiscard]] float glideRemaining(float x01, int curve) noexcept;
 
-/// Which of E-MU's printed rate ladders a stage uses. The Proteus/1 operation manual p.116
-/// prints FOUR, not one, and they differ in both shape and ceiling: at the top of the panel
-/// Hold reaches 6.5 s where Decay reaches 40 s and Release 60 s. Using one ladder for every
-/// stage makes holds far too long and decays too short. See `docs/12-preset-parameters.md` §4.
-///
-/// Attack and Release share a ladder because the manual's own page says so -- "the alternate and
-/// auxiliary envelope parameters are identical except for the attack times" -- and the two
-/// printed columns are identical to the digit.
-enum class EnvRateLadder : std::uint8_t {
-    AttackRelease,  ///< Alternate Attack and Release. The default, and the volume envelope's.
-    Hold,           ///< Shortest ceiling of the four.
-    Decay,          ///< Between Hold and Release.
-    AuxAttack       ///< The auxiliary envelope's attack only; the longest of the four.
-};
-
-/// The envelope-stage rate curve, continuous. `envTimeFromRate` takes the panel's 0..127 integer;
-/// this takes the normalised rate the record actually stores, which ADR 0003 part 2 showed no
-/// integer range can hold. Same curve, not quantised.
-///
-/// The ladder defaults to `AttackRelease` so that a caller which does not know its stage still
-/// gets the commonest curve rather than a wrong one.
-[[nodiscard]] float envTimeFromRate01(float rate01,
-                                      EnvRateLadder ladder = EnvRateLadder::AttackRelease) noexcept;
-
-/// The printed rate table a stage of an envelope uses. `slot` is a `ProgramEnv`, stage 0..5.
-[[nodiscard]] EnvRateLadder ladderForStage(int slot, int stage) noexcept;
+/// Seconds an envelope segment takes at a stored rate, 0..1 for the panel's 0..127. One table for every
+/// stage, and E-MU's own; see `kEnvUnits`. Continuous, because the record stores rates finer than the
+/// panel shows. 0 is a skipped segment.
+[[nodiscard]] float envTimeFromRate01(float rate01) noexcept;
 
 }  // namespace proteus

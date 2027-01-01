@@ -147,6 +147,7 @@ void VoiceGroup<Lanes>::retire(int lane) noexcept {
     // note's envelope level or cord list, or its first block is modulated by a note that ended.
     program_[lane] = nullptr;
     waitSamples_[lane] = 0;
+    keyUpWaiting_[lane] = false;
     glideAt_[lane] = glideLength_[lane] = 0;
     sample_[lane]      = nullptr;
     editGain_[lane]    = 1.0f;
@@ -474,16 +475,14 @@ EnvShape VoiceGroup<Lanes>::shapeFor(int lane, const LayerProgram& program,
         // player's knob brings back the stage it is named for, and only that one.
         const bool skipped = s > 0 && shape.level[s] == shape.level[s - 1];
         if (skipped && (moved == 0.0f || s == 3 || s == 5)) continue;
-        shape.seconds[s] = envTimeFromRate01(clampf(rates[s] + shift, 0.0f, 1.0f),
-                                             ladderForStage(slot, s));
+        shape.seconds[s] = envTimeFromRate01(clampf(rates[s] + shift, 0.0f, 1.0f));
     }
     if (edit[3] != 0.0f) {
         const float floor = slot == 0 ? 0.0f : -1.0f;
         shape.level[2] = shape.level[3] = clampf(shape.level[3] + edit[3], floor, 1.0f);
         // A decay that was skipped because it went nowhere now has somewhere to go.
         if (shape.seconds[2] == 0.0f && shape.level[2] != shape.level[1])
-            shape.seconds[2] = envTimeFromRate01(clampf(rates[2] + edit[2], 0.0f, 1.0f),
-                                                 ladderForStage(slot, 2));
+            shape.seconds[2] = envTimeFromRate01(clampf(rates[2] + edit[2], 0.0f, 1.0f));
     }
     return shape;
 }
@@ -623,6 +622,13 @@ void VoiceGroup<Lanes>::applyNoteOnModulation(int lane, const LayerProgram& prog
 template <int Lanes>
 void VoiceGroup<Lanes>::release(int lane) noexcept {
     if (!active_[lane]) return;
+    // The key came up during the layer's start delay. The note still plays, on time, and releases as
+    // soon as it starts. ASSUMED: the manual does not say, and the other reading loses the delayed
+    // layer of every short note, which is how arpeggios and echo presets are played.
+    if (waitSamples_[lane] > 0 && env_.stage(lane) == EnvStage::Sustain) {
+        keyUpWaiting_[lane] = true;
+        return;
+    }
     env_.noteOff(lane);
     // All three have release stages. The filter and auxiliary ones used to sit at their sustain level
     // until the voice ended, so a programmed filter release was never heard.
@@ -997,14 +1003,17 @@ void VoiceGroup<Lanes>::renderChunk(int len) noexcept {
     if (anyModulated_) updateModulation(len);
 
     for (int l = 0; l < Lanes; ++l) {
-        // `Sustain` is where `arm` parked it: a key-up or a steal has moved it on, and then the
-        // note must never start.
+        // `Sustain` is where `arm` parked it: a steal has moved it on, and then the note must never
+        // start. A key-up leaves it there; see `release`.
         if (active_[l] && waitSamples_[l] > 0 && env_.stage(l) == EnvStage::Sustain) {
             // Waiting out the layer's start delay. Counted in chunks, so the note can start up to
             // 0.7 ms late and never early.
             waitSamples_[l] -= len;
             for (int n = 0; n < len; ++n) { srcL_[l][n] = 0.0f; srcR_[l][n] = 0.0f; }
-            if (waitSamples_[l] <= 0) beginSounding(l);
+            if (waitSamples_[l] <= 0) {
+                beginSounding(l);
+                if (keyUpWaiting_[l]) { keyUpWaiting_[l] = false; release(l); }
+            }
             continue;
         }
         if (!active_[l] || silent_[l] || waitSamples_[l] > 0) {

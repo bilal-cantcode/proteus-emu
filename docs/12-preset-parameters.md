@@ -651,23 +651,18 @@ the second.
 
 ## 13. Still unknown, in the order it matters
 
-1. **Patchcord source and destination numbering.** 75 and 77 codes in use. Five are now
-   established and route — see `docs/13-modulation-matrix.md` — and 70 sources and 73
-   destinations are not, including all three envelopes and both LFOs. This is still the one that
-   stops a preset from sounding specifically right.
-2. **The envelope rate-to-time curve and segment shape.** Not in the data at all. Needs a
-   reference render; see `docs/02-dsp-spec.md`.
-3. **Filter type code to filter name.** 54 codes, 50 names, strong structural hints
-   (§6), no mapping.
-4. **Assign Group and the sample-loop switch.** The rest of the oscillator is settled; see §8.
-5. **The real-time crossfade window.** Read, and not applied.
-6. **The function generators.** No factory preset uses one.
-7. **`E5MP`, `E5Vs`, `E5E1`, `ERmp`, `EXPs`, `ECCw`, `EXEd`.** All either near-constant
+Settled since this list was written, all from E-MU's published SysEx specification: patch-cord numbering
+(`CordMap.cpp`), filter codes (`FilterTypeCode.cpp`), and the envelope rate-to-time table (`kEnvUnits` in
+`LayerProgram.cpp`). The shape of a segment between its two levels is still assumed.
+
+1. **Assign Group and the sample-loop switch.** The rest of the oscillator is settled; see §8.
+2. **The real-time crossfade window.** Read, and not applied.
+3. **The function generators.** No factory preset uses one.
+4. **`E5MP`, `E5Vs`, `E5E1`, `ERmp`, `EXPs`, `ECCw`, `EXEd`.** All either near-constant
    across the corpus or absent from the manual. `E5MP` is the only one used widely enough
    to matter (45,522 layers, two floats, usually 4.0 and 7.0).
-8. **`Zhdr` +11..+15 and `V11` in the `.ebl` header.** Carried over from the brief and
+5. **`Zhdr` +11..+15 and `V11` in the `.ebl` header.** Carried over from the brief and
    **not addressed** — they are in `Bank`'s and `SamplePool`'s records, not in the
    parameter chunks this document covers, and touching those readers was out of scope.
 
-Nothing in this list stops a preset from playing. Items 1 and 2 stop it from playing
-*exactly* right.
+Nothing in this list stops a preset from playing.

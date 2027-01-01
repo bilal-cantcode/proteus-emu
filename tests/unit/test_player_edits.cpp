@@ -145,7 +145,7 @@ TEST_CASE("a layer stored at the floor sounds when it is switched on", "[edits]"
     CHECK(rms(render(p, &e, nullptr, 4800)) > 0.1);
 }
 
-TEST_CASE("the start delay holds the note back, and a key-up before it cancels it", "[edits]") {
+TEST_CASE("the start delay holds the note back, and a short note still plays", "[edits]") {
     const LayerProgram p = sustaining();
     LayerEdits e{};
     e.startDelaySeconds = 0.05f;                            // 2400 samples
@@ -153,8 +153,11 @@ TEST_CASE("the start delay holds the note back, and a key-up before it cancels i
     CHECK(rms(late, 0, 2368) == 0.0);
     CHECK(rms(late, 2500, 9600) > 0.1);
 
-    // Key up at 1280, before the note has started. It must not start, and must not hold its voice.
-    CHECK(rms(render(p, &e, nullptr, 9600, 1280)) == 0.0);
+    // Key up at 1280, before the note has started. It starts on time and releases at once: heard, and over.
+    const auto stab = render(p, &e, nullptr, 48000, 1280);
+    CHECK(rms(stab, 0, 2368) == 0.0);
+    CHECK(rms(stab, 2432, 3400) > 0.005);
+    CHECK(rms(stab, 40000, 48000) == 0.0);
     static const Tone tone;
     auto group = std::make_unique<VoiceGroup<1>>();
     group->prepare(48000.0);

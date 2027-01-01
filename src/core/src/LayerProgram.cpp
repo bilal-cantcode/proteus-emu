@@ -16,8 +16,11 @@ constexpr float clampf(float v, float lo, float hi) noexcept {
 }  // namespace
 
 namespace {
-/// Hundredths of a unit, where a unit is 0.2 s: "(envunits1[val] * 1000 + envunits2[val] * 10) / 5" ms.
-constexpr std::uint16_t kGlideUnits[128] = {
+/// E-MU'S ENVELOPE TIMES, in hundredths of a second, by rate 0..127: the SysEx specification prints
+/// them as `envunits1` (seconds) and `envunits2` (hundredths). They reach 163.69 s, the manual's
+/// "approximately 160 seconds". The specification prints the table because its glide display borrows
+/// it, divided by five; the EOS one names its LFO table `lfounits` beside it in the same way.
+constexpr std::uint16_t kEnvUnits[128] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
     25, 26, 28, 29, 32, 34, 36, 38, 41, 43, 46, 49,
@@ -35,7 +38,7 @@ constexpr std::uint16_t kGlideUnits[128] = {
 float glideSecondsFromRate(float rate0to127) noexcept {
     const float r = clampf(rate0to127, 0.0f, 127.0f);
     const int   i = static_cast<int>(r);
-    const float a = kGlideUnits[i], b = kGlideUnits[i < 127 ? i + 1 : 127];
+    const float a = kEnvUnits[i], b = kEnvUnits[i < 127 ? i + 1 : 127];
     return 0.002f * (a + (b - a) * (r - static_cast<float>(i)));
 }
 
@@ -43,7 +46,7 @@ float glideRateFromSeconds(float secondsPerOctave) noexcept {
     const float units = secondsPerOctave * 500.0f;
     if (!(units > 0.0f)) return 0.0f;
     for (int i = 1; i < 128; ++i) {
-        const float a = kGlideUnits[i - 1], b = kGlideUnits[i];
+        const float a = kEnvUnits[i - 1], b = kEnvUnits[i];
         if (units <= b) return static_cast<float>(i - 1) + (b > a ? (units - a) / (b - a) : 0.0f);
     }
     return 127.0f;
@@ -67,78 +70,12 @@ ModCord editedCord(const ModCord& stored, const CordEdit& edit) noexcept {
     return c;
 }
 
-float envTimeFromRate01(float rate01, EnvRateLadder ladder) noexcept {
-    if (!(rate01 > 0.0f)) return 0.0f;
-    const float r = rate01 > 1.0f ? 1.0f : rate01;
-    const float panel = r * 127.0f;
-
-    // E-MU PUBLISHED THESE LADDERS. Proteus/1 operation manual, p.116, "LFO, DELAY and ENVELOPE
-    // TIMES" -- printed knob-to-seconds tables, FOUR of them, on a 0..99 knob axis. They differ
-    // in shape and in ceiling, which is the whole reason this takes a ladder argument: at knob 99
-    // Hold reaches 6.5 s where Decay reaches 40 s and Release 60 s. One ladder for every stage
-    // makes every hold far too long and every decay too short.
-    //
-    // Attack and Release share a table because the page says they do -- "the alternate and
-    // auxiliary envelope parameters are identical except for the attack times" -- and the two
-    // columns are identical to the digit. That agreement between a printed note and printed
-    // numbers is also the best evidence the extraction is faithful.
-    //
-    // THE 0..99 TO 0..127 EXTENSION. Knob and panel are read as the same axis, with the Proteus
-    // 2000's extra 28 steps as travel added on top, which leaves every printed Proteus/1 time in
-    // place. The one anchor for what those 28 steps do is the Proteus 2000 manual's own figure:
-    // its volume-envelope rates reach "approximately 160 seconds", against the Proteus/1
-    // release's printed 60 s -- a factor of 8/3. ASSUMED, and it is the only assumption here:
-    // each ladder is extended from its own printed knob-99 value by that same factor, so Decay
-    // ends at 107 s and Hold at 17 s rather than all four being forced to 160. Forcing them all
-    // to one ceiling would flatten exactly the difference these four tables exist to express.
-    //
-    // The bottom of every ladder runs from the Proteus 2000 manual's "approximately 1 ms" just
-    // above zero up to the printed 0.125 s at knob 5. Rate 0 is a SKIPPED segment, not a 1 ms
-    // one, and is handled above.
-    struct Table { const float* knob; const float* sec; int n; };
-
-    static constexpr float kAtkRelKnob[] = { 0, 5, 10, 15, 20, 30, 40, 50, 60, 75, 80, 99, 127 };
-    static constexpr float kAtkRelSec[]  = { 0.001f, 0.125f, 0.25f, 0.4f, 0.6f, 1.2f, 2.2f,
-                                             4.0f, 9.0f, 15.0f, 20.0f, 60.0f, 160.0f };
-
-    static constexpr float kHoldKnob[]   = { 0, 5, 10, 20, 30, 40, 50, 60, 70, 75, 80, 99, 127 };
-    static constexpr float kHoldSec[]    = { 0.001f, 0.125f, 0.25f, 0.4f, 0.8f, 1.3f, 1.75f,
-                                             2.3f, 3.2f, 3.5f, 4.2f, 6.5f, 17.33f };
-
-    static constexpr float kDecayKnob[]  = { 0, 5, 10, 20, 30, 40, 50, 60, 70, 75, 80, 99, 127 };
-    static constexpr float kDecaySec[]   = { 0.001f, 0.125f, 0.25f, 0.4f, 0.75f, 1.5f, 3.0f,
-                                             5.0f, 9.0f, 12.0f, 18.0f, 40.0f, 106.67f };
-
-    // 88 -> 99 s and 99 -> 136 s are both printed. The row at knob 88 is the only place the four
-    // tables carry a value that is not a round number of the same family, and it is kept as
-    // printed rather than smoothed.
-    static constexpr float kAuxAtkKnob[] = { 0, 5, 10, 15, 20, 30, 40, 50, 60, 75, 88, 99, 127 };
-    static constexpr float kAuxAtkSec[]  = { 0.001f, 0.125f, 0.25f, 0.5f, 0.8f, 1.5f, 2.75f,
-                                             5.25f, 9.0f, 23.0f, 99.0f, 136.0f, 362.67f };
-
-    Table t{ kAtkRelKnob, kAtkRelSec, 13 };
-    switch (ladder) {
-        case EnvRateLadder::Hold:      t = Table{ kHoldKnob,   kHoldSec,   13 }; break;
-        case EnvRateLadder::Decay:     t = Table{ kDecayKnob,  kDecaySec,  13 }; break;
-        case EnvRateLadder::AuxAttack: t = Table{ kAuxAtkKnob, kAuxAtkSec, 13 }; break;
-        case EnvRateLadder::AttackRelease: break;
-    }
-
-    int i = 0;
-    while (i + 2 < t.n && panel > t.knob[i + 1]) ++i;
-    const float span = t.knob[i + 1] - t.knob[i];
-    const float frac = span > 0.0f ? (panel - t.knob[i]) / span : 0.0f;
-    return t.sec[i] * std::pow(t.sec[i + 1] / t.sec[i], frac);
-}
-
-/// Which ladder a stage of a given envelope uses. Stage order is A1, A2, D1, D2, R1, R2, PROVEN
-/// in `docs/12` §4; only the auxiliary envelope's attack has its own printed table.
-EnvRateLadder ladderForStage(int slot, int stage) noexcept {
-    if (stage <= 1)
-        return slot == static_cast<int>(ProgramEnv::Auxiliary) ? EnvRateLadder::AuxAttack
-                                                               : EnvRateLadder::AttackRelease;
-    if (stage <= 3) return EnvRateLadder::Decay;
-    return EnvRateLadder::AttackRelease;
+float envTimeFromRate01(float rate01) noexcept {
+    // Rate 0 is a segment that is skipped. The record is finer than the panel, hence the blend.
+    const float r = clampf(rate01, 0.0f, 1.0f) * 127.0f;
+    const int   i = static_cast<int>(r);
+    const float a = kEnvUnits[i], b = kEnvUnits[i < 127 ? i + 1 : 127];
+    return 0.01f * (a + (b - a) * (r - static_cast<float>(i)));
 }
 
 void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
@@ -154,8 +91,7 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
             const float pct = e.stage[s].levelPct;
             if (pct < -100.0f || pct > 100.0f) ++out.clampedLevels;
             shape.level[s]   = clampf(pct, -100.0f, 100.0f) * 0.01f;
-            shape.seconds[s] = envTimeFromRate01(e.stage[s].rate01,
-                                                ladderForStage(slot, s));
+            shape.seconds[s] = envTimeFromRate01(e.stage[s].rate01);
             // Kept unmodified: the skip rule below rewrites `seconds`, and the editor must show
             // what the preset says rather than what playback does with it.
             out.envRate01[slot][s] = e.stage[s].rate01;

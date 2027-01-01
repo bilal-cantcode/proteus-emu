@@ -1,5 +1,7 @@
 #include "proteus/VoiceEngine.h"
 
+#include <algorithm>
+
 #include "proteus/SvfSection.h"   // ScopedFlushDenormals
 
 namespace proteus {
@@ -330,8 +332,8 @@ bool VoiceEngine::soloLegato(int part, const PresetSelection& sel, std::uint32_t
     const LayerProgram* lp = bank.layerProgram(sel.firstLayer + layer);
     if (lp == nullptr || !lp->valid) return false;
     const int note    = played + parts_[part].transpose;
-    const int zoneKey = note + lp->transposeSemis;
-    if (note < 0 || note > 127 || zoneKey < 0 || zoneKey > 127) return false;
+    const int zoneKey = std::clamp(note + lp->transposeSemis, 0, 127);
+    if (note < 0 || note > 127) return false;
     if (velocity < lp->velLow || velocity > lp->velHigh) return false;
 
     const Bank::Layer& l = bank.layers()[sel.firstLayer + layer];
@@ -470,9 +472,11 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
         // The layer's Transpose slides the keyboard under its instrument, so it chooses which zone is
         // played. The layer's own window, below, is tested against the key that was pressed.
         const LayerProgram* const lp = bank.layerProgram(sel->firstLayer + li);
-        const int zoneKey = static_cast<int>(note)
-                          + (lp != nullptr && lp->valid ? static_cast<int>(lp->transposeSemis) : 0);
-        if (zoneKey < 0 || zoneKey > 127) continue;
+        // Past the end of the keyboard it stays on the last zone: a few kits are built that way, and
+        // dropping the note made those drums silent.
+        const int zoneKey = std::clamp(static_cast<int>(note)
+                                       + (lp != nullptr && lp->valid ? static_cast<int>(lp->transposeSemis) : 0),
+                                       0, 127);
 
         // One note at a time, if that is what the layer asks for. A key outside its window or its
         // velocity range is not this layer's business and must not disturb what it is playing.

@@ -207,12 +207,12 @@ public:
     void kill(int lane) noexcept;                      ///< panic: silence now
 
     bool  active(int lane)   const noexcept { return active_[lane]; }
-    bool  released(int lane) const noexcept { return env_.released(lane); }
+    bool  released(int lane) const noexcept { return env_.released(lane) || keyUpWaiting_[lane]; }
     /// Sounding, or waiting to, with no key-up yet. Not simply "not released": a voice whose release has
     /// no length is finished at once and is neither.
     bool  held(int lane)     const noexcept {
         const EnvStage s = env_.stage(lane);
-        return active_[lane] && s >= EnvStage::Atk1 && s <= EnvStage::Sustain;
+        return active_[lane] && !keyUpWaiting_[lane] && s >= EnvStage::Atk1 && s <= EnvStage::Sustain;
     }
     float level(int lane)    const noexcept { return env_.level(lane); }
     /// The two modulation envelopes' current levels, for tests and telemetry.
@@ -420,6 +420,7 @@ private:
     float    glideFrom_[Lanes]{};        ///< semitones away from the note, where the glide began
     int      glideAt_[Lanes]{}, glideLength_[Lanes]{};   ///< samples; a length of 0 is no glide
     const SampleRef* sample_[Lanes]{};
+    bool     keyUpWaiting_[Lanes]{};     ///< the key came up during the start delay
     int      waitSamples_[Lanes]{};      ///< start delay still to run; the lane is silent until 0
     float    editGain_[Lanes]{};         ///< Level and On/Off as heard now, ramped to where they are set
     bool     cordsEdited_[Lanes]{};      ///< the running cords differ from the preset's

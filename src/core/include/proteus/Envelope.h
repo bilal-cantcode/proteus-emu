@@ -88,11 +88,6 @@ enum class EnvStage : std::uint8_t {
 /// Exponential curve constant. See the header comment: ASSUMED, not documented.
 inline constexpr float kEnvCurve = 4.0f;
 
-/// The manual's time-based rate scale: "0 to 127 (approximately 1 ms to 160
-/// seconds)". Only those two endpoints are given, so the interpolation between them
-/// is geometric — ASSUMED, like the curve. Clamped, never throws.
-float envTimeFromRate(int rate0to127) noexcept;
-
 /// One voice's envelope programme. POD, built off the audio thread, copied into a
 /// lane at note-on. Trivially copyable on purpose: starting a voice copies it and
 /// allocates nothing.

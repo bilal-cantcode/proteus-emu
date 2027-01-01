@@ -18,11 +18,6 @@ namespace proteus {
 // `envTimeFromRate01(0)` returns 0 because a stored rate of exactly 0 means a
 // SKIPPED segment. See the note in the header and in `envTimeFromRate01`.
 // ---------------------------------------------------------------------------
-float envTimeFromRate(int rate0to127) noexcept {
-    if (rate0to127 <= 0) return 0.001f;
-    if (rate0to127 >= 127) return 160.0f;
-    return envTimeFromRate01(static_cast<float>(rate0to127) * (1.0f / 127.0f));
-}
 
 EnvShape EnvShape::ahdsr(float attack, float hold, float decay,
                          float sustain, float release) noexcept {

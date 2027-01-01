@@ -651,93 +651,26 @@ TEST_CASE("envelope rate 0 is an instant segment, not a 1 ms one", "[layerprogra
     // majority of factory attack stages store exactly 0. A 1 ms ramp on every note in the library
     // is audible as a soft edge on percussive material.
     REQUIRE(envTimeFromRate01(0.0f) == 0.0f);
-    REQUIRE(envTimeFromRate01(1.0f) == Approx(160.0f));
-    // Monotonic, and matching the integer version at the panel's own steps.
     REQUIRE(envTimeFromRate01(0.5f) > envTimeFromRate01(0.25f));
-    REQUIRE(envTimeFromRate01(64.0f / 127.0f) == Approx(envTimeFromRate(64)).epsilon(0.01));
 }
 
-TEST_CASE("the rate ladder reproduces E-MU's printed envelope times", "[layerprogram][envelope]")
+TEST_CASE("envelope times are the ones E-MU publishes", "[layerprogram][envelope]")
 {
-    // Proteus/1 operation manual p.116, "LFO, DELAY and ENVELOPE TIMES" -- the Release column,
-    // which the page's own note makes identical to Alternate Attack. These twelve pairs are the
-    // ONLY published rate-to-seconds data for this family; the Proteus 2000 manual and the
-    // Proteus Family SysEx specification both give the rate as a bare 0..127 with no unit.
-    //
-    // This test exists because the assertion it replaced pinned the WRONG thing. The previous
-    // ladder was a geometric interpolation between the two documented endpoints, and the test
-    // for it asserted that very identity -- f(2r) == f(r)^2 / 0.001 -- so it could only ever
-    // confirm the guess. Pin the published data instead, and a future change to the shape
-    // between the points stays free while the points themselves cannot drift.
-    struct Point { float knob; float seconds; };
-    struct Column { const char* name; EnvRateLadder ladder; std::vector<Point> printed; };
-
-    // ALL FOUR printed columns. They are different curves with different ceilings, which is why
-    // `envTimeFromRate01` takes a ladder at all: at knob 99 Hold reaches 6.5 s where Decay
-    // reaches 40 s and Release 60 s. One ladder for every stage stretched every hold by roughly
-    // nine times at the top of the panel.
-    const std::vector<Column> columns = {
-        { "Alternate Attack / Release", EnvRateLadder::AttackRelease,
-          { {5,0.125f},{10,0.25f},{15,0.4f},{20,0.6f},{30,1.2f},{40,2.2f},{50,4.0f},{60,9.0f},
-            {75,15.0f},{80,20.0f},{99,60.0f} } },
-        { "Hold", EnvRateLadder::Hold,
-          { {5,0.125f},{10,0.25f},{20,0.4f},{30,0.8f},{40,1.3f},{50,1.75f},{60,2.3f},{70,3.2f},
-            {75,3.5f},{80,4.2f},{99,6.5f} } },
-        { "Decay", EnvRateLadder::Decay,
-          { {5,0.125f},{10,0.25f},{20,0.4f},{30,0.75f},{40,1.5f},{50,3.0f},{60,5.0f},{70,9.0f},
-            {75,12.0f},{80,18.0f},{99,40.0f} } },
-        { "Auxiliary Attack", EnvRateLadder::AuxAttack,
-          { {5,0.125f},{10,0.25f},{15,0.5f},{20,0.8f},{30,1.5f},{40,2.75f},{50,5.25f},{60,9.0f},
-            {75,23.0f},{88,99.0f},{99,136.0f} } },
-    };
-
-    for (const Column& c : columns) {
-        for (const Point& pt : c.printed) {
-            INFO(c.name << ": knob " << pt.knob << " should be " << pt.seconds << " s");
-            REQUIRE(envTimeFromRate01(pt.knob / 127.0f, c.ladder)
-                    == Approx(pt.seconds).epsilon(0.005));
-        }
-        float previous = 0.0f;
-        for (int panel = 1; panel <= 127; ++panel) {
-            const float t = envTimeFromRate01(static_cast<float>(panel) / 127.0f, c.ladder);
-            INFO(c.name << ": panel " << panel << " gave " << t << ", previous " << previous);
-            REQUIRE(t > previous);
-            previous = t;
-        }
+    // "Proteus Family MIDI SysEx Specification", envunits1 and envunits2: seconds and hundredths by rate.
+    struct Point { int rate; float seconds; };
+    for (const Point& p : { Point{ 1, 0.01f }, Point{ 10, 0.10f }, Point{ 24, 0.25f }, Point{ 40, 0.65f },
+                            Point{ 48, 1.04f }, Point{ 64, 2.59f }, Point{ 80, 6.32f }, Point{ 96, 15.56f },
+                            Point{ 110, 36.44f }, Point{ 127, 163.69f } }) {
+        INFO("rate " << p.rate);
+        REQUIRE(envTimeFromRate01(static_cast<float>(p.rate) / 127.0f) == Approx(p.seconds).epsilon(0.002));
     }
-
-    // THE POINT OF HAVING FOUR: at the top of the panel they must NOT agree. This is what stops
-    // one ladder for every stage coming back.
-    REQUIRE(envTimeFromRate01(0.78f, EnvRateLadder::Hold)
-            < envTimeFromRate01(0.78f, EnvRateLadder::Decay));
-    REQUIRE(envTimeFromRate01(0.78f, EnvRateLadder::Decay)
-            < envTimeFromRate01(0.78f, EnvRateLadder::AttackRelease));
-    REQUIRE(envTimeFromRate01(0.78f, EnvRateLadder::AttackRelease)
-            < envTimeFromRate01(0.78f, EnvRateLadder::AuxAttack));
-    // ...and at the bottom they must agree, because every column prints 0.125 s at knob 5.
-    REQUIRE(envTimeFromRate01(5.0f / 127.0f, EnvRateLadder::Hold)
-            == Approx(envTimeFromRate01(5.0f / 127.0f, EnvRateLadder::Decay)));
-
-    // The two endpoints the Proteus 2000 manual states, which bracket the printed table.
-    REQUIRE(envTimeFromRate01(1.0f) == Approx(160.0f));
-    REQUIRE(envTimeFromRate01(0.5f / 127.0f) < 0.01f);   // "approximately 1 ms" just above zero
-
-    // Monotonic across the whole range: every step must be slower than the one before, or a
-    // player sweeping the panel would hear the envelope speed up somewhere in the middle.
     float previous = 0.0f;
-    for (int panel = 1; panel <= 127; ++panel) {
-        const float t = envTimeFromRate01(static_cast<float>(panel) / 127.0f);
-        INFO("panel " << panel << " gave " << t << " s, previous was " << previous);
+    for (int half = 1; half <= 254; ++half) {          // the record's own resolution
+        const float t = envTimeFromRate01(static_cast<float>(half) / 254.0f);
+        INFO("rate " << 0.5f * static_cast<float>(half));
         REQUIRE(t > previous);
         previous = t;
     }
-
-    // And the headline consequence: the band the factory library actually uses is musical.
-    // Releases across the corpus concentrate at panel 8-47; under the geometric guess that was
-    // 2-44 ms, which is a click on note-off rather than a release.
-    REQUIRE(envTimeFromRate01(8.0f / 127.0f) > 0.15f);
-    REQUIRE(envTimeFromRate01(47.0f / 127.0f) > 3.0f);
-    REQUIRE(envTimeFromRate01(47.0f / 127.0f) < 4.0f);
 }
 
 TEST_CASE("the manual's skip rule is applied where the data has adjacent equal levels",

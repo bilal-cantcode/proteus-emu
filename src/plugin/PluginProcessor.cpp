@@ -519,17 +519,12 @@ void ProteusEmuProcessor::latchParameters() noexcept
         // same thread, so the write below is ordered against every read of it. Writing it from the
         // message thread would be a race, which is what `setDefaultEnvelope`'s own comment warns
         // about.
-        // Each stage takes its OWN printed ladder. Hold and Decay are not the same curve as
-        // Attack and Release -- E-MU printed four tables, and Hold tops out at 6.5 s where
-        // Release reaches 60 s. Passing the default ladder for all five, as this did, stretched
-        // every hold by roughly a factor of nine at the top of the panel.
-        using proteus::EnvRateLadder;
         engine.setDefaultEnvelope(proteus::EnvShape::ahdsr(
-            proteus::envTimeFromRate01(rates[0], EnvRateLadder::AttackRelease),
-            proteus::envTimeFromRate01(rates[1], EnvRateLadder::Hold),
-            proteus::envTimeFromRate01(rates[2], EnvRateLadder::Decay),
+            proteus::envTimeFromRate01(rates[0]),
+            proteus::envTimeFromRate01(rates[1]),
+            proteus::envTimeFromRate01(rates[2]),
             rates[3] / 127.0f,
-            proteus::envTimeFromRate01(rates[4], EnvRateLadder::AttackRelease)));
+            proteus::envTimeFromRate01(rates[4])));
     }
 
     // --- the filter -------------------------------------------------------------------------
@@ -1352,14 +1347,13 @@ void ProteusEmuProcessor::loaderThreadMain()
         // fall back on it, and the plugin's own default is built from the volume-envelope page and
         // is not the engine's built-in shape -- the literals below are the same parameter defaults
         // `latchParameters` reads as its fallbacks a few hundred lines up.
-        using proteus::EnvRateLadder;
         proteus::CalibrationState calibration{};
         calibration.defaultEnvelope = proteus::EnvShape::ahdsr(
-            proteus::envTimeFromRate01(0.0f, EnvRateLadder::AttackRelease),
-            proteus::envTimeFromRate01(0.0f, EnvRateLadder::Hold),
-            proteus::envTimeFromRate01(0.503937f, EnvRateLadder::Decay),
+            proteus::envTimeFromRate01(0.0f),
+            proteus::envTimeFromRate01(0.0f),
+            proteus::envTimeFromRate01(0.503937f),
             127.0f / 127.0f,
-            proteus::envTimeFromRate01(0.251969f, EnvRateLadder::AttackRelease));
+            proteus::envTimeFromRate01(0.251969f));
         proteus::calibrateBankLevels(*bank, calibration);
 
         const auto presetCount = static_cast<int>(bank->presets().size());
