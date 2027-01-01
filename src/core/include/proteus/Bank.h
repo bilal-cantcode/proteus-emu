@@ -39,6 +39,7 @@
 #pragma once
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -49,6 +50,32 @@
 #include "proteus/SamplePool.h"
 
 namespace proteus {
+
+/// One value written by one thread and read by others. An atomic that can also be copied and moved,
+/// so that the structs holding it stay ordinary; copying is for building the bank, before anything
+/// else can see it. Writes are published (release) and reads observe them (acquire).
+template <typename T>
+class SharedCell {
+public:
+    SharedCell() = default;
+    explicit SharedCell(T v) noexcept : v_(v) {}
+    SharedCell(const SharedCell& o) noexcept : v_(o.load()) {}
+    SharedCell& operator=(const SharedCell& o) noexcept { store(o.load()); return *this; }
+    SharedCell& operator=(T v) noexcept { store(v); return *this; }
+
+    T    load() const noexcept { return v_.load(std::memory_order_acquire); }
+    void store(T v) noexcept { v_.store(v, std::memory_order_release); }
+    operator T() const noexcept { return load(); }
+    /// Takes the cell from `from` to `to`; false, and nothing changed, if it was not at `from`.
+    bool claim(T from, T to) noexcept {
+        return v_.compare_exchange_strong(from, to, std::memory_order_acq_rel);
+    }
+
+private:
+    std::atomic<T> v_{};
+    static_assert(std::atomic<T>::is_always_lock_free, "the audio thread reads these");
+};
+
 
 class Bank {
 public:
@@ -110,7 +137,14 @@ public:
         /// figure at `kPresetPeakTarget`. One scalar for the whole preset, so every relationship
         /// `volumeDb` encodes WITHIN the preset -- which layer leads, how velocity opens it, how
         /// the layers balance -- survives untouched. 1.0 where nothing could be measured.
-        float trimGain{1.0f};
+        ///
+        /// Shared: a background thread may replace it with a measured value (PresetLevels.h) while
+        /// another reads it, so it is a relaxed atomic. Either value is a good one.
+        SharedCell<float> trimGain{1.0f};
+
+        /// Where the measured stage has got to with this preset. See PresetLevels.h.
+        enum class LevelState : std::uint8_t { Structural, Measuring, Measured };
+        SharedCell<LevelState> levelState{LevelState::Structural};
 
         /// The key `computePresetTrims()` found the loudest. Kept so the measured stage in
         /// `PresetLevels.h` plays the key that actually decides the preset's level rather than
@@ -123,11 +157,10 @@ public:
         ///     swaps a muted sample in at the top (91 presets, 1.2%);
         ///   * an Amp Volume cord whose summed slope from velocity is negative, so the preset is
         ///     loudest somewhere below 127;
-        ///   * a velocity cord into the FILTER (726 presets, 9.9%) -- Freq is the morph axis and
-        ///     a model's passband gain is not flat along it, so velocity moves the level too.
-        ///     `Proteus X Composer`'s `Mute Gtr vsw` peaks at velocity 96, 1.4x above its 127.
-        /// About 11% of the corpus in all. The measured stage plays these at four velocities and
-        /// every other preset at one, which is what keeps the pass affordable.
+        ///   * a velocity cord into anything but the amplifier or the pan: the filter, the sample
+        ///     start, an attack rate. `Proteus X Composer`'s `Mute Gtr vsw` peaks at velocity 96,
+        ///     1.4x above its 127.
+        /// The measured stage plays these at more velocities than the rest.
         bool velocitySwitched{false};
     };
 
@@ -182,8 +215,12 @@ public:
     /// Reported so a host can say which it is rather than imply the levels are guesses.
     bool levelsCalibrated() const noexcept { return levelsCalibrated_; }
 
-    /// Writes one preset's trim. For the calibration pass only, which runs on the loader thread
-    /// before the bank is published; bounds-checked, and a non-finite or negative trim is refused
+    /// For PresetLevels.cpp, which is the only thing that moves a preset through its states.
+    Preset* presetForCalibration(std::size_t i) noexcept {
+        return i < presets_.size() ? &presets_[i] : nullptr;
+    }
+
+    /// Writes one preset's trim. Safe while the bank is playing. Bounds-checked, and a non-finite or negative trim is refused
     /// rather than handed to the audio thread.
     void setPresetTrim(std::size_t presetIndex, float trim) noexcept {
         if (presetIndex >= presets_.size()) return;
@@ -282,7 +319,7 @@ private:
     std::vector<std::string> diagnostics_;
     std::size_t silentZones_{0};
     std::size_t multisetups_{0};
-    bool levelsCalibrated_{false};
+    SharedCell<bool> levelsCalibrated_{false};
 };
 
 }  // namespace proteus

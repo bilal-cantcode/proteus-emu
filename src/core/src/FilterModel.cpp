@@ -4,9 +4,11 @@
 #include <initializer_list>
 
 // The 50 Z-plane filter types as data. Names, orders and classes are from docs/07-filter-types.md.
-// The cutoff axes are E-MU's published curves. The frames are hand-designed: the 13 conventional
-// types are textbook, the vowels come from formant tables, and the rest are approximations of their
-// class. Replace any of them with fitted frames via loadFilterModel() and nothing in the DSP changes.
+// The cutoff axes are E-MU's published curves. The frames are hand-designed: the conventional types
+// are textbook, the vowels come from published formant tables, and the rest are designed to do what
+// the owner's manual says each one does. docs/07 lists that as measurable claims and
+// tests/unit/test_zplane.cpp ("[brief]") measures them. Replace any model with fitted frames via
+// loadFilterModel() and nothing in the DSP changes.
 
 namespace proteus {
 namespace {
@@ -35,22 +37,46 @@ constexpr float kBw12[6] = { 0.50431448f, 0.54119610f, 0.63023621f,
 // 1 + Q^2 * delta^2 = 2^(1/n) with delta = sqrt(2) - 1/sqrt(2), so delta^2 = 1/2.
 constexpr float kBp1 = 1.41421356f;   // n = 1  ->  2-pole
 constexpr float kBp2 = 0.91018027f;   // n = 2  ->  4-pole
-constexpr float kBp3 = 0.72100096f;   // n = 3  ->  6-pole
 
 inline float dbLin(float db) { return std::pow(10.0f, db * 0.05f); }
 
-// A peaking EQ is the input with its band-pass part scaled: lp + G*k*bp + hp. A notch is the same
-// with G = 0. k is 1/q, and because the Q knob multiplies q afterwards it also lifts the peak.
+// A section whose height at its own frequency is stated in dB and stays there whatever its width:
+// positive is a peak, negative a dip, and kNull is a notch that goes all the way down.
+constexpr float kNull = -200.0f;
 inline SectionFrame bell(float ratio, float q, float db) {
-    return SectionFrame{ ratio, q, 1.0f, dbLin(db) / q, 1.0f, 1.0f };
+    SectionFrame x{ ratio, q, 1.0f, 0.0f, 1.0f, 1.0f };
+    x.peak = db <= kNull ? 0.0f : dbLin(db);
+    return x;
 }
-constexpr SectionFrame notch(float ratio, float q) {
-    return SectionFrame{ ratio, q, 1.0f, 0.0f, 1.0f, 1.0f };
+/// Lifts (or cuts) everything below `ratio` by `db` and leaves everything above alone.
+inline SectionFrame lowShelf(float ratio, float q, float db) {
+    SectionFrame x{ ratio, q, dbLin(db), 0.0f, 1.0f, 1.0f };
+    x.peak = dbLin(db * 0.5f);
+    return x;
 }
+/// A peak at `ratio` and a dip at `zero` from one section. Below both it passes (zero/ratio)^2.
+inline SectionFrame peakDip(float ratio, float q, float zero, float dipDb) {
+    const float c = zero / ratio;
+    SectionFrame x{ ratio, q, c * c, 0.0f, 1.0f, 1.0f };
+    x.peak = dipDb <= kNull ? 0.0f : dbLin(dipDb);
+    return x;
+}
+/// Band-pass that peaks at `db` whatever its width. `sign` alternates along a formant bank.
+inline SectionFrame band(float ratio, float q, float db, float sign = 1.0f) {
+    SectionFrame x{ ratio, q, 0.0f, 0.0f, 0.0f, sign };
+    x.peak = dbLin(db);
+    return x;
+}
+/// Stay at `ratio` kHz whatever Freq does, or follow it by `amount` octaves per octave.
+inline SectionFrame fixedAt(SectionFrame x) { x.track = 0.0f; return x; }
+inline SectionFrame follow(float amount, SectionFrame x) { x.track = amount; return x; }
+
+/// Sections not given are flat: nothing but the input.
 inline ModelFrame frame(std::initializer_list<SectionFrame> list) {
     ModelFrame fr{};
     int i = 0;
     for (const auto& x : list) if (i < kMaxSections) fr.s[i++] = x;
+    while (i < kMaxSections) fr.s[i++] = fixedAt(bell(1.0f, 0.7f, 0.0f));
     return fr;
 }
 
@@ -72,15 +98,36 @@ constexpr Formant kEee[6] = {               // /i/
     { 3300.0f, 200.0f, -24.0f }, { 3750.0f, 250.0f, -30.0f }, { 4900.0f, 300.0f, -36.0f }
 };
 
+// Four more, first three formants from Peterson and Barney's published averages for male speakers.
+constexpr Formant kEh[6] = {                // /E/, as in "est"
+    { 530.0f,  75.0f,   0.0f }, { 1840.0f, 100.0f,  -9.0f }, { 2480.0f, 160.0f, -14.0f },
+    { 3300.0f, 200.0f, -22.0f }, { 3750.0f, 250.0f, -28.0f }, { 4900.0f, 300.0f, -34.0f }
+};
+constexpr Formant kIh[6] = {                // /I/, as in "it"
+    { 390.0f,  65.0f,   0.0f }, { 1990.0f, 100.0f, -12.0f }, { 2550.0f, 160.0f, -16.0f },
+    { 3300.0f, 200.0f, -23.0f }, { 3750.0f, 250.0f, -29.0f }, { 4900.0f, 300.0f, -35.0f }
+};
+constexpr Formant kAw[6] = {                // /O/, as in "awe"
+    { 570.0f,  80.0f,   0.0f }, { 840.0f,   90.0f,  -6.0f }, { 2410.0f, 170.0f, -20.0f },
+    { 3300.0f, 200.0f, -26.0f }, { 3750.0f, 250.0f, -30.0f }, { 4900.0f, 300.0f, -35.0f }
+};
+constexpr Formant kUh[6] = {                // /U/, as in "hood"
+    { 440.0f,  75.0f,   0.0f }, { 1020.0f,  90.0f, -11.0f }, { 2240.0f, 160.0f, -20.0f },
+    { 3300.0f, 200.0f, -26.0f }, { 3750.0f, 250.0f, -30.0f }, { 4900.0f, 300.0f, -35.0f }
+};
+
 // Alternating signs on adjacent formants: without them the skirts of neighbouring
 // formants add in phase between the peaks and fill in the valleys, which is exactly
 // the failure parallel formant synthesis is known for (Klatt 1980).
-ModelFrame vowelFrame(const Formant* f, int n) {
+//
+// `size` scales every formant, which is what a smaller or larger mouth does. `ring` multiplies every
+// formant's Q and `lift` raises the upper ones, both of which make the vowel peakier.
+ModelFrame vowelFrame(const Formant* f, int n, float size = 1.0f, float ring = 1.0f,
+                      float lift = 0.0f) {
     ModelFrame fr{};
-    for (int i = 0; i < n; ++i) {
-        const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
-        fr.s[i] = bp(f[i].hz * 0.001f, f[i].hz / f[i].bw, sign * dbLin(f[i].db));
-    }
+    for (int i = 0; i < n; ++i)
+        fr.s[i] = band(f[i].hz * 0.001f * size, ring * f[i].hz / f[i].bw,
+                       f[i].db + (i > 0 ? lift : 0.0f), (i % 2 == 0) ? 1.0f : -1.0f);
     return fr;
 }
 
@@ -173,9 +220,17 @@ void applySweeper(FilterModel& m) {
     m.morphDepth = 1.0f;        // the 12-pole types: Freq drives cutoff *and* morph
 }
 
+// E-MU prints no Hz for the phasers, flangers and effects: their Freq is a plain 0..255. These run
+// over a stated range instead, chosen so that all of a model's notches and peaks stay audible.
+void applyRange(FilterModel& m, float loHz, float hiHz) {
+    m.refHz        = hiHz;
+    m.freqSpanOct  = std::log2(hiHz / loHz);
+    m.freqCenter01 = 1.0f;
+}
+
 void applyVowel(FilterModel& m) {
     m.refHz        = 1000.0f;
-    m.freqSpanOct  = 1.0f;      // +/- half an octave of formant transposition
+    m.freqSpanOct  = 0.0f;      // Freq morphs the vowel; each end is the vowel itself
     m.freqCenter01 = 0.5f;
     m.morphOffset  = 0.0f;
     m.morphDepth   = 1.0f;
@@ -205,7 +260,7 @@ bool buildTable() {
         m.fitErrorDb = -1.0f;
     }
 
-    // --- tier A, the 13 conventional types. Textbook, not approximations. -----
+    // --- tier A, the conventional types. Textbook, not approximations. ---------
     {   // 1 Smooth, 2-pole LPF
         FilterModel& m = g_models[1]; applyConventional(m);
         m.a = lpFrame(kBw2, 1); m.b = m.a;
@@ -221,39 +276,11 @@ bool buildTable() {
         m.a = lpFrame(kBw6, 3); m.b = m.a;
         m.makeupGainDb = 0.5f;
     }
-    {   // 4 MegaSweepz, 12-pole LPF — broad resonant sweep
-        FilterModel& m = g_models[4]; applySweeper(m);
-        static constexpr float rB[6] = { 0.50f, 0.60f, 0.75f, 0.90f, 1.00f, 1.00f };
-        static constexpr float qB[6] = { 0.60f, 0.70f, 0.90f, 1.20f, 2.50f, 8.00f };
-        m.a = lpFrame(kBw12, 6); m.b = lpFrame(qB, 6, rB);
-        m.makeupGainDb = -0.3f;
-    }
-    {   // 5 EarlyRizer, 12-pole LPF — opens upward across the morph
-        FilterModel& m = g_models[5]; applySweeper(m);
-        static constexpr float rB[6] = { 1.00f, 1.10f, 1.25f, 1.50f, 1.80f, 2.20f };
-        static constexpr float qB[6] = { 0.55f, 0.60f, 0.70f, 0.90f, 1.50f, 4.50f };
-        m.a = lpFrame(kBw12, 6); m.b = lpFrame(qB, 6, rB);
-        m.makeupGainDb = 1.4f;
-    }
-    {   // 6 Millennium, 12-pole LPF — two resonant peaks at frame B
-        FilterModel& m = g_models[6]; applySweeper(m);
-        static constexpr float rB[6] = { 0.70f, 0.70f, 1.00f, 1.00f, 1.40f, 1.40f };
-        static constexpr float qB[6] = { 0.60f, 4.00f, 0.70f, 5.00f, 0.80f, 3.00f };
-        m.a = lpFrame(kBw12, 6); m.b = lpFrame(qB, 6, rB);
-        m.makeupGainDb = -7.8f;
-    }
     {   // 7 KlubKlassik, 12-pole LPF — single hard peak at the cutoff
         FilterModel& m = g_models[7]; applySweeper(m);
         static constexpr float qB[6] = { 0.51f, 0.55f, 0.60f, 0.80f, 1.30f, 6.00f };
         m.a = lpFrame(kBw12, 6); m.b = lpFrame(qB, 6);
         m.makeupGainDb = 0.2f;
-    }
-    {   // 8 BassBox-303, 12-pole LPF — squelch
-        FilterModel& m = g_models[8]; applySweeper(m);
-        static constexpr float qA[6] = { 0.51f, 0.52f, 0.56f, 0.70f, 1.00f, 1.60f };
-        static constexpr float qB[6] = { 0.51f, 0.51f, 0.55f, 0.70f, 1.20f, 12.00f };
-        m.a = lpFrame(qA, 6); m.b = lpFrame(qB, 6);
-        m.makeupGainDb = 1.8f;
     }
     {   // 9 Shallow, 2-pole HPF
         FilterModel& m = g_models[9]; applyConventional(m);
@@ -275,139 +302,270 @@ bool buildTable() {
         m.a = bpFrame(kBp2, 2); m.b = m.a;
         m.makeupGainDb = 3.4f;
     }
-    {   // 13 ContraBand, 6-pole BPF, one octave wide
-        FilterModel& m = g_models[13]; applyConventional(m);
-        m.a = bpFrame(kBp3, 3); m.b = m.a;
-        m.makeupGainDb = 2.9f;
-    }
-
-    // --- tier B, three vowels: the parallel-topology proof --------------------
-    {   // 25 AahAyEeh, 6-pole VOW
-        FilterModel& m = g_models[25]; applyVowel(m);
-        m.a = vowelFrame(kAah, 3); m.b = vowelFrame(kEee, 3);
-        m.makeupGainDb = 9.9f;
-    }
-    {   // 26 Ooh-To-Aah, 6-pole VOW
-        FilterModel& m = g_models[26]; applyVowel(m);
-        m.a = vowelFrame(kOoh, 3); m.b = vowelFrame(kAah, 3);
-        m.makeupGainDb = 10.2f;
-    }
-    {   // 28 Ooh-To-Eee, 12-pole VOW
-        FilterModel& m = g_models[28]; applyVowel(m);
-        m.a = vowelFrame(kOoh, 6); m.b = vowelFrame(kEee, 6);
-        m.makeupGainDb = 8.9f;
-    }
-
-    // --- the other 34. APPROXIMATIONS, and marked as such in docs/07. The name, class, pole
-    // count and cutoff axis are E-MU's; the shapes are ours, designed from each class's published
-    // description so that a preset naming one gets a filter of the right kind rather than none.
-    const auto set = [](int i, ModelFrame a, ModelFrame b) {
+    // --- everything that is not a textbook shape. The name, class, pole count and the
+    // meaning of Q come from the owner's manual; the numbers are ours. Each line of docs/07's
+    // "what each one has to do" table is what the matching entry here is built to meet.
+    //
+    // `at(q, frame)` is the model at one Q with every section carried along by Freq;
+    // `at(q, low, high)` also changes shape between the bottom and the top of Freq.
+    const auto at = [](float q01, ModelFrame a, ModelFrame b) {
+        QStop s;
+        s.q01 = q01;
+        s.a = a;
+        s.b = b;
+        return s;
+    };
+    const auto still = [&](float q01, ModelFrame a) { return at(q01, a, a); };
+    const auto driven = [](float drive, QStop s) { s.drive = drive; return s; };
+    const auto design = [](int i, std::initializer_list<QStop> list) {
         FilterModel& m = g_models[i];
         applySweeper(m);
-        m.a = a;
-        m.b = b;
+        m.qStops = 0;
+        for (const QStop& s : list)
+            if (m.qStops < kMaxQStops) m.stop[m.qStops++] = s;
+        m.a = m.stop[0].a;
+        m.b = m.stop[0].b;
+        m.inputDrive = m.stop[0].drive;
     };
+    const auto range = [](int i, float loHz, float hiHz) { applyRange(g_models[i], loHz, hiHz); };
 
-    // Swept parametric EQ: Freq sweeps it, Q is its GAIN from -24 to +23.6 dB (Filter Table 4).
-    // Three sections share the gain. The names give the width: one octave throughout, or two or
-    // three octaves at the bottom of the sweep narrowing to one at the top.
-    const auto swept = [&](int i, float qLow) {
-        set(i, frame({ bell(1, qLow, 0), bell(1, qLow, 0), bell(1, qLow, 0) }),
-               frame({ bell(1, kBp1, 0), bell(1, kBp1, 0), bell(1, kBp1, 0) }));
-        g_models[i].qIsGain = true;
-    };
-    swept(14, kBp1); swept(15, 0.667f); swept(16, 0.404f);
-
-    // EQ+: a low-pass whose body carries boosts. No boost sits more than two octaves under the
-    // cutoff: below that the hardware's 16-bit coefficient code steps audibly as Freq sweeps.
-    set(17, frame({ lp(1.6f,0.6f), lp(1.6f,1.1f), bell(1,2,9), bell(0.5f,1.5f,4), bell(2,2,3), bell(0.25f,1,2) }),
-            frame({ lp(2,0.6f), lp(2,1.3f), bell(1,4,12), bell(0.5f,2,6), bell(1.5f,3,6), bell(0.25f,1,2) }));
-    set(18, frame({ lp(3,0.7f), bell(0.25f,0.8f,8), bell(0.4f,0.9f,5), bell(1,1.5f,3), bell(0.5f,1,2), bell(2,1,1) }),
-            frame({ lp(3,0.9f), bell(0.25f,0.9f,10), bell(0.35f,0.9f,6), bell(1,2,4), bell(0.5f,1,2), bell(2,1,1) }));
-    set(19, frame({ lp(1,0.6f), lp(1,1.3f), bell(0.95f,4,8), bell(0.5f,1,3), bell(0.25f,1,3), bell(2,1,0) }),
-            frame({ lp(1,0.6f), lp(1,1.6f), bell(0.95f,7,12), bell(0.5f,1,2), bell(0.1f,1,3), bell(2,1,0) }));
-    set(20, frame({ lp(1.5f,0.6f), lp(1.5f,0.9f), bell(0.4f,1,8), bell(0.2f,1,6), bell(1,2,4), bell(0.1f,1,2) }),
-            frame({ lp(1.5f,0.6f), lp(1.5f,1.1f), bell(0.3f,1,9), bell(0.25f,1,6), bell(1,3,7), bell(0.1f,1,2) }));
-    set(21, frame({ lp(2,0.7f), bell(1,3,9), bell(0.5f,2,6), bell(0.25f,1.2f,4), bell(0.3f,1,3), bell(2,2,2) }),
-            frame({ lp(2,0.9f), bell(1,5,12), bell(0.5f,3,6), bell(0.25f,1.2f,5), bell(0.3f,1,4), bell(2,2,2) }));
-    set(22, frame({ bell(1,4,9), bell(1.7f,5,7), bell(2.9f,5,6), bell(0.6f,4,5), bell(4.1f,5,4), lp(5,0.7f) }),
-            frame({ bell(1,6,12), bell(1.3f,6,8), bell(1.9f,6,7), bell(0.7f,5,6), bell(2.6f,6,5), lp(4,0.7f) }));
-    // EQ-: cuts.
-    set(23, frame({ notch(0.25f,1.5f), notch(0.5f,1.5f), notch(1,1.5f), notch(2,1.5f), notch(4,1.5f), notch(8,1.5f) }),
-            frame({ notch(0.35f,2.5f), notch(0.6f,2.5f), notch(1,2.5f), notch(1.6f,2.5f), notch(2.6f,2.5f), notch(4.2f,2.5f) }));
-    set(24, frame({ hp(0.5f,0.8f), lp(3,0.8f), bell(1.2f,2,7), notch(0.7f,2), notch(2,2), bell(1.6f,3,5) }),
-            frame({ hp(0.3f,0.8f), lp(1.8f,0.8f), bell(0.9f,3,9), notch(0.6f,2), notch(1.4f,2), bell(1.1f,4,5) }));
-
-    // Phasers and flangers: notches. A phaser's are spaced in octaves, a flanger's harmonically.
-    set(33, frame({ notch(0.4f,0.9f), notch(1,0.9f), notch(2.5f,0.9f) }),
-            frame({ notch(0.4f,1.4f), notch(1,1.4f), notch(2.5f,1.4f) }));
-    set(34, frame({ notch(0.25f,0.7f), notch(1,0.7f), notch(4,0.7f) }),
-            frame({ notch(0.5f,1.2f), notch(1,1.2f), notch(2,1.2f) }));
-    set(49, frame({ notch(0.5f,1), bell(1,3,8), notch(2,1) }),
-            frame({ notch(0.7f,2), bell(1,6,12), notch(1.4f,2) }));
-    set(35, frame({ notch(0.2f,1), notch(0.45f,1), notch(1,1), notch(2.2f,1), notch(5,1), bell(1.5f,3,5) }),
-            frame({ notch(0.4f,2), notch(0.65f,2), notch(1,2), notch(1.6f,2), notch(2.5f,2), bell(1.25f,5,8) }));
-    set(36, frame({ notch(0.3f,1.2f), bell(0.55f,3,5), notch(1,1.2f), bell(1.8f,3,5), notch(3.3f,1.2f), lp(6,0.7f) }),
-            frame({ notch(0.5f,2), bell(0.7f,4,8), notch(1,2), bell(1.4f,4,8), notch(2,2), lp(4,0.7f) }));
-    set(37, frame({ notch(1,2), notch(3,5), notch(5,8) }), frame({ notch(0.5f,2), notch(1.5f,5), notch(2.5f,8) }));
-    set(38, frame({ notch(1,2), notch(2,4), notch(3,6), notch(4,8), notch(5,10), notch(6,12) }),
-            frame({ notch(0.4f,2), notch(0.8f,4), notch(1.2f,6), notch(1.6f,8), notch(2,10), notch(2.4f,12) }));
-    set(39, frame({ notch(1,2), bell(1.5f,5,6), notch(2,4), bell(2.5f,7,6), notch(3,6), bell(3.5f,9,5) }),
-            frame({ notch(0.4f,2), bell(0.6f,5,8), notch(0.8f,4), bell(1,7,8), notch(1.2f,6), bell(1.4f,9,6) }));
-
-    // REZ: high, narrow peaks over a low-pass.
-    const auto rez = [&](int i, float cut, std::initializer_list<float> at, float q, float db) {
-        ModelFrame a{}, b{};
-        a.s[0] = lp(cut, 0.7f); b.s[0] = lp(cut, 1.0f);
-        int n = 1;
-        for (float r : at) {
-            if (n >= kMaxSections) break;
-            a.s[n] = bell(r, q * 0.5f, db * 0.6f);
-            b.s[n] = bell(r, q, db);
-            ++n;
-        }
-        for (; n < kMaxSections; ++n) { a.s[n] = bell(1, 1, 0); b.s[n] = a.s[n]; }
-        set(i, a, b);
-    };
-    rez(40, 1.5f, { 0.3f, 0.6f, 1.0f, 1.4f },             5, 10);   // MeatyGizmo
-    rez(41, 4.0f, { 1.0f, 1.51f, 2.27f, 3.4f },           12, 12);  // DeadRinger
-    rez(42, 3.0f, { 0.5f, 1.0f, 2.0f },                   8, 13);   // ZoomPeaks
-    rez(43, 1.1f, { 1.0f, 0.97f },                        9, 11);   // AcidRavage
-    rez(44, 1.2f, { 0.15f, 0.3f, 1.0f },                  4, 10);   // BassOMatic
-    rez(45, 2.0f, { 1.0f, 1.19f, 1.41f },                 14, 12);  // LucifersQ
-    rez(46, 6.0f, { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f },       12, 10);  // ToothComb
-    set(47, frame({ lp(1.3f,0.8f), bell(1,5,14), hp(0.3f,0.7f), bell(0.5f,2,2), bell(2,2,2), bell(1,1,0) }),
-            frame({ lp(1.3f,1.2f), bell(1,8,17), hp(0.3f,0.7f), bell(0.5f,2,2), bell(2,2,2), bell(1,1,0) }));
-    set(48, lpFrame(kBw12, 6), frame({ lp(1,0.51f), lp(1,0.55f), lp(1,0.6f), lp(1,0.8f), lp(1,1.3f), lp(1,5) }));
-    g_models[48].inputDrive = 4.0f;
-    set(50, frame({ bell(1,8,12), bell(1.83f,10,11), bell(2.71f,12,10), bell(3.9f,12,9), bell(5.4f,12,8), lp(8,0.7f) }),
-            frame({ bell(1,12,15), bell(1.47f,12,13), bell(2.09f,14,12), bell(2.56f,14,10), bell(3.4f,14,9), lp(6,0.7f) }));
-
-    // The remaining vowels, from the same formant tables as the three above.
-    const auto vow = [&](int i, const Formant* from, const Formant* to, float shift) {
+    // Swept parametric EQ: Freq sweeps it, Q is its GAIN from -24 to +23.6 dB (Filter Table 4),
+    // shared by three sections. The names give the width: one octave throughout, or two or three at
+    // the bottom of the sweep narrowing to one at the top.
+    const auto swept = [&](int i, float qLow, float spread) {
         FilterModel& m = g_models[i];
-        applyVowel(m);
-        m.a = vowelFrame(from, 6);
-        m.b = vowelFrame(to, 6);
-        for (int k = 0; k < kMaxSections; ++k) { m.a.s[k].freqRatio *= shift; m.b.s[k].freqRatio *= shift; }
+        applySweeper(m);
+        m.qIsGain = true;
+        m.a = frame({ bell(1.0f / spread, qLow, 0), bell(1, qLow, 0), bell(spread, qLow, 0) });
+        m.b = frame({ bell(1, kBp1, 0), bell(1, kBp1, 0), bell(1, kBp1, 0) });
     };
-    vow(27, kAah, kOoh, 1.0f);    // MultiQVox
-    vow(29, kEee, kOoh, 1.1f);    // TalkingHedz
-    vow(30, kEee, kAah, 1.0f);    // Eeh-To-Aah
-    vow(31, kOoh, kAah, 0.85f);   // UbuOrator
-    vow(32, kOoh, kEee, 0.7f);    // DeepBouche
+    // One section cannot cut more than about two octaves (its poles would have to split and stop ringing), so at
+    // the bottom of those sweeps the three stand side by side instead of on top of one another.
+    swept(14, kBp1, 1); swept(15, 0.95f, 1.4f); swept(16, 0.9f, 2.0f);
+
+    // 13 ContraBand: a band-pass with a dip that moves the OPPOSITE way. They cross halfway up Freq,
+    // where the dip splits the band in two. Filed under the textbook shapes until the manual was
+    // read: it is the one band-pass E-MU calls novel, and the most used of all the unusual types.
+    design(13, { still(0, frame({ bp(1,0.8f,1), bell(1,2.2f,8), follow(-1, bell(1.07f,1.6f,-30)) })),
+                 still(1, frame({ bp(1,0.8f,1), bell(1,7,20),   follow(-1, bell(1.07f,1.6f,-30)) })) });
+
+    // --- the 12-pole low-passes ------------------------------------------------------------------
+    // 4 MegaSweepz: as steep as twelve poles go, level passband, one hard peak.
+    const auto mega = [&](float q01, float q) {
+        return still(q01, frame({ lp(1,kBw12[0]), lp(1,kBw12[1]), lp(1,kBw12[2]), lp(1,kBw12[3]),
+                                  lp(1,kBw12[4]), lp(1,q) }));
+    };
+    design(4, { mega(0, kBw12[5]), mega(1, 30) });
+    // 5 EarlyRizer: an analogue four-pole with a hot peak that puts back the lows a peak costs.
+    design(5, { still(0, frame({ lp(1,kBw4[0]), lp(1,kBw4[1]), lp(3,0.7f) })),
+                still(1, frame({ lp(1,0.6f), lp(1,16), lp(3,0.7f), fixedAt(lowShelf(0.15f,0.7f,6)) })) });
+    // 6 Millennium: Q stands up a row of separate spikes under the cutoff.
+    const auto spikes = [&](float q01, float db, float q) {
+        return still(q01, frame({ lp(1.1f,kBw6[0]), lp(1.1f,kBw6[1]), lp(1.1f,kBw6[2]),
+                                  bell(0.33f,q,db), bell(0.57f,q,db), bell(0.95f,q,db) }));
+    };
+    design(6, { spikes(0, 0, 6), spikes(0.5f, 11, 9), spikes(1, 20, 14) });
+    // 8 BassBox-303: three-pole-ish slope, lows pumped at every Q, and a thin squelchy peak.
+    design(8, { still(0, frame({ lp(1,0.6f), lp(1,1.2f), lp(2,0.7f), fixedAt(lowShelf(0.11f,0.7f,6)) })),
+                still(1, frame({ lp(1,0.6f), lp(1,20),   lp(2,0.7f), fixedAt(lowShelf(0.11f,0.7f,8)) })) });
+
+    // --- EQ+ -----------------------------------------------------------------------------------
+    // 17 DJAlkaline: one band rings; Q moves WHERE it rings, two octaves from end to end.
+    design(17, { still(0, frame({ bell(0.5f,6,15), bell(1,1.2f,5), lp(4,0.7f) })),
+                 still(1, frame({ bell(2.0f,6,15), bell(1,1.2f,5), lp(4,0.7f) })) });
+    // 18 AceOfBass: the bass goes from lifted to cut as Freq rises. Q adds a knock at the corner.
+    const auto ace = [&](float q01, float knock) {
+        return at(q01, frame({ fixedAt(lowShelf(0.20f,0.7f,10)),  fixedAt(lowShelf(0.10f,0.7f,7)),
+                               fixedAt(bell(0.24f,2.5f,knock)) }),
+                       frame({ fixedAt(lowShelf(0.20f,0.7f,-12)), fixedAt(lowShelf(0.10f,0.7f,-10)),
+                               fixedAt(bell(0.24f,2.5f,knock)) }));
+    };
+    design(18, { ace(0, 0), ace(1, 12) });
+    // 19 TB-OrNot-TB: a resonant low-pass that does not lose the bass when Q comes up.
+    design(19, { still(0, frame({ lp(1,0.6f), lp(1,1.1f),  fixedAt(lowShelf(0.12f,0.7f,5)) })),
+                 still(1, frame({ lp(1,0.6f), lp(1,13.0f), fixedAt(lowShelf(0.12f,0.7f,9)) })) });
+    // 20 BolandBass: the bass boost never moves; Q is a mid tone control.
+    const auto boland = [&](float q01, float mid) {
+        return still(q01, frame({ fixedAt(lowShelf(0.13f,0.7f,7)), fixedAt(lowShelf(0.08f,0.7f,4)),
+                                  follow(0.5f, bell(1,1.6f,mid)), lp(4,0.7f) }));
+    };
+    design(20, { boland(0, 0), boland(1, 16) });
+    // 21 BassTracer: low Q lifts the bass, high Q trades that for a peak that traces the cutoff.
+    design(21, { still(0, frame({ lp(1,0.6f), lp(1,0.9f),  fixedAt(lowShelf(0.14f,0.7f,12)) })),
+                 still(1, frame({ lp(1,0.6f), lp(1,16.0f), fixedAt(lowShelf(0.14f,0.7f,0)) })) });
+    // 22 RogueHertz: bass and mid range both lifted under a low-pass whose Q is broad.
+    design(22, { still(0, frame({ lp(1,0.6f), lp(1,0.9f), fixedAt(lowShelf(0.13f,0.7f,6)),
+                                  follow(0.3f, bell(0.8f,1,6)), bell(0.85f,1.3f,0) })),
+                 still(1, frame({ lp(1,0.7f), lp(1,2.0f), fixedAt(lowShelf(0.13f,0.7f,6)),
+                                  follow(0.3f, bell(0.8f,1,6)), bell(0.85f,1.3f,7) })) });
+    // --- EQ- -----------------------------------------------------------------------------------
+    // 23 RazorBlades: six bands an octave apart are cut; Q slides the comb onto the bands between.
+    const auto razor = [&](float q01, float to) {
+        return still(q01, frame({ bell(0.25f*to,3,-40), bell(0.5f*to,3,-40), bell(to,3,-40),
+                                  bell(2*to,3,-40), bell(4*to,3,-40), bell(8*to,3,-40) }));
+    };
+    design(23, { razor(0, 1.0f), razor(1, 1.41421356f) });
+    range(23, 320, 2000);
+    // 24 RadioCraze: both ends gone and a honk in the middle that Q pushes.
+    design(24, { still(0, frame({ hp(0.5f,0.6f), hp(0.5f,1), lp(2.2f,0.6f), lp(2.2f,1), bell(1,2,4) })),
+                 still(1, frame({ hp(0.5f,0.6f), hp(0.5f,1), lp(2.2f,0.6f), lp(2.2f,1), bell(1,5,15) })) });
+    range(24, 500, 2600);
+
+    // --- vowels ----------------------------------------------------------------------------------
+    // Freq goes from the first vowel to the second; a straight morph passes through the one between.
+    const auto vowel = [&](int i, std::initializer_list<QStop> list) {
+        design(i, list);
+        applyVowel(g_models[i]);
+    };
+    // 25, 26: Q is the size of the mouth, so every formant moves together.
+    const auto mouth = [&](float q01, const Formant* from, const Formant* to, float size) {
+        return at(q01, vowelFrame(from, 3, size), vowelFrame(to, 3, size));
+    };
+    vowel(25, { mouth(0, kAah, kEee, 1.12f), mouth(1, kAah, kEee, 0.72f) });
+    vowel(26, { mouth(0, kOoh, kAah, 1.12f), mouth(1, kOoh, kAah, 0.72f) });
+    // 27 MultiQVox: Q picks the vowel (the manual suggests velocity into Q), Freq opens it.
+    vowel(27, { at(0.0f, vowelFrame(kOoh, 6), vowelFrame(kUh, 6)),
+                at(0.5f, vowelFrame(kAw, 6),  vowelFrame(kAah, 6)),
+                at(1.0f, vowelFrame(kIh, 6),  vowelFrame(kEee, 6)) });
+    // 28 Ooh-To-Eee, 29 TalkingHedz ("oui"), 30 Eeh-To-Aah: Q makes the vowel peakier.
+    vowel(28, { at(0, vowelFrame(kOoh, 6), vowelFrame(kEee, 6)),
+                at(1, vowelFrame(kOoh, 6, 1, 3, 6), vowelFrame(kEee, 6, 1, 3, 6)) });
+    vowel(29, { at(0, vowelFrame(kOoh, 6, 0.95f, 0.45f, -4), vowelFrame(kEee, 6, 1.05f, 0.45f, -4)),
+                at(1, vowelFrame(kOoh, 6, 0.95f, 3, 14), vowelFrame(kEee, 6, 1.05f, 3, 14)) });
+    vowel(30, { at(0, vowelFrame(kEee, 6, 1, 0.5f), vowelFrame(kAah, 6, 1, 0.5f)),
+                at(1, vowelFrame(kEee, 6, 1, 4, 8), vowelFrame(kAah, 6, 1, 4, 8)) });
+    // 31 UbuOrator: next to no resonance at Q 0, a throat at the top.
+    vowel(31, { at(0, vowelFrame(kAah, 6, 1, 0.16f, 2), vowelFrame(kUh, 6, 1, 0.16f, 2)),
+                at(1, vowelFrame(kAah, 6, 0.85f, 3, 5), vowelFrame(kUh, 6, 0.85f, 3, 5)) });
+    // 32 DeepBouche: "ou" to "est", from a big mouth.
+    vowel(32, { at(0, vowelFrame(kOoh, 6, 0.92f), vowelFrame(kEh, 6, 0.92f)),
+                at(1, vowelFrame(kOoh, 6, 0.80f, 2.5f, 5), vowelFrame(kEh, 6, 0.80f, 2.5f, 5)) });
+
+    // --- phasers and flangers: notches, and Q is how deep they go. Most presets store Q 0, so the
+    // shallow end still has to be heard. A phaser's notches are spaced in octaves, a flanger's are
+    // the odd harmonics of its delay, each as wide in Hz as the next.
+    const auto phaser = [&](float q01, float low, float high, float db) {
+        return still(q01, frame({ bell(low,1,db), bell(1,1,db), bell(high,1,db) }));
+    };
+    design(33, { phaser(0, 0.38f, 2.6f, -11), phaser(1, 0.38f, 2.6f, -60) });
+    range(33, 200, 5000);
+    design(34, { phaser(0, 0.50f, 1.9f, -11), phaser(1, 0.50f, 1.9f, -60) });
+    range(34, 200, 5000);
+    // 35 FreakShifta: five notches that close up as Freq rises, with a ring among them at high Q.
+    const auto freak = [&](float q01, float dip, float ring) {
+        return at(q01, frame({ bell(0.35f,1.6f,dip), bell(0.65f,1.6f,dip), bell(1.2f,1.6f,dip),
+                               bell(2.2f,1.6f,dip), bell(4.2f,1.6f,dip), bell(1.67f,5,ring) }),
+                       frame({ bell(0.50f,1.6f,dip), bell(0.80f,1.6f,dip), bell(1.2f,1.6f,dip),
+                               bell(1.8f,1.6f,dip), bell(2.8f,1.6f,dip), bell(1.67f,5,ring) }));
+    };
+    design(35, { freak(0, -9, 3), freak(1, -50, 20) });
+    range(35, 250, 3500);
+    // 36 CruzPusher: nearly flat at Q 0; high Q stands harmonics 1, 2 and 3 up between notches.
+    const auto cruz = [&](float q01, float up, float dip) {
+        return still(q01, frame({ bell(1,5,up), bell(1.5f,5,dip), bell(2,10,up),
+                                  bell(2.5f,8,dip), bell(3,15,up), bell(3.5f,10,dip) }));
+    };
+    design(36, { cruz(0, 2, -9), cruz(1, 17, -20) });
+    range(36, 150, 3500);
+    // 37 FlangerLite: three notches at 1, 3 and 5; Freq moves them and the gap between them.
+    const auto flange = [&](float q01, float db) {
+        return still(q01, frame({ bell(1,0.9f,db), bell(3,2.7f,db), bell(5,4.5f,db) }));
+    };
+    design(37, { flange(0, -11), flange(1, -60) });
+    range(37, 180, 3600);
+    // 38 AngelzHairz: the same comb twice as long and gentler, and nothing ever boosted.
+    const auto angel = [&](float q01, float db) {
+        return still(q01, frame({ bell(1,0.9f,db), bell(3,2.7f,db), bell(5,4.5f,db),
+                                  bell(7,6.3f,db), bell(9,8.1f,db), bell(11,9.9f,db) }));
+    };
+    design(38, { angel(0, -9), angel(1, -24) });
+    range(38, 120, 1900);
+    // 39 DreamWeava: as Freq rises the peaks travel DOWN at low Q and UP at high Q.
+    const auto weave = [&](float q01, float way) {
+        return still(q01, frame({ follow(way, bell(0.7f,4,13)),  follow(way, bell(1.0f,4,-30)),
+                                  follow(way, bell(1.4f,5,13)),  follow(way, bell(2.0f,5,-30)),
+                                  follow(way, bell(2.8f,6,12)),  follow(way, bell(4.0f,6,-30)) }));
+    };
+    design(39, { weave(0, -1), weave(0.49f, -0.6f), weave(0.52f, 0.6f), weave(1, 1) });
+    range(39, 300, 3333);
+
+    // --- REZ: high, narrow peaks ------------------------------------------------------------------
+    // 40 MeatyGizmo: peaks below the middle of Q, the same bands cut above it.
+    const auto gizmo = [&](float q01, float db, float q) {
+        return still(q01, frame({ bell(0.33f,q,db), bell(0.6f,q,db), bell(1,q,db), lp(2.2f,0.7f),
+                                  fixedAt(lowShelf(0.15f,0.7f,4)) }));
+    };
+    design(40, { gizmo(0, 10, 2.5f), gizmo(0.49f, 15, 4), gizmo(0.52f, -18, 3), gizmo(1, -36, 2) });
+    // 41 DeadRinger: rings at every Q; Q changes which pitches ring together.
+    design(41, { still(0.0f, frame({ bell(0.5f,14,18), bell(0.755f,14,16), bell(1.135f,16,15), bell(1.7f,16,14), lp(3,0.7f) })),
+                 still(0.5f, frame({ bell(0.5f,18,19), bell(0.667f,18,17), bell(1.0f,20,16),  bell(1.33f,20,15), lp(3,0.7f) })),
+                 still(1.0f, frame({ bell(0.5f,24,20), bell(1.0f,24,18),   bell(1.5f,26,17),  bell(2.5f,26,16), lp(4,0.7f) })) });
+    range(41, 200, 5000);
+    // 42 ZoomPeaks: a nose. No bottom, and three narrow peaks across the middle.
+    design(42, { still(0, frame({ hp(0.6f,0.8f), bell(0.62f,7,14),  bell(1,9,17),  bell(1.7f,9,15),  lp(2.5f,0.8f) })),
+                 still(1, frame({ hp(0.6f,0.8f), bell(0.62f,14,19), bell(1,18,23), bell(1.7f,18,20), lp(2.5f,0.8f) })) });
+    range(42, 400, 4000);
+    // 43 AcidRavage: an analogue four-pole, from flat to squealing.
+    design(43, { still(0, frame({ lp(1,0.55f), lp(1,1.3f),  fixedAt(lowShelf(0.12f,0.7f,2)) })),
+                 still(1, frame({ lp(1,0.60f), lp(1,24.0f), fixedAt(lowShelf(0.12f,0.7f,4)) })) });
+    // 44 BassOMatic: lifted lows, and the top of Q runs the whole thing into clipping.
+    const auto omatic = [&](float q01, float q, float out) {
+        const SectionFrame flat = fixedAt(bell(1, 0.7f, 0));
+        SectionFrame last = flat;
+        last.gain = out;                 // after the last clip, which would otherwise hold it down
+        return still(q01, frame({ fixedAt(lowShelf(0.15f,0.7f,7)), fixedAt(lowShelf(0.08f,0.7f,4)),
+                                  lp(1,0.6f), lp(1,q), flat, last }));
+    };
+    design(44, { omatic(0, 1.2f, 1), omatic(0.75f, 4, 1), driven(3, omatic(1, 6, 2.6f)) });
+    // 45 LucifersQ: the violence is in the middle of Q; both ends are tamer.
+    const auto lucifer = [&](float q01, float db, float q) {
+        return still(q01, frame({ lp(1.4f,0.6f), lp(1.4f,1), bell(0.71f,q,db), bell(0.84f,q,db),
+                                  bell(1,q,db) }));
+    };
+    design(45, { lucifer(0, 5, 4), lucifer(0.34f, 16, 14), lucifer(0.68f, 16, 14), lucifer(1, 7, 6) });
+    // 46 ToothComb: six harmonics of one pitch, moving as one.
+    const auto comb = [&](float q01, float db, float q) {
+        return still(q01, frame({ bell(1,q,db), bell(2,1.4f*q,db), bell(3,1.8f*q,db), bell(4,2.2f*q,db),
+                                  bell(5,2.6f*q,db), bell(6,3*q,db) }));
+    };
+    design(46, { comb(0, 12, 8), comb(0.5f, 19, 14), comb(1, 14, 20) });
+    range(46, 110, 2200);
+
+    // --- the rest -----------------------------------------------------------------------------------
+    // 47 EarBender: a pedal with a second formant. Strong in the middle, harsh at the top of Q.
+    design(47, { still(0, frame({ hp(0.4f,0.7f), bell(1,3,14),  bell(2.3f,4,7),  lp(2.8f,0.8f) })),
+                 driven(1.5f, still(1, frame({ hp(0.4f,0.7f), bell(1,10,23), bell(2.3f,10,17), lp(2.8f,0.8f) }))) });
+    range(47, 300, 2600);
+    // 48 FuzziFace: clips everything, then Q is the mid-range tone control after the clipping.
+    const auto fuzz = [&](float q01, float mid) {
+        return driven(6, still(q01, frame({ lp(1,0.6f), lp(1,1.2f), fixedAt(bell(1,0.9f,mid)) })));
+    };
+    design(48, { fuzz(0, -12), fuzz(1, 12) });
+    // 49 BlissBatz: a phaser with peaks as well as notches. Two of its three sections make one of
+    // each, so six poles give three notches with a peak in each gap.
+    const auto bat = [&](float q01, float q, float db) {
+        return still(q01, frame({ peakDip(0.72f,q,0.5f,db), bell(1,2,db), peakDip(1.39f,q,2.0f,db) }));
+    };
+    design(49, { bat(0, 2.0f, -12), bat(1, 9.0f, -45) });
+    range(49, 200, 5000);
+    // 50 KlangKling: a flanger with a bell in it; Q tunes the bell.
+    const auto klang = [&](float q01, float ring) {
+        return still(q01, frame({ bell(1,1.2f,-20), bell(3,3.6f,-20), bell(5,6,-20), bell(7,8.4f,-20),
+                                  bell(ring,14,22), bell(2.02f*ring,16,14) }));
+    };
+    design(50, { klang(0, 1.3f), klang(1, 5.6f) });
+    range(50, 150, 1800);
 
     // Output level of every model, MEASURED by "integrated level across every implemented model"
     // (pink noise, Q 0.5, Freq 0.5) and pasted back, so changing filter does not change loudness.
     static constexpr float kMakeupDb[kNumFilterTypes] = {
-        0.5f, 0.4f, 0.3f, -5.3f, 1.5f, -5.0f, 0.2f, 1.6f, 1.8f, 1.6f,
-        4.7f, 3.4f, 2.8f, 0.0f, 0.0f, 0.0f, -6.5f, -8.2f, -3.9f, -11.4f,
-        -5.4f, -4.0f, 1.8f, 2.2f, 9.9f, 10.2f, 10.2f, 8.9f, 10.1f, 9.9f,
-        9.7f, 9.2f, 1.2f, 1.6f, 1.6f, 0.8f, 0.4f, 0.7f, -0.6f, -6.9f,
-        -3.8f, -4.9f, -8.8f, -3.9f, -5.3f, -3.4f, -6.1f, 9.3f, -0.7f, -4.0f,
+        0.5f, 0.4f, 0.3f, 1.7f, -1.3f, -1.5f, 0.2f, -3.6f, 1.8f, 1.6f,
+        4.7f, 3.4f, 2.8f, 0.0f, 0.0f, 0.0f, -5.5f, -4.0f, -3.5f, -7.1f,
+        -2.9f, -4.0f, 1.6f, 2.9f, 16.1f, 15.4f, 15.6f, 16.0f, 14.4f, 16.6f,
+        13.7f, 17.0f, 1.9f, 1.6f, 1.6f, -1.5f, 1.2f, 1.5f, -5.0f, -1.8f,
+        -5.8f, -7.2f, -1.0f, -6.7f, -8.1f, -8.3f, -2.5f, 13.8f, -2.5f, -2.5f,
     };
     for (int i = 1; i <= kNumFilterTypes; ++i) g_models[i].makeupGainDb = kMakeupDb[i - 1];
-    g_models[32].makeupGainDb -= 1.5f;   // DeepBouche peaks hard at full Q
 
     // Index 0 is a defined pass-through so a zero index is never a crash.
     g_models[0] = FilterModel{};
@@ -422,7 +580,46 @@ bool buildTable() {
 // the audio thread takes.
 const bool g_tableBuilt = buildTable();
 
+float blendGeo(float x, float y, float t) {
+    return x > 0.0f && y > 0.0f ? x * std::pow(y / x, t) : x + t * (y - x);
+}
+SectionFrame blendSection(const SectionFrame& x, const SectionFrame& y, float t) {
+    SectionFrame r;
+    r.freqRatio = blendGeo(x.freqRatio, y.freqRatio, t);
+    r.q     = blendGeo(x.q, y.q, t);
+    r.mLP   = blendGeo(x.mLP, y.mLP, t);
+    r.mBP   = x.mBP + t * (y.mBP - x.mBP);
+    r.mHP   = blendGeo(x.mHP, y.mHP, t);
+    r.gain  = x.gain + t * (y.gain - x.gain);
+    r.track = x.track + t * (y.track - x.track);
+    // A notch's floor is nothing at all, which has no place on a dB scale; -60 dB stands in for it.
+    r.peak  = x.peak < 0.0f ? x.peak
+                            : blendGeo(x.peak < 0.001f ? 0.001f : x.peak,
+                                       y.peak < 0.001f ? 0.001f : y.peak, t);
+    return r;
+}
+
 } // namespace
+
+void blendQStops(const FilterModel& m, float q01, ModelFrame& a, ModelFrame& b,
+                 float& drive) noexcept {
+    const int n = m.qStops > kMaxQStops ? kMaxQStops : m.qStops;
+    if (n < 1) { a = m.a; b = m.b; drive = m.inputDrive; return; }
+    int hi = 0;
+    while (hi < n - 1 && q01 > m.stop[hi].q01) ++hi;
+    const QStop& y = m.stop[hi];
+    const QStop& x = m.stop[hi > 0 ? hi - 1 : 0];
+    const float span = y.q01 - x.q01;
+    float t = span > 0.0f ? (q01 - x.q01) / span : 1.0f;
+    t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    if (t >= 1.0f) { a = y.a; b = y.b; drive = y.drive; return; }
+    if (t <= 0.0f) { a = x.a; b = x.b; drive = x.drive; return; }
+    for (int s = 0; s < kMaxSections; ++s) {
+        a.s[s] = blendSection(x.a.s[s], y.a.s[s], t);
+        b.s[s] = blendSection(x.b.s[s], y.b.s[s], t);
+    }
+    drive = x.drive + t * (y.drive - x.drive);
+}
 
 const FilterModel& filterModel(int index) noexcept {
     (void) g_tableBuilt;
