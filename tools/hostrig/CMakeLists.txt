@@ -64,6 +64,7 @@ target_link_libraries(proteus_hostrig PRIVATE
     juce::juce_audio_utils
     juce::juce_dsp
     juce::juce_gui_basics
+    juce::juce_audio_formats
     juce::juce_recommended_config_flags)
 
 target_compile_options(proteus_hostrig PRIVATE

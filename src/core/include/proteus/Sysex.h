@@ -119,7 +119,8 @@ inline constexpr std::uint8_t kSubCmdArp       = 0x18;  // byte 5 on arpeggiator
 //
 // WHAT IS NOT DECODED: everything else. The remaining 1493 payload bytes hold the layers,
 // waveform and filter assignments, envelopes, LFOs, patchcords and the audition-riff index,
-// but there is no published field map. Neither `reference/manuals/manual.txt` (Proteus 2000)
+// but the field map is not here: it is in `DumpPreset.h`, from E-MU's published SysEx specification.
+// What follows was written before that was found. Neither `reference/manuals/manual.txt` (Proteus 2000)
 // nor `reference/manuals/xl7.txt` contains a SysEx appendix: both state that the SysEx
 // specification is "beyond the scope of this manual" and refer to the long-dead emu.com.
 // Rather than invent labels, this reader hands the payload back verbatim.
@@ -149,9 +150,9 @@ struct PresetRecord {
     /// not by inspection.
     std::uint8_t  frameDeviceId[kPresetFrameCount];
     std::uint8_t  hasCategory;
-    // Raw, exactly as it came off the wire. Offsets 0..15 are the name; 16..1508 are undecoded.
+    // Raw, exactly as it came off the wire. Offsets 0..15 are the name; see `DumpPreset.h` for the rest.
     std::uint8_t  payload[kPresetPayloadBytes];
-    std::uint8_t  headerPayload[kPresetHeaderPayloadBytes];  // undecoded
+    std::uint8_t  headerPayload[kPresetHeaderPayloadBytes];  // see `DumpPreset.h`
 };
 static_assert(sizeof(PresetRecord) < 1700, "PresetRecord is a load-time value, keep it predictable");
 

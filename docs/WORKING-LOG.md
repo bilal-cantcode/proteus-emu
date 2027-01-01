@@ -1553,3 +1553,38 @@ function generators, real-time crossfade windows, LFO variation, the separate pi
 **There is still no recording of the real instrument**, so "sounds like a Proteus" is unproven. What
 is measured is that presets make sound, differ from each other and use their own data:
 `PROTEUS_RIG_EVERY=1 proteus_hostrig library`.
+
+## O.14 Every preset loads its original settings, with its effects, from a picker that is instant
+
+**The `.syx` dumps are the source of a preset's settings; the `.exb` supplies the samples.** All 11,904
+preset dumps decode with no value out of range. A dump is eight messages; each data packet is 242 bytes
+and a checksum (ones' complement of the sum, 7 bits). Treating the checksums as data is why O.1 to O.13
+found "no field map". A dump counts for a preset when the name matches and at least three quarters of the
+layers carry the same filter settings: 4,770 of 7,331 presets (65%). Another 11% match by name only
+(mostly PX-7 kits) and 24% have no dump anywhere (SP-1200, Orbit 8080, Synth Mania, Vintage Keys,
+PROcussion, Planet Phatt, AstroTones). Those play from the `.exb`, with effects approximated by category.
+
+**What was wrong and is fixed.** LFO shape 0 is a triangle, not random (72% of LFOs); LFO sync was
+inverted, delay and variation misread. Layer Transpose was never applied (2,367 presets). Envelope times
+are E-MU's table, 2.5 to 4.4 times shorter than ours were. The Synth page's controls edit their own layer
+(ADR 0007). Glide, solo modes and the sustain pedal work. Effects A and B run with the preset's own
+algorithms and sends; part 1's preset owns the two processors.
+
+**Levels.** One note is set to about 0.9 of full scale, 9 dB of fixed headroom sits before the output and
+a limiter after it, so ten notes at full velocity stay under 1.0. Measured per preset when it is chosen and
+for the rest in the background, and kept in `Application Support/Proteus Emu/levels`. RAISE
+`kCalibrationVersion` when anything that moves a level changes.
+
+**ROMs.** The picker lists every ROM's presets without loading any (`readPresetTree`, 48 ms for all 17).
+Opening one is a click and loads nothing. Choosing a preset loads its ROM. By real mouse presses over all
+17 ROMs, before and after: open 334 to 4,409 ms, now under 2 ms; to a playable preset up to 760 ms the
+first time and 350 ms after that. `proteus_hostrig romspeed` measures it. The old cost was measuring every
+preset before showing any, and a walk of the whole banks folder on every load.
+
+**Checks that had to change, and why.** `preset-arp`, `multitimbral-parts` and the All Notes Off half of
+`midi-panic-host` measure when notes stop, so they run with the effects out. All Sound Off (CC 120) fades
+the effects as well; All Notes Off lets them ring, because hosts send it on every stop.
+
+**Still not done:** function generators, assign groups, envelope repeat, tempo-based envelopes, per-layer
+chorus amount (21% of layers), real-time crossfade windows, linked presets (likely what the PX-7 kits are).
+All parts share one ROM at a time. **There is still no recording of the real instrument.**

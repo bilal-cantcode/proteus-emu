@@ -4,7 +4,10 @@ Status: accepted (2026-12-29)
 
 ## Context
 
-JUCE 8 is dual-licensed: GPLv3, or a paid commercial licence per developer per year.
+JUCE 8 is dual-licensed: **AGPLv3**, or a paid commercial licence per developer per year. (Corrected
+2027-01-01: this said GPLv3, which was JUCE 7.) GPLv3 section 13 allows our GPLv3 code to be combined with
+AGPLv3 code, so the licence of this repository stands; a built plugin is then also under AGPLv3's
+terms for the JUCE part. Selling a closed version needs the commercial JUCE licence.
 The choice decides what this project can ever become, and it was deliberately left open while the
 engine was built so it would not be made by accident.
 

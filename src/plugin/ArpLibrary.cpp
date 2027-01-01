@@ -191,12 +191,15 @@ ArpLibrary::ArpLibrary() : juce::Thread("proteus-arp-scan") {}
 ArpLibrary::~ArpLibrary()
 {
     notifier.cancelPendingUpdate();
-    stopThread(4000);
+    // Waits, never kills: a thread killed while it holds the allocator's lock takes the host with it.
+    // `run` looks at the exit flag on every file, so the wait is one file long.
+    stopThread(-1);
+    notifier.cancelPendingUpdate();
 }
 
 void ArpLibrary::beginScan(const juce::File& banksRoot)
 {
-    stopThread(4000);
+    stopThread(-1);
     rootToScan = banksRoot;
     progress.store(0.0f);
     scanning.store(true);
@@ -226,7 +229,10 @@ void ArpLibrary::run()
 
     juce::Array<juce::File> files;
     if (syxRoot.isDirectory())
-        syxRoot.findChildFiles(files, juce::File::findFiles, true, "*.syx");
+        for (const auto& found : juce::RangedDirectoryIterator(syxRoot, true, "*.syx", juce::File::findFiles)) {
+            if (threadShouldExit()) return;      // 16,000 files take seconds on a busy machine
+            files.add(found.getFile());
+        }
 
     std::map<std::uint64_t, std::size_t> byContent;
     // (ROM, pattern slot) -> entry index, so a preset's pattern NUMBER can be resolved to the

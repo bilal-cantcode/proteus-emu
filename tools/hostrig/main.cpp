@@ -198,6 +198,7 @@ int main(int argc, char** argv)
     if (want("sustain")) proteus::rig::checkSustain(report, opt);
     if (want("glide"))   proteus::rig::checkGlide(report, opt);
     if (want("effects")) proteus::rig::checkEffects(report, opt);
+    if (command == "clips") { ran = true; proteus::rig::recordClips(report, opt); }
     if (command == "fingerprint") { ran = true; proteus::rig::checkFingerprint(report, opt); }
     if (want("cpu"))       proteus::rig::checkWorstCaseCpu(report, opt);
     if (want("ui"))        proteus::rig::checkUiNonBlocking(report, opt);

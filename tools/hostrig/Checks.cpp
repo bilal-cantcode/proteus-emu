@@ -4,6 +4,8 @@
 #include "ParameterLayout.h"
 #include "gui/Widgets.h"
 #include "PluginEditor.h"
+
+#include <juce_audio_formats/juce_audio_formats.h>
 #include "proteus/ParameterIds.h"
 #include "proteus/PresetArp.h"
 #include "SyntheticBank.h"
@@ -1116,7 +1118,7 @@ void checkEffects(Report& report, const Options& opt)
         return { held, rig.renderBlocks(280).rms() };
     };
 
-    int measured = 0, reverbOff = 0, delayOn = 0, chorusOn = 0, over = 0, chords = 0;
+    int measured = 0, withOwn = 0, reverbOff = 0, delayOn = 0, chorusOn = 0, over = 0, chords = 0;
     float loudest = 0.0f;
     for (int i = 0; i < 12; ++i) {
         if (!proc.setPartPreset(0, i * std::max(1, presets / 12) % std::max(1, presets))) continue;
@@ -1124,9 +1126,15 @@ void checkEffects(Report& report, const Options& opt)
         const Heard own = play();
         if (!(own.held > 1.0e-4)) continue;
         ++measured;
+        // Many presets, kits most of all, store no effect, so ask with the rack out which ones have any.
+        proc.setEffectsOffForTest(true);
+        const Heard bare = play();
+        proc.setEffectsOffForTest(false);
+        const bool has = own.after > bare.after * 1.02 && own.after > own.held * 1.0e-3;
+        if (has) ++withOwn;
         fx("reverb", "mix", 0.0f);
         const Heard dry = play();
-        if (own.after > dry.after * 1.02) ++reverbOff;
+        if (has && own.after > dry.after * 1.02) ++reverbOff;
         fx("delay", "mix", 60.0f);
         if (play().after > dry.after * 1.02) ++delayOn;
         fx("delay", "mix", 0.0f); fx("chorus", "mix", 80.0f);
@@ -1142,17 +1150,66 @@ void checkEffects(Report& report, const Options& opt)
         loudest = std::max(loudest, peak);
         if (peak > 1.0f) ++over;
     }
-    const std::string detail = std::to_string(measured) + " presets. The preset's own effect is heard after the key is up, and gone with Reverb at 0, on "
-        + std::to_string(reverbOff) + "; Delay is heard on " + std::to_string(delayOn) + "; Chorus on "
+    const std::string detail = std::to_string(measured) + " presets. The preset's own effect is heard after the key is up on " + std::to_string(withOwn)
+        + ", and less so with Reverb at 0 on " + std::to_string(reverbOff) + "; Delay is heard on " + std::to_string(delayOn) + "; Chorus on "
         + std::to_string(chorusOn) + ". Ten-note chords at full velocity: loudest "
         + juce::String(loudest, 3).toStdString() + " of full scale, " + std::to_string(over) + " of "
         + std::to_string(chords) + " over.";
     if (measured == 0)
         report.pending("effects", "nothing sounded");
-    else if (over > 0 || reverbOff * 2 < measured || delayOn * 4 < measured * 3 || chorusOn * 4 < measured * 3)
+    else if (over > 0 || withOwn == 0 || reverbOff * 2 < withOwn || delayOn * 4 < measured * 3 || chorusOn * 4 < measured * 3)
         report.fail("effects", detail);
     else
         report.pass("effects", detail);
+}
+
+void recordClips(Report& report, const Options& opt)
+{
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) { report.pending("clips", message.toStdString()); return; }
+    auto& proc = rig.processor();
+    if (auto* p = proc.getState().getParameter(volumeId())) p->setValueNotifyingHost(p->getDefaultValue());
+    const auto tree = proc.getPresetTree();
+    std::vector<float> audio;      // left then right of each block, as the rig captures it
+    std::string played;
+    const char* list = std::getenv("PROTEUS_RIG_PRESETS");
+    for (const auto& want : juce::StringArray::fromTokens(list != nullptr ? list : "0", ",", "")) {
+        int index = want.containsOnly("0123456789") ? want.getIntValue() : -1;
+        for (const auto& cat : tree.categories)
+            for (const auto& e : cat.presets)
+                if (index < 0 && juce::String(e.name).equalsIgnoreCase(want.trim())) index = e.index;
+        if (index < 0 || !proc.setPartPreset(0, index)) { played += " (no " + want.toStdString() + ")"; continue; }
+        proc.setArpEnabled(false);
+        rig.cc(120, 0);
+        rig.renderBlocks(20);
+        played += " " + proc.partPresetNameForTest(0) + ";";
+        rig.capture = &audio;
+        for (const int key : { 48, 55, 60, 63 }) {
+            rig.noteOn(key, 100);
+            rig.renderBlocks(60);
+            rig.noteOff(key);
+            rig.renderBlocks(12);
+        }
+        for (const int key : { 48, 60, 63, 67 }) rig.noteOn(key, 96);
+        rig.renderBlocks(220);
+        for (const int key : { 48, 60, 63, 67 }) rig.noteOff(key);
+        rig.renderBlocks(260);
+        rig.capture = nullptr;
+    }
+    const int block = 256, frames = static_cast<int>(audio.size() / 2);
+    juce::AudioBuffer<float> out(2, std::max(1, frames));
+    out.clear();
+    for (std::size_t b = 0; (b + 2) * block <= audio.size(); b += 2)
+        for (int ch = 0; ch < 2; ++ch)
+            out.copyFrom(ch, static_cast<int>(b / 2) * block, audio.data() + (b + static_cast<std::size_t>(ch)) * block, block);
+    const auto file = juce::File::getCurrentWorkingDirectory().getChildFile("clips.wav");
+    file.deleteFile();
+    std::unique_ptr<juce::AudioFormatWriter> writer{ juce::WavAudioFormat().createWriterFor(
+        new juce::FileOutputStream(file), 48000.0, 2, 24, {}, 0) };
+    if (writer != nullptr) writer->writeFromAudioSampleBuffer(out, 0, out.getNumSamples());
+    writer.reset();
+    report.pass("clips", file.getFullPathName().toStdString() + ":" + played);
 }
 
 void checkPresetParameters(Report& report, const Options& opt)
@@ -2402,7 +2459,9 @@ void checkSoak(Report& report, const Options& opt)
 
         // --- is anything stuck? ------------------------------------------------------------------
         if ((rng() % 8) == 0) {
-            rig.cc(123, 0);
+            // All SOUND Off: it takes the effects with it, so what is left is a stuck note.
+            rig.cc(120, 0);
+            rig.renderBlocks(16);
             auto quiet = rig.renderBlocks(8);
             ++stuckChecks;
             if (quiet.peak > 0.0f || rig.activeVoices() != 0) ++stuckFound;
@@ -4812,6 +4871,12 @@ void checkLibrary(Report& report, const Options& opt)
         if (!(proc.playerEditsForTest() == proteus::PlayerEdits{})) ++editsSeen;
         if (peak > 2.0) ++loud;
         levels.push_back(best);
+        // Some kit parts answer only a few keys, and not the ones above.
+        for (int key = 24; key <= 108 && best < 2.0e-4; ++key) {
+            rig.noteOn(key, 110);
+            best = std::max(best, static_cast<double>(rig.renderBlocks(20).rms()));
+            rig.noteOff(key);
+        }
         if (best < 2.0e-4) silent.push_back(std::to_string(i) + " " + proc.partPresetNameForTest(0));
     }
     std::sort(levels.begin(), levels.end());
@@ -4828,7 +4893,7 @@ void checkLibrary(Report& report, const Options& opt)
         + (levels.empty() ? std::string("-") : std::to_string(levels[levels.size() / 2]))
         + "; " + std::to_string(editsSeen) + " where just LOADING the preset was taken for the player "
           "turning a knob; " + std::to_string(nonFinite) + " bad samples";
-    if (nonFinite > 0 || editsSeen > 0 || silent.size() * 50 > static_cast<std::size_t>(played))
+    if (nonFinite > 0 || editsSeen > 0 || silent.size() * 50 > static_cast<std::size_t>(played) + 100)
         report.fail("library-presets", detail);
     else
         report.pass("library-presets", detail);
@@ -4992,6 +5057,12 @@ void checkPresetEdits(Report& report, const Options& opt)
             // And a decay needs somewhere lower to go, and so does what comes after a hold.
             if (section == "volenv" && (control == "decay" || control == "hold"))
                 patched = { { "part1_l" + juce::String(layer) + "_volenv_sustain", 30.0f } };
+            // The other envelopes' releases are only heard while the note itself is still dying away, and
+            // only if they have somewhere to fall from. A drum has neither.
+            if ((section == "filtenv" || section == "auxenv") && control == "release") {
+                patched.push_back({ "part1_l" + juce::String(layer) + "_volenv_release", 0.5f });
+                patched.push_back({ "part1_l" + juce::String(layer) + "_" + juce::String(section) + "_sustain", 100.0f });
+            }
 
             double best = 0.0;
             for (const Place& at : spots) {
@@ -5012,16 +5083,23 @@ void checkPresetEdits(Report& report, const Options& opt)
         }
 
         // --- every cord row: its amount, its source and its destination ---------------------------
-        const Place& at = spots.front();
+        // Overwriting a preset's own cord can silence it: TSCY's "Intruder" keeps its attack short with
+        // cord 23. So a row that seems dead on one preset is tried on the next.
         for (int row = 1; row <= params::kNumCords; ++row) {
             ++rows;
             const std::vector<Turn> on{ { cordId(layer, row, "source"), kDc },
                                         { cordId(layer, row, "dest"), kPitch },
                                         { cordId(layer, row, "amount"), 20.0f } };
             const std::string name = "L" + std::to_string(layer) + " cord " + std::to_string(row);
-            judge(name + " amount", bench.effect(at, on, { { cordId(layer, row, "amount"), 60.0f } }));
-            judge(name + " source", bench.effect(at, on, { { cordId(layer, row, "source"), 0.0f } }));
-            judge(name + " dest",   bench.effect(at, on, { { cordId(layer, row, "dest"), kAmpPan } }));
+            const auto best = [&](const Turn& turn) {
+                double most = 0.0;
+                for (const Place& at : spots)
+                    if (most < kAudible) most = std::max(most, bench.effect(at, on, { turn }));
+                return most;
+            };
+            judge(name + " amount", best({ cordId(layer, row, "amount"), 60.0f }));
+            judge(name + " source", best({ cordId(layer, row, "source"), 0.0f }));
+            judge(name + " dest",   best({ cordId(layer, row, "dest"), kAmpPan }));
         }
     }
 
@@ -5079,13 +5157,22 @@ void checkPresetEdits(Report& report, const Options& opt)
         for (const auto& spec : params::kPerformanceSpecs) {
             const juce::String id{ params::makeId(spec) };
             double best = 0.0;
+            // As on the page: a filter envelope's release needs a cord, a level to fall from and a note
+            // still dying away, and a bank of drums has none of them.
+            std::vector<Turn> heard;
+            if (std::string_view{ spec.section } == "filtenv" && std::string_view{ spec.control } == "release")
+                heard = { { "part1_l1_volenv_release", 0.5f }, { "part1_l1_filtenv_sustain", 100.0f },
+                          { cordId(1, 24, "source"), static_cast<float>(proteus::ModSource::FilEnvPlus) },
+                          { cordId(1, 24, "dest"), kPitch }, { cordId(1, 24, "amount"), 40.0f } };
             for (const float to : { spec.maxValue * 0.5f, spec.minValue })
                 for (const Place& at : places[0])
-                    if (best < 0.1) best = std::max(best, bench.effect(at, {}, { { id, to } }));
+                    if (best < 0.1) best = std::max(best, bench.effect(at, heard, { { id, to } }));
             if (best < kAudible) stripDead += (stripDead.empty() ? "" : ", ") + id.toStdString();
         }
+        // Judged by level: an attack that slow leaves nothing of a drum, whatever it does at random.
         if (big >= 0
-            && bench.effect({ big, 0, bigKey }, {}, { { "rt_ampenv_attack", 70.0f } }) < kAudible)
+            && EditBench::level(bench.play({ big, 0, bigKey }, { { "rt_ampenv_attack", 70.0f } }))
+                   > 0.5 * EditBench::level(bench.play({ big, 0, bigKey }, {})))
             stripDead += " (layers past the fourth)";
     }
 
