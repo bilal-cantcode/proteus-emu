@@ -4828,8 +4828,9 @@ void checkPresetEdits(Report& report, const Options& opt)
     }
 
     // --- the preset's own cords are the ones in the matrix -----------------------------------------
-    // Zeroing a cord the preset uses should usually be heard. Not always: a cord from a knob that is
-    // stored at 0 adds nothing to begin with.
+    // Zeroing a cord the preset uses should be heard. Counted over the routings where it must be: from
+    // a source that is moving in this test, straight into pitch, cutoff, level or pan. A knob stored
+    // at 0 or an untouched pitch wheel adds nothing to begin with.
     int own = 0, ownHeard = 0;
     for (const auto& spots : places)
         for (std::size_t n = 0; n < std::min<std::size_t>(3, spots.size()); ++n)
@@ -4839,9 +4840,15 @@ void checkPresetEdits(Report& report, const Options& opt)
                     return proc.getState().getRawParameterValue(cordId(spots[n].layer, row, end))->load();
                 };
                 if (raw("source") < 0.5f || raw("dest") < 0.5f || std::abs(raw("amount")) < 5.0f) continue;
-                if (!proteus::isModSourceLive(static_cast<proteus::ModSource>(juce::roundToInt(raw("source"))))
-                    || !proteus::isModDestLive(static_cast<proteus::ModDest>(juce::roundToInt(raw("dest")))))
-                    continue;
+                using S = proteus::ModSource;
+                using D = proteus::ModDest;
+                const auto src = static_cast<S>(juce::roundToInt(raw("source")));
+                const auto dst = static_cast<D>(juce::roundToInt(raw("dest")));
+                const bool moving = (src >= S::KeyPlus && src <= S::VelocityLess) || src == S::ModWheel
+                                 || (src >= S::VolEnvPlus && src <= S::Lfo2Bipolar) || src == S::DC;
+                const bool direct = dst == D::Pitch || dst == D::FinePitch || dst == D::FilterFreq
+                                 || dst == D::AmpVolume || dst == D::AmpPan;
+                if (!moving || !direct) continue;
                 ++own;
                 if (bench.effect(spots[n], {}, { { cordId(spots[n].layer, row, "amount"), 0.0f } }) > 0.001)
                     ++ownHeard;
@@ -4903,7 +4910,7 @@ void checkPresetEdits(Report& report, const Options& opt)
         + weakestName + " at " + juce::String(100.0 * weakest, 1).toStdString() + "%. "
         + std::to_string(leaked) + " of " + std::to_string(isolated) + " presets let an edit to L2 reach L1. "
         + "Presets' own cords: " + std::to_string(ownHeard) + " of " + std::to_string(own)
-        + " heard when zeroed. "
+        + " that should be heard are, when zeroed. "
         + (ends ? "An edit ends with its preset. " : "AN EDIT LEAKED INTO THE NEXT PRESET. ")
         + (backSameBank && backFreshStart
                ? std::string("A saved session restores its edits.")
@@ -4912,7 +4919,7 @@ void checkPresetEdits(Report& report, const Options& opt)
     if (!dead.empty()) detail = "dead: [" + dead + "]. " + detail;
     if (!stripDead.empty()) detail = "dead on the strip: [" + stripDead + "]. " + detail;
     if (!dead.empty() || !stripDead.empty() || leaked > 0 || !ends || !backSameBank || !backFreshStart
-        || ownHeard * 3 < own)
+        || ownHeard * 3 < own * 2)
         report.fail("preset-edits", detail);
     else
         report.pass("preset-edits", detail);

@@ -69,14 +69,12 @@ void disableDead(juce::ComboBox& box, IsLive isLive)
         box.setItemEnabled(box.getItemId(i), isLive(i));
 }
 
-/// Hardware envelope rates are a 0-127 index into a table the manual has and we have not
-/// transcribed (docs/02-dsp-spec.md). For DRAWING only, the index is mapped to a normalised time
+/// For DRAWING only, a stored 0..1 envelope rate is mapped to a normalised time
 /// with a square law, which is the right general shape for a synth rate table: the low half of the
-/// dial covers short times. The engine will use the real table; this affects the picture, not the
-/// sound, and no parameter value depends on it.
-float rateToNormalisedTime(float index0to127)
+/// dial covers short times. This affects the picture, not the sound.
+float rateToNormalisedTime(float rate01)
 {
-    const float x = juce::jlimit(0.0f, 1.0f, index0to127 / 127.0f);
+    const float x = juce::jlimit(0.0f, 1.0f, rate01);
     return x * x;
 }
 

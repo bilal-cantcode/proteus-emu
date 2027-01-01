@@ -510,7 +510,12 @@ void VoiceGroup<Lanes>::applyNoteOnModulation(int lane, const LayerProgram& prog
 
 template <int Lanes>
 void VoiceGroup<Lanes>::release(int lane) noexcept {
-    if (active_[lane]) env_.noteOff(lane);
+    if (!active_[lane]) return;
+    env_.noteOff(lane);
+    // All three have release stages. The filter and auxiliary ones used to sit at their sustain level
+    // until the voice ended, so a programmed filter release was never heard.
+    filtEnv_.noteOff(lane);
+    auxEnv_.noteOff(lane);
 }
 
 template <int Lanes>
