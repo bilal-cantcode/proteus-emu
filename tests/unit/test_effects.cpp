@@ -371,3 +371,65 @@ TEST_CASE("effects: a gated reverb opens at a low send, and still closes", "[eff
         }
     }
 }
+
+TEST_CASE("effects: HF damping clearly darkens every A algorithm", "[effects]")
+{
+    constexpr double sr = 48000.0;
+    Noise noise;
+    std::vector<float> in(static_cast<std::size_t>(sr * 2.0), 0.0f);
+    for (std::size_t i = 0; i < 960; ++i) in[i] = 0.5f * noise.next();  // 20 ms, so gates open too
+
+    // Energy above about 4 kHz over energy below it, in dB.
+    auto brightness = [&](int algorithm, int hfDamp) {
+        EffectsRack rack;
+        rack.prepare(sr, 256);
+        rack.setSettings({ algorithm, 54, hfDamp, 0, 1, 0, 3, 0 });
+        const Stereo h = render(rack, in, true, false);
+        const double a = std::exp(-2.0 * 3.14159265358979 * 4000.0 / sr);
+        double state = 0.0, low = 0.0, high = 0.0;
+        for (float v : h.l) {
+            state = v + a * (state - v);
+            low += state * state;
+            high += (v - state) * (v - state);
+        }
+        return 10.0 * std::log10(high / low);
+    };
+
+    for (int algorithm = 1; algorithm <= kFxAlgorithmCountA; ++algorithm) {
+        const double open = brightness(algorithm, 0), damped = brightness(algorithm, 127);
+        INFO("algorithm " << algorithm << " brightness " << open << " -> " << damped << " dB");
+        CHECK(open - damped > 4.0);
+    }
+}
+
+TEST_CASE("effects: early reflections do not swamp the reverb tail", "[effects]")
+{
+    constexpr double sr = 48000.0;
+    // The share of a default-setting impulse response's energy in its first 60 ms.
+    auto early = [&](int algorithm) {
+        EffectsRack rack;
+        rack.prepare(sr, 256);
+        rack.setSettings({ algorithm, 54, 64, 0, 1, 0, 3, 0 });
+        std::vector<float> impulse(static_cast<std::size_t>(sr * 8.0), 0.0f);
+        impulse[0] = 1.0f;
+        const Stereo h = render(rack, impulse, true, false);
+        double first = 0.0, all = 0.0;
+        for (std::size_t i = 0; i < h.l.size(); ++i) {
+            const double e = static_cast<double>(h.l[i]) * h.l[i] + static_cast<double>(h.r[i]) * h.r[i];
+            all += e;
+            if (i < static_cast<std::size_t>(sr * 0.06)) first += e;
+        }
+        return first / all;
+    };
+
+    // A room's tail is under a second, so much of it is early whatever the taps do.
+    for (int room : { 1, 2, 3, 13, 14, 15 }) {
+        INFO("room " << room << " early share " << early(room));
+        CHECK(early(room) < 0.75);
+        CHECK(early(room) > 0.2);
+    }
+    for (int hall : { 4, 5, 18, 19, 20, 33 }) {
+        INFO("hall " << hall << " early share " << early(hall));
+        CHECK(early(hall) < 0.15);
+    }
+}

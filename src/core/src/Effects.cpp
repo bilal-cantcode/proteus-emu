@@ -70,6 +70,7 @@ void ReverbUnit::reset() noexcept
     for (auto& c : diffuser_) for (auto& l : c) l.reset();
     for (auto& s : state_) s = 0.0f;
     echoState_[0] = echoState_[1] = 0.0f;
+    tapState_[0] = tapState_[1] = 0.0f;
     gate_ = 0.0f;
     gateAge_ = 1u << 30;  // closed until something is played
 }
@@ -138,12 +139,18 @@ void ReverbUnit::process(const float* inL, const float* inR, float* outL, float*
         float wetL = 0.0f, wetR = 0.0f;
 
         const auto offset = static_cast<std::size_t>(predelay_);
+        float tapL = 0.0f, tapR = 0.0f;
         for (int t = 0; t < p_.tapCount; ++t) {
             const std::size_t at = offset + static_cast<std::size_t>(p_.tapMs[t] * 0.001f * sr_);
             const float mono = 0.5f * (pre_[0].read(at) + pre_[1].read(at));
-            wetL += mono * p_.tapL[t];
-            wetR += mono * p_.tapR[t];
+            tapL += mono * p_.tapL[t];
+            tapR += mono * p_.tapR[t];
         }
+        // Reflections lose top end off the walls too, not only the late tail.
+        tapState_[0] = tiny(tapL + damp_ * (tapState_[0] - tapL));
+        tapState_[1] = tiny(tapR + damp_ * (tapState_[1] - tapR));
+        wetL += tapState_[0];
+        wetR += tapState_[1];
 
         float feedL = xL, feedR = xR;
         if (hasEcho) {
@@ -161,8 +168,8 @@ void ReverbUnit::process(const float* inL, const float* inR, float* outL, float*
                 echo_[0].push(xL + p_.echoFeedback * echoState_[0]);
                 echo_[1].push(xR + p_.echoFeedback * echoState_[1]);
             }
-            wetL += p_.echoLevel * eL;
-            wetR += p_.echoLevel * eR;
+            wetL += p_.echoLevel * echoState_[0];
+            wetR += p_.echoLevel * echoState_[1];
             feedL += p_.echoToLate * eL;
             feedR += p_.echoToLate * eR;
         }
@@ -413,6 +420,11 @@ constexpr AlgorithmA kA[kFxAlgorithmCountA] = {
     dverb(1.6f, 1.2f, 7.0f, 500, 500, false), // DelayVerb 9
 };
 
+// How much of a plain reverb's table "early" level is used. At full level the six taps, not the
+// tail, were most of a room.
+constexpr float kRoomEarly = 0.35f;
+constexpr float kRoomLate = 1.3f;  // +2.3 dB on the tail, giving back part of what the taps lost
+
 ReverbParams reverbParams(const EffectsSettings& s, const EffectsAdjust& adj) noexcept
 {
     const AlgorithmA& a = kA[std::clamp(s.algorithmA, 1, kFxAlgorithmCountA) - 1];
@@ -442,9 +454,9 @@ ReverbParams reverbParams(const EffectsSettings& s, const EffectsAdjust& adj) no
 
     switch (a.kind) {
         case KindA::Reverb:
-            p.lateLevel = 1.0f;
+            p.lateLevel = kRoomLate;
             p.diffusion = 0.62f;
-            addEarly(a.early);
+            addEarly(kRoomEarly * a.early);
             if (a.pan) {  // the Pan versions throw a second, later reflection to each side
                 addTap(70.0f * a.size, 0.25f, -1.0f);
                 addTap(140.0f * a.size, 0.2f, 1.0f);

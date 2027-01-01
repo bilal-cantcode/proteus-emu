@@ -115,7 +115,7 @@ private:
     std::size_t length_[kLines]{}, diffuserLength_[2][kDiffusers]{};
     float gain_[kLines]{}, gainTarget_[kLines]{}, state_[kLines]{};
     float scale_{0}, damp_{0}, predelay_{1}, predelayTarget_{1}, echoL_{1}, echoR_{1};
-    float echoState_[2]{}, outputScale_{0}, gate_{0};
+    float echoState_[2]{}, tapState_[2]{}, outputScale_{0}, gate_{0};
     std::size_t gateAge_{0}, window_{0};
 };
 
@@ -155,10 +155,12 @@ public:
     static constexpr float kFadeSeconds = 0.01f;
 
     void prepare(double sampleRate, int maxBlock);
-    /// Drops every tail at once. For panic and transport reset, not for preset changes.
+    /// A HARD CUT: drops every tail in one sample, which clicks if anything is sounding. For a
+    /// host reset (transport, sample rate, offline render) only; never for a preset change.
     void reset() noexcept;
 
-    /// A changed algorithm fades out, clears and fades in; other changes are smoothed.
+    /// A changed algorithm fades out, clears and fades in; other changes are smoothed. Settings
+    /// equal to the current ones return at once, so it may be called on every block.
     void setSettings(const EffectsSettings& s) noexcept;
     void setAdjust(const EffectsAdjust& a) noexcept;
     void setTempo(double bpm) noexcept;
