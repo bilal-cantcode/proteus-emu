@@ -1510,65 +1510,46 @@ Status: the `preset-filter` check still fails by design. The blocker is three co
 DSP (`refHz`, `freqSpanOct`, `freqCenter01`), not the code->model mapping, and not anything in
 Proteus VX. Script kept at scratchpad `q2/dist.py`; `proteus-codemap --dist` covers one ROM.
 
-## O.12 — The filter is switched on. 96% of layers now carry their own.
+## O.12 RETRACTED. The "hardware renders" were ours, and the change did not work in the plugin.
 
-Three days of this log are investigation. This entry is the change, and the first thing to record
-is that **the answer was already written down**: `FilterTypeCode.cpp`'s own comment stated the
-group structure, the five confirmed absence predictions, the 26x regression and its cause. O.7
-through O.11 rediscovered it from outside. Read the file before measuring the world.
+Commit 59cf28e claimed the filter was on, justified by two "XL-1 hardware renders". Both halves were
+wrong:
 
-### What landed
+* **There is no hardware audio in this project.** `reference/audio/ours/XL1-*.wav` were written by
+  our own `render_arp` on 2026-12-30; XL1 is the ROM's name. Every conclusion drawn from their
+  spectral centroids is void, including the `freqCenter01` fit and the open-filter guard.
+* **The plugin never used the presets' filters.** `latchParameters` pushes Freq and Q every block, and
+  each push set the "player has taken over" flag, so it was always set. Every layer got one filter at
+  layer 1's cutoff, usually 0. The unit tests passed because they drive the engine directly.
+* The code table was also wrong in most rows, and the "macros move 5.2-5.3%" figure was run-to-run
+  drift: the macro offsets were only wired to voices that had been stolen.
 
-1. **The code->model table**, sixteen rows (`FilterTypeCode.cpp`). A row exists only where the
-   group structure pins the class AND the model has designed frames. With bypass that is 100,377
-   of 104,329 layers, **96.2%**. `preset-filter` went from FAIL at 50% unfiltered to PASS at 4%.
-2. **The open-filter guard** (`Voice::start`). A layer storing Freq 0 with nothing active patched
-   into Filter Frequency gets an OPEN filter, not a shut one.
-3. **`hasFilterEnvelope`** (`LayerProgram.cpp`). An E5En record with no time in any of its six
-   segments was never written; pinned at full scale it dragged every NEGATIVE cord into Filter
-   Frequency down with it. `syn:Super Saw` patches FilEnvPlus at -0.860 against exactly such a
-   record. Now inert, as the volume envelope's equivalent guard has always been.
-4. **`playerFilterOverride_`** (`Voice.h`). Resolving the codes silently took the filter knobs
-   away: every note-on re-latched the preset's values over whatever the player had just dialled
-   in. The preset owns the filter on load; the player owns it after. `publishPreset` resets it.
-5. **Three macro pages** (`PerformanceStrip`): Macros, Amp Env, Filter Env, tabs in the heading
-   row so the knobs keep the 56 px of cell that `ParamKnob` needs to draw its caption.
+## O.13 The codes are published. Presets now play with all of their own settings.
 
-### The measurements, and the one that says stop
+**Source: E-MU, "Proteus Family MIDI SysEx Specification"** (archive.org item
+`synthmanual-e-mu-proteus-family-sysex-spec`), cross-checked against the EOS 4.0 SysEx specification.
+It prints every filter code, every patch-cord source and destination, and the function that turns
+Freq 0..255 into Hz. That replaces the statistical work in O.7 to O.11, ADR 0003 part 1 and docs/13.
 
-`reference/audio/ours` holds XL-1 hardware renders of two presets. Measured centroids:
+Why "Freq 0" presets are not silent: source 20 is MIDI A, and tens of thousands of layers patch it to
+the cutoff at +100. Knob A is the preset's "Tone"/"Filter" knob, commonly stored at 127. We dropped
+that cord and never applied the stored knob positions.
 
-| | hardware | ours, unfiltered |
-|---|---|---|
-| p004 `arp:X-light` | 5,993 Hz | 4,470 Hz |
-| `syn:Super Saw` | 4,265 Hz | 3,051 Hz |
+What changed: all 50 filter codes; the published cutoff curves; the full cord table (it had Pitch
+Wheel, Mod Wheel and Pressure in the wrong order and the knobs off by two); the 16 stored knob
+positions; cords into envelope rates, pitch, LFO rates; lag and arithmetic processors; mod wheel,
+pitch bend (with the layer's own range) and pressure; velocity windows; layers that start at -96 dB
+and are raised by a cord. The player's filter and envelope controls are now DIFFERENCES from the
+preset, so loading one is not an edit. Macros reach every voice.
 
-**We were already darker than the hardware with no filter in the circuit at all.** That is what
-makes the open-filter guard evidence rather than preference: a shut filter on these layers is not
-an approximation of the machine, it is the wrong direction.
+**Known / assumed.** KNOWN, from the specification: codes, names, orders, cutoff curves, swept-EQ gain
+table. ASSUMED: the shapes of the 34 filters that had no frames (right class and pole count, our
+design); cord depth into cutoff being the full range; lag times; the sign of envelope-rate cords.
 
-Fitting `freqCenter01` against those two renders wants 0.0 (Super Saw 1,919 Hz vs 131 Hz at 0.5;
-the `[freqfit]` test prints the sweep). **It was tried and reverted.** At centre 0 the axis spans
-refHz..refHz*2^10, so the filter cannot be asked for any cutoff below 1 kHz, `freq01ForHz` has no
-answer for 300 Hz, and three DSP tests fail on exactly that. A synth filter that cannot go below
-1 kHz is broken in a way no preset mapping makes up for. So the fit is evidence that something in
-the Freq path is an octave or two out; it is NOT evidence that this is the constant to move.
-`refHz`, `freqSpanOct` and `freqCenter01` have never been measured as a set and cannot be fitted
-one at a time. That needs a cutoff sweep rendered at known Freq values.
+**Not applied yet:** preset-level cords (the two effects sends), the effects themselves, glide,
+chorus, sample-loop and retrigger destinations, sustain pedal, tempo-clock sources, flip-flops, the
+function generators, real-time crossfade windows, LFO variation, the separate pitch-bend-down range.
 
-### Verified
-
-Full preflight green with corpus tests on (323/323, 1 pending). Rig: `preset-filter` PASS 96%,
-`partpresets` PASS with four distinct levels and none silent, `arp-takeover`, `layer-key-window`,
-`parts`, `state`, `panic` all PASS. **`macros` now measures 5.2-5.3% RMS change against 0.5-0.8%
-before** -- macro 1 is the morph axis, and it finally has a filter to move.
-
-### Open
-
-* **Mo'Phatt renders quiet** on `partpresets` (`str:Section` RMS 0.000789). Its layers store Freq
-  0 with no active cord, so the guard opens them and the filter is NOT the cause. Not diagnosed,
-  and NOT caused by this change as far as the data shows -- Xtreme Lead-1 passes on the same check.
-* **3,952 layers (4%) still unfiltered**: codes whose class the structure pins but whose model has
-  no frames -- EQ+, PHA, FLG, REZ. That is model design work (docs/07 Tier B/C), not mapping.
-* **The Freq axis**, above. The largest remaining fidelity gap and the next real measurement.
-* `midi-panic-sequencer` is still PENDING on a message that is now stale.
+**There is still no recording of the real instrument**, so "sounds like a Proteus" is unproven. What
+is measured is that presets make sound, differ from each other and use their own data:
+`PROTEUS_RIG_EVERY=1 proteus_hostrig library`.

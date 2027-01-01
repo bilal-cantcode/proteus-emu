@@ -1,5 +1,8 @@
 #include "proteus/ModMatrix.h"
 
+#include <algorithm>
+#include <cmath>
+
 namespace proteus {
 namespace {
 
@@ -365,6 +368,26 @@ void ModMatrix<Lanes>::updateBlock() noexcept {
             live_[static_cast<std::size_t>(c.dest)][lane] +=
                 src_[static_cast<std::size_t>(c.source)][lane] * effectiveAmount(lane, i);
         }
+
+        // The modulation processors: what was summed into each one's input becomes its output for
+        // the NEXT block, 0.67 ms later, so a chain or even a loop of them stays bounded.
+        const auto in  = [&](ModDest d) { return live_[static_cast<std::size_t>(d)][lane]; };
+        const auto out = [&](ModSource o, float v) {
+            src_[static_cast<std::size_t>(o)][lane] = clampControl(v);
+        };
+        out(ModSource::SummingAmp,        in(ModDest::ProcSum));
+        out(ModSource::ProcSwitch,        in(ModDest::ProcSwitch) > 0.0f ? 1.0f : 0.0f);
+        out(ModSource::ProcAbsoluteValue, std::fabs(in(ModDest::ProcAbsoluteValue)));
+        out(ModSource::ProcDiode,         std::max(0.0f, in(ModDest::ProcDiode)));
+        out(ModSource::ProcQuantizer,     std::floor(in(ModDest::ProcQuantize) * 16.0f) / 16.0f);
+        out(ModSource::ProcGain4x,        4.0f * in(ModDest::ProcGain4x));
+        out(ModSource::Lag0Sum,           in(ModDest::LagIn0));
+        out(ModSource::Lag1Sum,           in(ModDest::LagIn1));
+        // The manual calls Lag 0 the shorter of the two and gives no times. ASSUMED: 50 and 250 ms.
+        const float l0 = src_[static_cast<std::size_t>(ModSource::Lag0)][lane];
+        const float l1 = src_[static_cast<std::size_t>(ModSource::Lag1)][lane];
+        out(ModSource::Lag0, l0 + 0.0133f * (in(ModDest::LagIn0) - l0));
+        out(ModSource::Lag1, l1 + 0.0027f * (in(ModDest::LagIn1) - l1));
     }
     ++blocks_;
 }

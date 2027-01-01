@@ -173,10 +173,8 @@ public:
     void setFilterQ01(float q01) noexcept;         ///< latched at the next note-on
     void setFilterFreq01(float freq01) noexcept;   ///< live, every lane, per block
 
-    /// Hands the filter back to the next preset. Called by `publishPreset`: loading a preset is
-    /// the one event that means "the player has not touched this one yet".
-    void clearPlayerFilterOverride() noexcept { playerFilterOverride_ = false; }
-    [[nodiscard]] bool playerFilterOverride() const noexcept { return playerFilterOverride_; }
+    // The three above are the filter of a voice that has NO layer program. A preset's layers bring
+    // their own; what the player adds to those arrives through `setLaneContext`.
 
     int   filterType() const noexcept { return filterType_; }
     float filterQ01() const noexcept { return filterQ01_; }
@@ -268,10 +266,19 @@ public:
     {
         macroOffsets_[lane] = perDest;
     }
+    /// Same lifetime rule: both outlive the group. `edits` is null for a part the editor's knobs
+    /// do not reach.
+    void setLaneContext(int lane, const PlayerEdits* edits, const PartControllers* controls) noexcept
+    {
+        edits_[lane]    = edits;
+        controls_[lane] = controls;
+    }
 
 private:
     /// Applies one lane's note-on-latched destinations while the voice is being started.
     void applyNoteOnModulation(int lane, const LayerProgram& program) noexcept;
+    /// One envelope as this note plays it: the preset's, moved by its cords and the player.
+    EnvShape shapeFor(int lane, const LayerProgram& program, int slot) const noexcept;
     /// Runs the filter over the chunk pass 1 just produced. Returns with srcL_/srcR_
     /// holding the filtered block for every filtered lane and the untouched block for
     /// every bypassed one.
@@ -343,6 +350,13 @@ private:
     /// costs no patch-cord slot: a preset using all 24 of its cords still answers the knobs.
     /// Null until the engine sets it, and a null pointer simply means no macro contribution.
     const float* macroOffsets_[Lanes]{};
+    const PlayerEdits*     edits_[Lanes]{};
+    const PartControllers* controls_[Lanes]{};
+    std::uint32_t rng_ = 0x9E3779B9u;   ///< note-on random sources and noise; never zero
+    float nextRandom01() noexcept {
+        rng_ ^= rng_ << 13; rng_ ^= rng_ >> 17; rng_ ^= rng_ << 5;
+        return static_cast<float>(rng_ >> 8) * (1.0f / 16777216.0f);
+    }
 
     // The unmodulated values a lane started from. Modulation is an offset from these, recomputed
     // every block, so a cord that returns to zero returns the voice exactly to the preset.
@@ -352,16 +366,6 @@ private:
     float basePan_[Lanes]{};
     float baseLfoIndex_[2][Lanes]{};
     float laneFreq01_[Lanes]{};
-
-    /// True once the PLAYER has touched the filter since the last preset was published.
-    ///
-    /// A loaded preset owns its layers' filter -- that is what makes one preset sound unlike
-    /// another, and it is the whole point of resolving the codes. But the player's own filter
-    /// controls have to win after that, because on the hardware the filter page EDITS THE LOADED
-    /// PRESET rather than sitting behind it. Without this flag, resolving the codes silently took
-    /// the filter knobs away: every note-on re-latched the preset's values over whatever the
-    /// player had just dialled in, so the controls moved and nothing happened.
-    bool  playerFilterOverride_ = false;
 
     int   filterType_   = 0;      ///< what the next note-on latches; 0 == no filter
     float filterQ01_    = 0.0f;   ///< ditto

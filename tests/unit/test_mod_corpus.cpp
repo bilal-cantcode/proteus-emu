@@ -320,17 +320,13 @@ TEST_CASE("the filter type code census is exactly what ADR 0003 recorded", "[mod
     // Bypass is half the corpus on its own.
     REQUIRE(t.filterCodes.at(kFilterBypassCode) == 51648);
 
-    // Sixteen further codes resolve: the ones the group structure pins whose model has designed
-    // frames. Together with bypass they cover 96.2% of every layer in the library, and that
-    // share is the number to watch -- it is what decides whether a preset plays as itself or as
-    // whatever filter the player last touched.
+    // Every layer in the library resolves to a filter, or to the one code that means "off".
     long long resolved = 0;
     for (const auto& [code, count] : t.filterCodes) {
         INFO("code " << static_cast<int>(code));
         if (isKnownFilterTypeCode(code)) resolved += count;
     }
-    REQUIRE(resolved == 100377);
-    REQUIRE(static_cast<double>(resolved) / static_cast<double>(t.layers) > 0.96);
+    REQUIRE(resolved == t.layers);
 }
 
 TEST_CASE("the stuck-note and silent-envelope guards fire exactly where the data needs them",

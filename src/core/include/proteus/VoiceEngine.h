@@ -234,17 +234,28 @@ public:
     /// `ZPlaneFilter.h` has no setQ() so nothing can get this wrong quietly). Calling
     /// the first two mid-note is correct and does nothing audible until the next key.
     ///
-    /// `modelIndex` is 1..50 as docs/07 numbers the types; 0 is no filter, which is a
-    /// real state and the pool's default. WHAT IT IS NOT: it is not the code a preset
-    /// stores. ADR 0003 measured 54 distinct stored codes running to 163, half of them
-    /// the bypass code, and deliberately left the code-to-type mapping open until it
-    /// can be closed against Proteus VX. Nothing here invents one.
+    /// THESE THREE ARE FOR VOICES WITH NO LAYER PROGRAM ONLY. A preset's layers bring their own
+    /// filter and the player's changes to it arrive through `setPlayerEdits`.
+    ///
+    /// `modelIndex` is 1..50 as docs/07 numbers the types; 0 is no filter.
     ///
     /// Freq is routed per block — the filter recomputes coefficients once per
     /// 32-sample control block — so call it once per render block, not per sample.
     void setFilterType(int modelIndex) noexcept;
     void setFilterQ01(float q01) noexcept;
     void setFilterFreq01(float freq01) noexcept;
+
+    /// What the player has changed about the loaded preset, for the part the editor shows. Audio
+    /// thread, once per block. Neutral by default, and then presets play exactly as stored.
+    void setPlayerEdits(const PlayerEdits& edits) noexcept { edits_ = edits; }
+    [[nodiscard]] const PlayerEdits& playerEdits() const noexcept { return edits_; }
+    /// One part's wheels and pressure. Audio thread; a held note follows them.
+    void setPartControllers(int part, const PartControllers& c) noexcept {
+        if (part >= 0 && part < kNumParts) controllers_[part] = c;
+    }
+    [[nodiscard]] PartControllers partControllers(int part) const noexcept {
+        return part >= 0 && part < kNumParts ? controllers_[part] : PartControllers{};
+    }
 
     int   filterType() const noexcept { return filterType_; }
     float filterQ01() const noexcept { return filterQ01_; }
@@ -378,6 +389,16 @@ private:
     void recomputeMacroOffsets() noexcept;
 
     float macroOffsets_[kNumParts][kNumModDests]{};
+    PlayerEdits     edits_{};
+    PartControllers controllers_[kNumParts]{};
+    /// Everything a lane has to be pointed at before its note starts. ONE function, called from
+    /// both places a voice starts: the macros used to be wired in only one of them, the one that
+    /// runs after a voice is stolen, so on an ordinary note the macro knobs did nothing.
+    void attachLane(int voice, int part) noexcept {
+        group(voice).setLaneMacroOffsets(laneOf(voice), macroOffsets_[part]);
+        group(voice).setLaneContext(laneOf(voice), part == 0 ? &edits_ : nullptr,
+                                    &controllers_[part]);
+    }
     float macroValue_[kNumMacros]{};
     /// The part the knobs reach, or -1 for every part. Defaults to part 0, which is the only
     /// part a session without an editor can be playing on its own.

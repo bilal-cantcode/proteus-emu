@@ -1124,6 +1124,13 @@ void checkMacros(Report& report, const Options& opt)
         const auto control = runHeld(-1, 0.0f);
         if (!(control.rms() > 1.0e-6)) continue;   // a silent patch measures nothing
 
+        // THE SAME RUN AGAIN WITH NO KNOB MOVED. A patch with a free-running LFO or a random source
+        // does not repeat itself, and whatever it drifts by is not a macro working. Without this
+        // the check once reported all six knobs moving "5.3%" on a build where none was wired.
+        const auto again = runHeld(-1, 0.0f);
+        const double drift = std::max(std::abs(again.rms() - control.rms()) / control.rms(),
+                                      std::abs(again.balance() - control.balance()));
+
         for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) {
             if (best[m] >= kMoved) continue;        // already proved on an earlier patch
             for (float end : { 0.0f, 1.0f }) {
@@ -1135,7 +1142,7 @@ void checkMacros(Report& report, const Options& opt)
                 }
                 const double dRms = std::abs(r.rms() - control.rms()) / control.rms();
                 const double dBal = std::abs(r.balance() - control.balance());
-                const double moved = dRms > dBal ? dRms : dBal;
+                const double moved = std::max(0.0, std::max(dRms, dBal) - 3.0 * drift);
                 if (moved > best[m]) { best[m] = moved; bestPreset[m] = i; }
             }
         }
@@ -4541,6 +4548,141 @@ void checkPresetFilter(Report& report, const Options& opt)
     }
 
     report.pass("preset-filter", "every layer's stored filter code resolves. " + detail);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Does every preset in the library make a sound, and its own sound, THROUGH THE PLUGIN?
+// ---------------------------------------------------------------------------------------------
+void checkLibrary(Report& report, const Options& opt)
+{
+    if (!opt.realBank) { report.pending("library-presets", "needs PROTEUS_RIG_BANK"); return; }
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("library-presets", "no audible bank: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+    const int presets = static_cast<int>(proc.getPresetTree().presetCount());
+    // PROTEUS_RIG_EVERY=1 plays every preset of the ROM; the default samples about 64.
+    const int every = juce::SystemStats::getEnvironmentVariable("PROTEUS_RIG_EVERY", "0").getIntValue();
+    const int step = every > 0 ? every : std::max(1, presets / 64);
+
+    int played = 0, editsSeen = 0, nonFinite = 0, loud = 0;
+    std::vector<std::string> silent;
+    std::vector<double> levels;
+    for (int i = 0; i < presets; i += step) {
+        if (!proc.setPartPreset(0, i)) continue;
+        proc.setArpEnabled(false);          // measure the patch, not its pattern
+        ++played;
+        double best = 0.0, peak = 0.0;
+        // A kit or a split answers only some keys, so a preset is silent only if all of them are.
+        for (int key : { 60, 36, 48, 72, 42, 84 }) {
+            rig.noteOn(key, 110);
+            const auto r = rig.renderBlocks(60);      // 0.32 s
+            rig.noteOff(key);
+            rig.cc(120, 0);
+            rig.renderBlocks(1);
+            nonFinite += r.nonFinite;
+            best = std::max(best, r.rms());
+            peak = std::max(peak, static_cast<double>(r.peak));
+            if (best > 0.003) break;
+        }
+        // A pad can take seconds to fade in. Hold one long chord before calling anything silent.
+        if (best < 2.0e-4) {
+            for (int key : { 36, 48, 60, 72, 84 }) rig.noteOn(key, 110);
+            best = rig.renderBlocks(940).rms();       // 5 s
+            rig.cc(120, 0);
+            rig.renderBlocks(1);
+        }
+        const auto& e = proc.playerEditsForTest();
+        if (e.filterType != -1 || e.filterFreq01 != 0.0f || e.filterQ01 != 0.0f) ++editsSeen;
+        if (peak > 2.0) ++loud;
+        levels.push_back(best);
+        if (best < 2.0e-4) silent.push_back(std::to_string(i) + " " + proc.partPresetNameForTest(0));
+    }
+    std::sort(levels.begin(), levels.end());
+    int same = 0;
+    for (std::size_t i = 1; i < levels.size(); ++i)
+        if (levels[i] > 0.0 && std::abs(levels[i] - levels[i - 1]) / levels[i] < 1.0e-6) ++same;
+
+    std::string list;
+    for (const auto& x : silent) list += (list.empty() ? "" : ",") + x;
+    const std::string detail = std::to_string(played) + " presets played through the plugin; "
+        + std::to_string(silent.size()) + " silent" + (list.empty() ? "" : " [" + list + "]") + "; "
+        + std::to_string(same) + " at exactly another's level; "
+        + std::to_string(loud) + " peaking over 2.0; median RMS "
+        + (levels.empty() ? std::string("-") : std::to_string(levels[levels.size() / 2]))
+        + "; " + std::to_string(editsSeen) + " where just LOADING the preset was taken for the player "
+          "turning a knob; " + std::to_string(nonFinite) + " bad samples";
+    if (nonFinite > 0 || editsSeen > 0 || silent.size() * 50 > static_cast<std::size_t>(played))
+        report.fail("library-presets", detail);
+    else
+        report.pass("library-presets", detail);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Do the on-screen filter and envelope knobs change a real preset, and let go of the next one?
+// ---------------------------------------------------------------------------------------------
+void checkPresetEdits(Report& report, const Options& opt)
+{
+    if (!opt.realBank) { report.pending("preset-edits", "needs PROTEUS_RIG_BANK"); return; }
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("preset-edits", "no audible bank: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+    const int presets = static_cast<int>(proc.getPresetTree().presetCount());
+
+    // Attack is measured over the start of the note and release after the key comes up; the rest
+    // over the whole note.
+    struct Knob { const char* id; float to; int from; int blocks; bool afterKeyUp; };
+    static const Knob kKnobs[] = {
+        { "filter_freq",     0.15f, 0, 60, false }, { "filter_type",     0.18f, 0, 60, false },
+        { "volenv_attack",   0.55f, 0, 20, false }, { "volenv_decay",    0.0f,  0, 90, false },
+        { "volenv_sustain",  0.0f,  0, 90, false }, { "volenv_release",  0.6f,  0, 60, true },
+        { "filtenv_amount",  0.0f,  0, 60, false }, { "filtenv_attack",  0.5f,  0, 60, false },
+        { "filtenv_sustain", 0.0f,  0, 90, false },
+    };
+    const auto play = [&](int preset, const Knob* k) {
+        proc.setPartPreset(0, preset);
+        proc.setArpEnabled(false);
+        rig.cc(120, 0);
+        rig.renderBlocks(4);
+        if (k != nullptr) rig.setParam("part1_l1_" + juce::String(k->id), k->to);
+        rig.noteOn(60, 100);
+        auto r = rig.renderBlocks(k != nullptr && k->afterKeyUp ? 40 : (k != nullptr ? k->blocks : 60));
+        rig.noteOff(60);
+        if (k != nullptr && k->afterKeyUp) r = rig.renderBlocks(k->blocks);
+        return r.rms();
+    };
+    std::string detail, dead;
+    for (const Knob& k : kKnobs) {
+        double best = 0.0;
+        for (int i = 0; i < std::min(presets, 120) && best < 0.1; i += 3) {
+            Knob still = k;      // same windows, knob left where the preset puts it
+            proc.setPartPreset(0, i);
+            still.to = rig.getParam("part1_l1_" + juce::String(k.id));
+            const double a = play(i, &still), b = play(i, &still), c = play(i, &k);
+            if (a < 1.0e-4) continue;
+            best = std::max(best, std::abs(c - a) / a - 3.0 * std::abs(b - a) / a);
+        }
+        detail += std::string(k.id) + " " + juce::String(100.0 * best, 0).toStdString() + "%; ";
+        if (best < 0.02) dead += std::string(k.id) + " ";
+    }
+    // And the edit must not follow the player into the next preset.
+    proc.setPartPreset(0, 0);
+    rig.setParam("part1_l1_filter_freq", 0.1f);
+    rig.renderBlocks(2);
+    const bool seen = proc.playerEditsForTest().filterFreq01 != 0.0f;
+    proc.setPartPreset(0, 1);
+    rig.renderBlocks(2);
+    const bool gone = proc.playerEditsForTest().filterFreq01 == 0.0f;
+    detail += seen && gone ? "an edit ends with the preset it was made to" : "AN EDIT LEAKED INTO THE NEXT PRESET";
+    if (!dead.empty() || !seen || !gone) report.fail("preset-edits", "dead: [" + dead + "] " + detail);
+    else report.pass("preset-edits", detail);
 }
 
 }  // namespace proteus::rig

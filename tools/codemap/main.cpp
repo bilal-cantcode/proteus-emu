@@ -93,10 +93,13 @@ int main(int argc, char** argv) {
                 bool anyFilt = false;
                 for (std::size_t c = 0; c < lp->cords.count; ++c) {
                     const auto& cd = lp->cords.cord[c];
+                    if (cd.dest == proteus::ModDest::AmpVolume && cd.isActive())
+                        std::printf("           -> AmpVolume from %s amount %+.2f\n",
+                                    proteus::modSourceName(cd.source), static_cast<double>(cd.amount01));
                     if (cd.dest != proteus::ModDest::FilterFreq) continue;
                     anyFilt = true;
-                    std::printf("           -> FilterFreq from source %d amount %+.3f\n",
-                                static_cast<int>(cd.source), static_cast<double>(cd.amount01));
+                    std::printf("           -> FilterFreq from %s amount %+.3f\n",
+                                proteus::modSourceName(cd.source), static_cast<double>(cd.amount01));
                 }
                 if (!anyFilt) std::printf("           -> NOTHING reaches FilterFreq\n");
                 // The filter envelope's own shape. A cord from FilEnvPlus is worth nothing

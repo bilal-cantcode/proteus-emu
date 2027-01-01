@@ -512,6 +512,7 @@ bool Bank::parsePreset(const ByteView& view, const Chunk& chunk, const TocEntry&
             for (std::size_t i = 0; i < n; ++i) {
                 LayerProgram& prog = layerPrograms_[first + i];
                 compileLayerProgram(params.layers[i], prog);
+                applyInitialControllers(params.initialController, prog);
                 unresolvedCords_ += prog.cords.unresolved;
                 for (std::size_t c = 0; c < prog.cords.count; ++c)
                     if (prog.cords.cord[c].source != ModSource::Off) ++routedCords_;

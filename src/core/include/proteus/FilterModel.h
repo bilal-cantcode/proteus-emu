@@ -97,6 +97,9 @@ struct FilterModel {
     // here, so every model sits inside +/-3 dB of the others on pink noise.
     float makeupGainDb = 0.0f;
 
+    /// The swept EQs only: the Q parameter is the band's gain, -24 to +23.6 dB, and not a Q.
+    bool qIsGain = false;
+
     Provenance provenance = Provenance::Unimplemented;
     float      fitErrorDb = -1.0f;   // negative == not measured against hardware
 

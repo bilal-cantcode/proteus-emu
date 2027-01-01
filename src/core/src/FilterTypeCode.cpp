@@ -29,63 +29,73 @@ static_assert(sizeof(kCensus) / sizeof(kCensus[0]) == kFilterTypeCensusCodes,
 
 /// Names and model indices, indexed by stored code.
 ///
-/// THE GROUP STRUCTURE IS MEASURED. THE ROWS BELOW ARE ONLY THE ONES IT PINS.
-///
-/// The stored byte decomposes as `(class << 3) | index`, and unlike ADR 0003 §1's split this one
-/// predicts which codes are ABSENT. Five predictions, all confirmed over all 104,329 layers:
-/// no codes 3..7 (LPF has exactly three non-12-pole members), no code 10 (HPF has two; docs/07
-/// lists no 6-pole HPF), no codes 19..23 (BPF has three), no codes 35..39 (EQ+ has three), and
-/// NO CLASS AT ALL in 40..47, because EQ- has ZERO non-12-pole members so the whole group should
-/// be missing rather than short. Separately, codes 131..163 are exactly 33 contiguous codes and
-/// docs/07 independently counts exactly 33 twelve-pole filters, so that block maps to them in
-/// docs/07 order.
-///
-/// A ROW EXISTS HERE ONLY WHERE BOTH HALVES HOLD: the group structure pins the class, AND the
-/// model it lands on has designed frames. Sixteen codes clear both. They carry 48,729 layers,
-/// which with bypass's 51,648 is 96.2% of the corpus. The other 53 codes stay out: a code whose
-/// class is pinned but whose model is still `Unimplemented` would select a filter with no frames,
-/// and a code in an unpinned group would be a guess. Both are worse than playing unfiltered.
-///
-/// WHY THIS IS SAFE TO SWITCH ON NOW, HAVING BEEN REVERTED ONCE. The revert happened because
-/// routing these codes made one factory preset 26x quieter: the median stored `frequency01` for
-/// code 0 is 0.000 and a live filter at 0 is shut. That is not a mapping error and it is not a
-/// Freq-axis error either -- `reference/manuals/xl7.txt:19094` says plainly that winding Freq
-/// down means "the sound completely disappears". Freq 0 IS shut on the hardware. Those layers
-/// sound because the FILTER ENVELOPE opens them: per the manual at 13684 the filter envelope
-/// "must be patched to the Filter Frequency using a PatchCord", and that cord is preset data.
-/// `Voice::start` installs the preset's cords (`mod_.noteOn(lane, program.cords)`) and
-/// `updateModulation` adds `modv(l, ModDest::FilterFreq)` to the lane's base Freq. That path was
-/// not carrying the preset's own Freq when the 26x measurement was taken, because this table was
-/// empty and so the `type.known` latch below never fired. The two land together or not at all.
+/// TRANSCRIBED FROM E-MU'S OWN TABLE: "Proteus Family MIDI SysEx Specification", section
+/// "Filter Types", parameter LAYER_FILT_TYPE (id 1537). All fifty filters are listed there with
+/// their numbers, so nothing below is inferred. An earlier version of this table was derived from
+/// the shape of the code groups and was wrong in most rows, including codes 0 and 1.
 struct CodeRow {
     std::uint8_t code;
-    std::uint8_t model;   // 1..50 as docs/07 numbers them; every one here has designed frames
-    const char*  name;    // the hardware's own name, never a guess
+    std::uint8_t model;   // 1..50 as docs/07 numbers them
+    const char*  name;    // the hardware's own name
 };
 
 constexpr CodeRow kRows[] = {
-    // class 0 -- LPF, non-12-pole. Group size 3, codes 3..7 absent as predicted.
-    {   0,  1, "Smooth"      },  // 2-pole LPF   23,160 layers
-    {   1,  2, "Classic"     },  // 4-pole LPF   18,658
-    {   2,  3, "Steeper"     },  // 6-pole LPF    1,122
-    // class 1 -- HPF, non-12-pole. Group size 2, code 10 absent as predicted.
-    {   8,  9, "Shallow"     },  // 2-pole HPF      694
-    {   9, 10, "Deeper"      },  // 4-pole HPF      717
-    // class 2 -- BPF, non-12-pole. Group size 3, codes 19..23 absent as predicted.
-    {  16, 11, "Band-pass1"  },  // 2-pole BPF      298
-    {  17, 12, "Band-pass2"  },  // 4-pole BPF      423
-    {  18, 13, "ContraBand"  },  // 6-pole BPF    1,371
-    // class 8 -- VOW, non-12-pole. Two members in docs/07; the group's third code (66) is left
-    // out because it would have to be 27 MultiQVox, which has no frames.
-    {  64, 25, "AahAyEeh"    },  // 6-pole VOW      333
-    {  65, 26, "Ooh-To-Aah"  },  // 6-pole VOW      469
-    // 131..163 -- the 33 twelve-pole filters in docs/07 order. Only those with frames appear.
-    { 131,  4, "MegaSweepz"  },  // 12-pole LPF     410
-    { 132,  5, "EarlyRizer"  },  // 12-pole LPF     209
-    { 133,  6, "Millennium"  },  // 12-pole LPF     527
-    { 134,  7, "KlubKlassik" },  // 12-pole LPF     242
-    { 135,  8, "BassBox-303" },  // 12-pole LPF      89
-    { 145, 28, "Ooh-To-Eee"  },  // 12-pole VOW       7   (15th of the 33)
+    {   0,  2, "Classic" },
+    {   1,  1, "Smooth" },
+    {   2,  3, "Steeper" },
+    {   8,  9, "Shallow" },
+    {   9, 10, "Deeper" },
+    {  16, 11, "Band-pass1" },
+    {  17, 12, "Band-pass2" },
+    {  18, 13, "ContraBand" },
+    {  32, 14, "Swept1oct" },
+    {  33, 15, "Swept2>1oct" },
+    {  34, 16, "Swept3>1oct" },
+    {  64, 33, "PhazeShift1" },
+    {  65, 34, "PhazeShift2" },
+    {  66, 49, "BlissBatz" },
+    {  72, 37, "FlangerLite" },
+    {  80, 25, "Aah-Ay-Eeh" },
+    {  81, 26, "Ooh-To-Aah" },
+    { 131, 18, "AceOfBass" },
+    { 132,  4, "MegaSweepz" },
+    { 133,  5, "EarlyRizer" },
+    { 134,  6, "Millennium" },
+    { 135, 40, "MeatyGizmo" },
+    { 136,  7, "KlubKlassik" },
+    { 137,  8, "BassBox-303" },
+    { 138, 48, "FuzziFace" },
+    { 139, 41, "DeadRinger" },
+    { 140, 19, "TB-OrNot-TB" },
+    { 141, 28, "Ooh-To-Eee" },
+    { 142, 20, "BolandBass" },
+    { 143, 27, "MultiQVox" },
+    { 144, 29, "TalkingHedz" },
+    { 145, 42, "ZoomPeaks" },
+    { 146, 17, "DJAlkaline" },
+    { 147, 21, "BassTracer" },
+    { 148, 22, "RogueHertz" },
+    { 149, 23, "RazorBlades" },
+    { 150, 24, "RadioCraze" },
+    { 151, 30, "Eeh-To-Aah" },
+    { 152, 31, "UbuOrator" },
+    { 153, 32, "DeepBouche" },
+    { 154, 35, "FreakShifta" },
+    { 155, 36, "CruzPusher" },
+    { 156, 38, "AngelzHairz" },
+    { 157, 39, "DreamWeava" },
+    { 158, 43, "AcidRavage" },
+    { 159, 44, "BassOMatic" },
+    { 160, 45, "LucifersQ" },
+    { 161, 46, "ToothComb" },
+    { 162, 47, "EarBender" },
+    { 163, 50, "KlangKling" },
+    // NOT IN THE PROTEUS TABLE. Twelve layers of the corpus use 96, 97 and 104, which the Emulator
+    // (EOS) has as its programmable dual-EQ and peak/shelf morphs and the Proteus does not have.
+    // Played with the nearest filter we have rather than with none.
+    {  96, 15, "Dual EQ (approx)" },
+    {  97, 17, "EQ+Lowpass (approx)" },
+    { 104, 14, "Peak/Shelf (approx)" },
 };
 
 /// 256 slots, built from `kRows` at compile time, so resolving one code stays a single indexed

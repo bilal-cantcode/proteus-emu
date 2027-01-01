@@ -76,8 +76,8 @@ using namespace proteus;
 constexpr double kPiD = 3.14159265358979323846;
 
 // Every type with hand-designed frames in this pass.
-const int kImplemented[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 25, 26, 28 };
-constexpr int kNumImplemented = static_cast<int>(sizeof(kImplemented) / sizeof(int));
+const int kImplemented[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50 };
+constexpr int kNumImplemented = kNumFilterTypes;
 
 struct Lcg {
     std::uint32_t s = 0x13572468u;
@@ -284,7 +284,11 @@ TEST_CASE("conventional types hit the textbook figures", "[zplane][response]") {
     for (const double fs : { 192000.0, 48000.0 }) {
         std::printf("  --- fs = %.0f Hz ---\n", fs);
         for (const Case& c : cases) {
-            const auto h = impulseResponse(c.id, 0.0f, 0.5f, fs, 32768,
+            // 1 kHz on THIS model's own axis: the classes have different published curves.
+            const FilterModel& cm = filterModel(c.id);
+            const float at1k = static_cast<float>(
+                cm.freqCenter01 + std::log2(1000.0 / cm.refHz) / cm.freqSpanOct);
+            const auto h = impulseResponse(c.id, 0.0f, at1k, fs, 32768,
                                            MorphInterp::HardwareCoeffCode);
             if (c.kind == 'L') {
                 const double ref = magAt(h, 20.0, fs);
@@ -1107,7 +1111,7 @@ TEST_CASE("Q latches at note-on and only one coefficient axis moves",
 }
 
 // ===========================================================================
-TEST_CASE("the 34 undesigned types pass through cleanly", "[zplane][data]") {
+TEST_CASE("all fifty types have frames, and any without would pass through cleanly", "[zplane][data]") {
     const double fs = 48000.0;
     int implemented = 0, unimplemented = 0;
     for (int i = 1; i <= kNumFilterTypes; ++i)

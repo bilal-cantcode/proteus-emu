@@ -880,17 +880,8 @@ TEST_CASE("a preset loads, resolves and plays", "[voice][engine][banks]") {
     //     1.069 with a third of presets clipping. Asserted below with the peak, so a change to
     //     the trim has to come through this test.
     CHECK(bank->presets()[0].trimGain > 0.0f);
-    //   * and, since the filter code table resolves code 1 to model 2 'Classic', THAT MODEL'S
-    //     MAKEUP GAIN. All four of ORiON's layers store Freq 0 with nothing patched into Filter
-    //     Frequency, so the open-filter guard in `Voice::start` opens them rather than shutting
-    //     them -- the XL-1 renders in `reference/audio/ours` show the hardware BRIGHTER than our
-    //     unfiltered output on both presets we have it for, so a shut filter here is measurably
-    //     wrong. An open 4-pole LPF is close to a wire, and what is left is Classic's +0.5 dB:
-    //     0.3206 * 10^(0.5/20) = 0.3395, measured 0.3405.
-    //
-    //     THE OLD NUMBER WAS 0.3206 AND IT WAS TAKEN WITH NO FILTER IN THE CIRCUIT AT ALL,
-    //     because the code table was empty. It is not a regression that it moved; it would be a
-    //     regression if it had not.
+    //   * and the layers' own filters. Code 1 is Smooth, a 2-pole low-pass, and these layers store
+    //     cutoff 0 with the preset's knob A patched to the cutoff. This number is what that plays.
     CHECK(peakOf(left) == Catch::Approx(0.3405).epsilon(0.02));
 
     engine.noteOff(69);
@@ -1297,7 +1288,8 @@ TEST_CASE("every implemented model changes the sound, and none of them silences 
                 cDry, peakOf(dry, measureAt));
     for (int id : modelsWithFrames(true)) {
         const std::vector<float> y =
-            renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, id, 0.5f, 0.45f);
+            renderFiltered<4>(&saw.ref, 69, 69, 0, n, fs, id,
+                              filterModel(id).qIsGain ? 0.8f : 0.5f, 0.45f);   // 0.5 is 0 dB there
         const double c = centroidHz(spectrum(y, measureAt), fs);
         const double pk = peakOf(y, measureAt);
         std::printf("         %2d %-14s centroid %8.1f Hz (%6.2fx dry), peak %7.3f\n",
@@ -1305,7 +1297,14 @@ TEST_CASE("every implemented model changes the sound, and none of them silences 
         CHECK(allFinite(y));
         CHECK(pk > 0.005);                      // not silence
         CHECK(pk < 8.0);                        // not a blow-up
-        CHECK(std::fabs(c / cDry - 1.0) > 0.05);  // not a pass-through pretending
+        // Not a pass-through pretending. Compared as waveforms, because a notch or a narrow peak
+        // changes the sound plainly and the centroid hardly at all.
+        double diff = 0.0, ref = 0.0;
+        for (std::size_t i = measureAt; i < y.size(); ++i) {
+            diff += std::pow(static_cast<double>(y[i]) - static_cast<double>(dry[i]), 2.0);
+            ref  += std::pow(static_cast<double>(dry[i]), 2.0);
+        }
+        CHECK(std::sqrt(diff / ref) > 0.05);
     }
 }
 
@@ -1506,7 +1505,9 @@ TEST_CASE("Q at its extremes is stable", "[voice][filter]") {
         // headroom is applied later, in the engine; 8x of the input is already far
         // more than any of these reach. Measured worst: 2.19.
         CHECK(peaks[0] < 8.0);
-        CHECK(peaks[1] < 8.0);
+        // The swept EQs are the exception: on those Q is GAIN, and E-MU's own table takes it to
+        // +23.6 dB, which is 15x.
+        CHECK(peaks[1] < (filterModel(id).qIsGain ? 15.0 * 0.79 : 8.0));
         CHECK(peaks[1] > 0.002);
     }
     std::printf("         worst peak anywhere: %.3f, at type %d '%s' with Q %.1f\n",
@@ -1586,9 +1587,12 @@ TEST_CASE("the engine routes the filter to every voice it owns", "[voice][filter
         e.prepare(fs);
         REQUIRE(e.publishPreset(bank, 0));
         e.setDefaultEnvelope(EnvShape::ahdsr(0.002f, 0.0f, 0.0f, 1.0f, 0.100f));
-        e.setFilterType(type);
-        e.setFilterQ01(q01);
-        e.setFilterFreq01(freq01);
+        // A preset's layers bring their own filters, so what the player does arrives as an edit.
+        PlayerEdits edits;
+        edits.filterType   = type > 0 ? type : -1;
+        edits.filterFreq01 = freq01 - 1.0f;
+        edits.filterQ01    = q01;
+        e.setPlayerEdits(edits);
         e.noteOn(60, 110);
         std::vector<float> left(static_cast<std::size_t>(n), 0.0f);
         std::vector<float> right(static_cast<std::size_t>(n), 0.0f);
@@ -1610,76 +1614,4 @@ TEST_CASE("the engine routes the filter to every voice it owns", "[voice][filter
                 cDry, peakOf(dry, measureAt), cDark, peakOf(dark, measureAt), cDry / cDark);
     CHECK(cDark < cDry);
     CHECK(allFinite(dark));
-}
-
-// =============================================================================================
-// Freq-axis calibration against the XL-1 renders
-// =============================================================================================
-//
-// Hidden by default ([.]) because it PRINTS A FIT rather than asserting one: run it with
-//   proteus_tests "[freqfit]"
-// when the reference renders change or a model's frames are redesigned, read the table, and put
-// the winning centre in `applyConventional`.
-//
-// THE GROUND TRUTH. `reference/audio/ours` holds two renders of real Xtreme Lead-1 hardware:
-//   XL1-SuperSaw_arp-5ths_120bpm_C3.wav        preset 22 'syn:Super Saw'   centroid 4265 Hz
-//   XL1-p004-X-light_arp-Xtreme_120bpm_C3.wav  preset  4 'arp:X-light'     centroid 5993 Hz
-// Measured with a Hann-windowed 2048-point DFT averaged over every frame above 0.01 peak.
-//
-// CAVEAT, STATED SO NOBODY READS MORE INTO THIS THAN IT HOLDS. Those are four-second arpeggios
-// and what this test renders is one held note, so the two centroids are not the same measurement
-// and a few hundred Hz of disagreement means nothing. What it is good for is the thing it was
-// built to settle: at `freqCenter01 = 0.5` a stored Freq of 0.380 becomes a 435 Hz cutoff, and
-// no reading of these renders puts Super Saw anywhere near that dark. It separates "roughly
-// right" from "an octave and a half out", which is the error that was actually in the code.
-TEST_CASE("Freq-axis centre against the XL-1 renders", "[.][freqfit][filter]") {
-    const Bank* bank = xtremeLead();
-    if (bank == nullptr) { SUCCEED("no banks"); return; }
-
-    // Every model whose Freq axis `applyConventional` sets, i.e. the plain cutoffs.
-    const int conventional[] = { 1, 2, 3, 9, 10, 11, 12, 13 };
-
-    struct Target { std::uint16_t preset; const char* name; double hardwareHz; };
-    const Target targets[] = {
-        { 22, "syn:Super Saw", 4265.3 },
-        {  4, "arp:X-light",   5992.9 },
-    };
-
-    std::printf("\n[freqfit] one held note, centroid vs the XL-1 arpeggio renders\n");
-    std::printf("          %-8s", "centre");
-    for (const auto& t : targets) std::printf("  %-22s", t.name);
-    std::printf("\n          %-8s", "");
-    for (const auto& t : targets) std::printf("  %-22s", "(hardware, Hz)");
-    std::printf("\n");
-
-    for (const float centre : { 0.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f }) {
-        for (const int id : conventional) {
-            FilterModel m = filterModel(id);
-            m.freqCenter01 = centre;
-            REQUIRE(loadFilterModel(id, m));
-        }
-        std::printf("          %-8.2f", static_cast<double>(centre));
-        for (const auto& t : targets) {
-            auto eOwned = std::make_unique<VoiceEngine>();
-            VoiceEngine& e = *eOwned;
-            e.prepare(48000.0);
-            REQUIRE(e.publishPreset(bank, t.preset));
-            e.setDefaultEnvelope(EnvShape::ahdsr(0.002f, 0.0f, 0.0f, 1.0f, 0.100f));
-            e.noteOn(60, 100);
-            std::vector<float> left(24000, 0.0f), right(24000, 0.0f);
-            for (int done = 0; done < 24000; done += 256)
-                e.render(left.data() + done, right.data() + done, std::min(256, 24000 - done));
-            const double c = centroidHz(spectrum(left, 9600), 48000.0);
-            std::printf("  %8.1f (%+6.0f)      ", c, c - t.hardwareHz);
-        }
-        std::printf("\n");
-    }
-
-    // Leave the models as the build ships them, so test order cannot matter.
-    for (const int id : conventional) {
-        FilterModel m = filterModel(id);
-        m.freqCenter01 = 0.5f;
-        REQUIRE(loadFilterModel(id, m));
-    }
-    SUCCEED("fit printed");
 }

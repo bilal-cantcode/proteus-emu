@@ -23,6 +23,28 @@
 
 namespace proteus {
 
+/// What the player has changed since the preset was loaded, as DIFFERENCES from the preset.
+///
+/// Differences, because every layer of a preset has its own filter and envelopes and there is one
+/// set of knobs. Adding the knob's movement to each layer keeps the layers' relationships, and with
+/// nothing touched every field is neutral and the preset plays exactly as stored.
+struct PlayerEdits {
+    int   filterType{-1};        ///< 1..50 replaces every layer's filter; -1 leaves them alone
+    float filterFreq01{0.0f};
+    float filterQ01{0.0f};
+    /// [0] volume envelope, [1] filter envelope; attack, hold, decay, sustain, release, each 0..1.
+    float env[2][5]{};
+    float filterEnvAmount{0.0f}; ///< extra filter-envelope-to-cutoff depth, -1..1
+};
+
+/// The performance controls one part is receiving right now.
+struct PartControllers {
+    float pitchWheel{0.0f};      ///< -1..1
+    float modWheel{0.0f};        ///< 0..1
+    float pressure{0.0f};        ///< 0..1
+};
+
+
 struct LayerParams;  // PresetParams.h
 
 /// Envelope slots, in the order `PresetParams` proves they are stored.
@@ -110,6 +132,12 @@ struct LayerProgram {
     /// bank whose cords did not resolve still respond to how hard the player hits the keys.
     bool modulatesAmpVolume{false};
 
+    /// A layer stored at the -96 dB floor that a cord can RAISE. Not a layer that is turned off:
+    /// `pad:Ghost Vox` keeps all four of its layers there and brings them up with the preset's own
+    /// stored knob D. The amounts are in decibels (+78 is about 75 dB), which is the one reading
+    /// under which those presets make a sound at all.
+    bool risesFromSilence{false};
+
     /// False when the layer carries no usable amplitude envelope, in which case the voice uses
     /// the engine's fallback envelope instead of this one.
     ///
@@ -125,23 +153,15 @@ struct LayerProgram {
     /// back is the right answer rather than a guess.
     bool hasVolumeEnvelope{false};
 
-    /// True when this layer's FILTER envelope record was actually written.
-    ///
-    /// THE SAME TEST AS `hasVolumeEnvelope`'S SECOND HALF, AND IT MATTERS MORE HERE. An E5En
-    /// record whose rate bytes were never written reads as levels with no time in any of its six
-    /// segments: a step that reaches its sustain before the first sample and waits there for the
-    /// whole note. On the volume envelope that is silence and is already guarded. On the filter
-    /// envelope it is worse than silence, because the filter envelope is not heard directly --
-    /// it is heard through a PatchCord, and those cords are OFTEN NEGATIVE (the manual says the
-    /// levels can be, xl7.txt:13684). `syn:Super Saw` patches FilEnvPlus to Filter Frequency at
-    /// -0.860 against exactly such a record, so an unwritten envelope pinned at full scale drives
-    /// the cutoff to the bottom and holds it there for every note. The real XL-1 render of that
-    /// preset has a 4,265 Hz spectral centroid, so the hardware plainly does not do this.
-    ///
-    /// A layer without one gets an INERT filter envelope rather than a default-shaped one: zero,
-    /// so a cord from it contributes nothing and the layer plays at its stored Freq. Defaulting
-    /// it to a shape instead would be choosing a modulation curve the preset never asked for.
-    bool hasFilterEnvelope{false};
+    /// The preset's sixteen stored knob positions (MIDI A..P), 0..1. They are part of the sound:
+    /// a layer that stores cutoff 0 with knob A patched to the cutoff at +100 and knob A stored at
+    /// 127 is a layer with an OPEN filter. 255 in the record means "use the current controller
+    /// value" and reads as 0; no preset in the library that stores it uses knob A for its cutoff.
+    float controller01[16]{};
+
+    /// What the stored knob positions alone add to the cutoff. The filter page shows
+    /// `filterFreq01` plus this, because that is the cutoff the player hears.
+    float controllerFreq01{0.0f};
 
     /// False for a default-constructed program. A voice given one of these behaves exactly as a
     /// voice with no program at all, which is what keeps an unparsed bank playable.
@@ -166,6 +186,10 @@ struct LayerProgram {
 /// stage" is the same rule the parser follows.
 void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept;
 
+/// Gives a compiled layer its preset's sixteen stored knob positions. Call after
+/// `compileLayerProgram`: the knobs belong to the preset and the cords that read them to the layer.
+void applyInitialControllers(const std::uint8_t (&stored)[16], LayerProgram& out) noexcept;
+
 /// Which of E-MU's printed rate ladders a stage uses. The Proteus/1 operation manual p.116
 /// prints FOUR, not one, and they differ in both shape and ceiling: at the top of the panel
 /// Hold reaches 6.5 s where Decay reaches 40 s and Release 60 s. Using one ladder for every
@@ -189,5 +213,8 @@ enum class EnvRateLadder : std::uint8_t {
 /// gets the commonest curve rather than a wrong one.
 [[nodiscard]] float envTimeFromRate01(float rate01,
                                       EnvRateLadder ladder = EnvRateLadder::AttackRelease) noexcept;
+
+/// The printed rate table a stage of an envelope uses. `slot` is a `ProgramEnv`, stage 0..5.
+[[nodiscard]] EnvRateLadder ladderForStage(int slot, int stage) noexcept;
 
 }  // namespace proteus

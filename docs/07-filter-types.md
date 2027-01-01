@@ -82,129 +82,21 @@ preset parser lands we compute which types the library actually uses and rank ti
 
 ---
 
-## Why the codes are not switched on yet
+## The stored codes
 
-The stored filter code's structure is very probably solved, and switching it on would still be a
-mistake today. Both halves of that matter, so both are written down.
+Published. E-MU's "Proteus Family MIDI SysEx Specification", section "Filter Types", lists all fifty
+with their numbers; `src/core/src/FilterTypeCode.cpp` transcribes it. The same section gives the
+cutoff curve for each class, which `applyAxis` in `FilterModel.cpp` uses:
 
-### The structure, and the five predictions that hold
-
-The stored byte decomposes as **`(class << 3) | index`**. What makes this usable, where ADR 0003
-§1's top-two-bits split was not, is that it predicts which codes should be **absent** — and every
-prediction holds across all 104,329 layers:
-
-| prediction | because | result |
+| class | range | function |
 |---|---|---|
-| no codes 3–7 | LPF has exactly three non-12-pole members | **confirmed** |
-| no code 10 | HPF has two; this table lists **no 6-pole HPF** | **confirmed** |
-| no codes 19–23 | BPF has exactly three | **confirmed** |
-| no codes 35–39 | EQ+ has exactly three non-12-pole members | **confirmed** |
-| **no class at all in 40–47** | EQ− has **zero** non-12-pole members, so the whole group should be missing rather than short | **confirmed** |
+| LPF | 57 Hz to 20 kHz | `fil_freq(f, 20000, 1002)` |
+| HPF | 69 Hz to 18 kHz | `fil_freq(f, 18000, 1003)` |
+| BPF, swept EQ | 57 or 83 Hz to 10 kHz | `fil_freq(f, 10000, 1006)` |
 
-The last is the load-bearing one: an entire absent group, exactly where this table says there is
-nothing to put in it. Separately, **codes 131–163 are exactly 33 contiguous codes**, and this
-table independently counts exactly **33 twelve-pole filters**.
+On the swept EQs the Q parameter is the band's gain, -24 to +23.6 dB. The specification gives no
+curve for the 12-pole types, so those use their class's.
 
-That reads as: `0,1,2` = Smooth, Classic, Steeper; `8,9` = Shallow, Deeper; `16,17,18` =
-Band-pass1, Band-pass2, ContraBand. Eight codes covering **46,443 layers — 88% of the 52,681
-layers that have a filter at all.**
-
-### And it still must not be switched on
-
-It was switched on, and reverted, because **it made the instrument 26× quieter**. The
-"a preset loads, resolves and plays" case went from peak 0.350 to 0.013 on a factory preset.
-
-The mapping is not what broke. This is:
-
-| | stored `frequency01` |
-|---|---|
-| all 52,681 filtered layers | median **0.000**, mean 0.300, 57.8% below 0.25 |
-| code 0's 23,160 layers | median **0.000**, mean 0.096, **86.9% below 0.25** |
-| code 1's 18,658 layers | median 0.541, mean 0.589, 18.4% below 0.25 |
-
-`docs/05` says FilterFreq is **the Z-plane morph axis**, on which 0 is an ordinary position — but
-`ZPlaneFilter` currently treats 0 as a closed cutoff. Put a real filter on a layer that stores 0
-and it goes nearly silent. Most code-0 layers store 0.
-
-**So the code mapping and the Freq axis are one piece of work, not two.** They are closed by the
-same Proteus VX session, and closing either alone produces something that looks right and sounds
-wrong. That is the failure ADR 0003 set out to avoid, reached from a direction it did not
-anticipate: not "we guessed the wrong filter", but "we guessed the right filter and the axis
-underneath it was not ready".
-
-### What is still genuinely open in the structure
-
-- The class numbers that occur are **0, 1, 2, 4, 8, 9, 10, 12, 13** — not the sequential 0–11
-  that this table's twelve classes would give. There is no class 3.
-- The low region holds **20 codes for 17** non-12-pole filters: exactly one group of three too
-  many, with class 8 the likely culprit (three codes where VOW has two non-12-pole members).
-- Nothing above resolves the 33 twelve-pole codes individually, which is where most of the
-  *types* are even though the eight above cover most of the *layers*.
-
----
-
-## How much of the library the codes actually cover
-
-Measured over all 104,329 layers, from `kCensus` in `FilterTypeCode.cpp`. This is the number
-that should decide how much more work the filter codes deserve, and it had not been written
-down before.
-
-| what | layers | share | running |
-|---|---|---|---|
-| **bypass** (code 127) — no filter at all | 51,648 | 49.5% | 49.5% |
-| **low-pass** (codes 0, 1, 2) | 42,940 | 41.2% | **90.7%** |
-| **band-pass** (codes 16, 17, 18) | 2,092 | 2.0% | 92.7% |
-| **high-pass** (codes 8, 9) | 1,411 | 1.4% | **94.0%** |
-| everything else — 45 distinct codes | 6,238 | 6.0% | 100% |
-| *of which the 33 twelve-pole filters (131–163)* | *2,872* | *2.8%* | |
-
-**Half the library is bypass and almost all the rest is a plain low-pass filter.** Nine codes
-cover 94% of every layer in all seventeen banks, and all nine already have frames: models 1–3,
-9–10 and 11–13 are implemented.
-
-So "the remaining 34 filter types" is **6% of the library**, and 2.8% of it is the twelve-pole
-tail. That item is no longer gated on a measurement and waiting — it is **dropped**. The work
-that matters is the Freq axis plus eight rows of `kKnownNames`, which is a far smaller job than
-the roadmap implied, and nothing downstream of it needs the other 34.
-
-### Why "assign the closest matching filter" cannot be done yet
-
-The obvious way to cover that 6% is to give an unresolved code the nearest implemented member of
-its own class — a different EQ+ rather than no filter at all. The structure looks like it
-supports that, since `(class << 3) | index` predicts which codes are absent and every prediction
-holds. **It does not support it, because the class blocks do not line up with this table.**
-
-```
-class block   codes      present in the corpus   layers
-     0        0 –  7     0, 1, 2                 42,940
-     1        8 – 15     8, 9                     1,411
-     2       16 – 23     16, 17, 18               2,092
-     3       24 – 31     (none)                       0
-     4       32 – 39     32, 33, 34               1,335
-     5       40 – 47     (none)                       0
-     8       64 – 71     64, 65, 66               1,359
-     9       72 – 79     72                         361
-    10       80 – 87     80, 81                     299
-    12       96 –103     96, 97                       6
-    13      104 –111     104                          6
-```
-
-`FilterClass` puts EQ+ at index 3 with three non-twelve-pole members and EQ− at index 4 with
-none. The corpus has **nothing** in block 3 and **three populated codes** in block 4. That is
-backwards, so either the hardware's class order differs from this table's or the class index is
-shifted by one somewhere after BPF — and until that is settled, blocks 8, 9, 10, 12 and 13
-(2,031 layers between them) cannot be named at all.
-
-Substituting "the closest filter" on top of an unresolved class means substituting the wrong
-family: a band-pass where a vowel filter belongs. That is the same failure this document already
-warns about one section above — *a filter that is one row out is heard as "the emulation is off",
-not seen as a bug* — reached from a different direction. The idea is sound and worth keeping for
-the 6%; it needs the class order settled first, which is the same Proteus VX session as the Freq
-axis.
-
-### And all of it sits behind the Freq axis
-
-Whatever filter a code selects, exact or substituted, it goes nearly silent on a layer whose
-stored `frequency01` is low — the median for code 0 is **0.000** and 86.9% of its 23,160 layers
-are under 0.25, because that field is the morph position and not a cutoff. Fixing what Freq means
-comes first and is not optional for any version of this work.
+**What is ours and not E-MU's:** the shapes of the 34 types beyond the 13 conventional ones and the
+three first vowels. They have the right class, pole count and axis and are designed to sound like
+their description, not measured.

@@ -66,7 +66,6 @@ void VoiceGroup<Lanes>::prepare(double sampleRate) noexcept {
     // The filter's own prepare() parks every lane mid-range; push the group's Freq so
     // the two agree before a note is ever started.
     setFilterFreq01(filterFreq01_);
-    playerFilterOverride_ = false;   // prepare() is not the player touching the filter
 }
 
 template <int Lanes>
@@ -95,39 +94,19 @@ void VoiceGroup<Lanes>::reset() noexcept {
 template <int Lanes>
 void VoiceGroup<Lanes>::setFilterType(int modelIndex) noexcept {
     filterType_ = (modelIndex < 0 || modelIndex > kNumFilterTypes) ? 0 : modelIndex;
-    playerFilterOverride_ = true;
 }
 
 template <int Lanes>
 void VoiceGroup<Lanes>::setFilterQ01(float q01) noexcept {
     if (!(q01 > 0.0f)) q01 = 0.0f;              // also catches NaN
     filterQ01_ = q01 > 1.0f ? 1.0f : q01;
-    playerFilterOverride_ = true;
 }
-
-namespace {
-
-/// Does anything in this layer modulate the filter's cutoff?
-///
-/// WHY A VOICE HAS TO ASK. A stored Freq of 0 is the commonest value in the library, and on the
-/// hardware Freq winds down to silence (`reference/manuals/xl7.txt:19094`). A layer that stores 0
-/// therefore only makes a sound if something OPENS the filter, and the only thing that can is a
-/// PatchCord into Filter Frequency (xl7.txt:13684). So "Freq is 0" and "nothing moves Freq" are
-/// one question, not two, and the answer decides whether the preset plays or disappears.
-[[nodiscard]] bool anythingReachesFilterFreq(const LayerCords& cords) noexcept {
-    for (std::size_t i = 0; i < cords.count; ++i)
-        if (cords.cord[i].dest == ModDest::FilterFreq && cords.cord[i].isActive()) return true;
-    return false;
-}
-
-}  // namespace
 
 template <int Lanes>
 void VoiceGroup<Lanes>::setFilterFreq01(float freq01) noexcept {
     if (!(freq01 > 0.0f)) freq01 = 0.0f;        // also catches NaN
     if (freq01 > 1.0f) freq01 = 1.0f;
     filterFreq01_ = freq01;
-    playerFilterOverride_ = true;
     for (int l = 0; l < Lanes; ++l) {
         filtL_.setFreq01(l, freq01);
         filtR_.setFreq01(l, freq01);
@@ -276,86 +255,29 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
         return;
     }
 
-    // THE Q AND THE TYPE THE PRESET ASKS FOR, latched by `start()` below for this note only.
-    // Freq is set here as the lane's baseline and is the one axis modulation may move.
+    // THE LAYER'S OWN FILTER, always. Type and Q latch for this note; Freq is the live axis.
+    // The engine-wide filter below is only for voices with no program, so it is put back after.
     const int   savedType = filterType_;
     const float savedQ    = filterQ01_;
     const float savedFreq = filterFreq01_;
 
-    // ADR 0003 part 1: the stored type code is carried, not reinterpreted.
-    //
-    // THREE CASES, AND THE MIDDLE ONE IS THE INTERESTING ONE.
-    //   * The bypass code is settled (51,648 of 104,329 layers), so the layer plays unfiltered.
-    //   * A code whose model is known selects it. No code is, yet.
-    //   * A code whose model is UNKNOWN leaves the engine's current filter type alone, which is
-    //     whatever the player has selected on the filter page. It does not force bypass. Forcing
-    //     bypass would take the filter away from half the library AND make the player's own
-    //     filter control do nothing on a loaded preset, which is a worse answer than "we do not
-    //     know which of the fifty this is, so your selection stands". The preset's Freq and Q
-    //     apply either way, and both of those are PROVEN.
+    const PlayerEdits* edits = edits_[lane];
     const FilterTypeInfo type = filterTypeForCode(program->filterTypeCode);
-    const bool presetOwnsFilter = !playerFilterOverride_;
-    if (presetOwnsFilter) {
-        if (type.bypass) filterType_ = 0;
-        else if (type.known) filterType_ = type.modelIndex;
+    filterType_   = type.modelIndex;            // 0 for bypass
+    filterQ01_    = program->filterQ01;
+    filterFreq01_ = program->filterFreq01;
+    if (edits != nullptr) {
+        if (edits->filterType > 0) filterType_ = edits->filterType;
+        // A layer with no filter and a player closing the cutoff: give them one to close.
+        else if (filterType_ == 0 && edits->filterFreq01 < 0.0f) filterType_ = 2;   // Classic
+        filterQ01_ = clampf(filterQ01_ + edits->filterQ01, 0.0f, 1.0f);
     }
-    // else: leave filterType_ as the engine set it.
-
-    // AND LEAVE FREQ AND Q STANDING TOO, for the same reason the type is left standing.
-    //
-    // This used to apply the preset's Freq and Q unconditionally, even to a layer whose filter
-    // type we had just refused to guess. That is the same guess ADR 0003 forbids, arrived at one
-    // field later, and it is why half the library sounded wrong:
-    //
-    //   * 1,133 of Xtreme Lead-1's 1,146 layers (98.9%) carry a filter code with no established
-    //     model -- only 13 are the settled bypass code and none resolve to one of the fifty.
-    //   * 741 of those 1,133 (65.4%) store `filterFreq01 == 0.000`.
-    //
-    // On the hardware a layer whose filter is bypassed is not filtering, so its stored Freq is
-    // dead data and 0 is a perfectly ordinary thing to leave there. We were taking that dead 0,
-    // handing it to a live Z-plane model as a cutoff, and near-muting two thirds of the library.
-    // Measured over eleven presets it is a perfect split: every preset that sounded quiet stores
-    // Freq 0 on every layer, every preset that sounded loud stores a non-zero one. Through the
-    // amplifier alone the "quiet" ones are LOUDER -- `bas:ReedBass` at -1.8 dB came out 55x above
-    // `hit:Guit Hits` at +10 dB purely on filter gain, which is the inversion that made the
-    // amplifier look broken when it was behaving exactly as `volumeDb` says.
-    //
-    // Freq is also the MORPH axis, not a cutoff (docs/05), so 0 is an ordinary position on it and
-    // nothing about the stored value says "closed". Resolving the codes and the Freq axis is one
-    // piece of work and the same measurement; until it lands, a layer we cannot identify keeps
-    // the player's own filter settings, whole.
-    // THE OPEN-FILTER GUARD. Measured, not assumed: `reference/audio/ours` holds renders of two
-    // presets from the real XL-1, and on both of them the HARDWARE IS BRIGHTER THAN OUR
-    // UNFILTERED OUTPUT -- p004 'arp:X-light' 5,993 Hz spectral centroid against our 4,470, and
-    // 'syn:Super Saw' 4,265 against our 3,051. Those were measured with this table empty, so no
-    // filter of ours was running at all. Whatever the hardware does with Freq, it cannot be
-    // shutting these layers: we are already too dark with the filter out of the circuit.
-    //
-    // So a layer that stores Freq 0 AND has nothing patched into Filter Frequency gets an OPEN
-    // filter, not a shut one. It still gets its resolved MODEL and its Q, so presets differ from
-    // one another by filter character as they should -- what it does not get is a cutoff of zero,
-    // which is the one value the hardware renders prove wrong.
-    //
-    // This is a GUARD, not the Freq axis. It is deliberately the conservative half of the
-    // unknown: it can only ever make a layer brighter, never silent, and silence is the failure
-    // a player cannot work around. It comes out the day the axis is calibrated against a render
-    // -- see docs/WORKING-LOG.md O.12 for the two points already in hand.
-    //
-    // It also explains why switching this table on has twice looked like a 26x regression: of
-    // ORiON's four layers, every one stores Freq 0, every cord that reaches Filter Frequency has
-    // amount 0.000, and TEN MORE CORDS PER LAYER WERE DROPPED for an unrecognised source or
-    // destination byte. One of those ten may well be what opens it on the hardware. Until the
-    // cord map is complete, dropping a cord must not be allowed to mute a preset.
-    if (presetOwnsFilter && (type.bypass || type.known)) {
-        filterQ01_ = program->filterQ01;
-        const bool shutWithNothingToOpenIt =
-            !(program->filterFreq01 > 0.0f) && !anythingReachesFilterFreq(program->cords);
-        filterFreq01_ = shutWithNothingToOpenIt ? 1.0f : program->filterFreq01;
-    }
+    const float presetFreq01 = filterFreq01_;
 
     // The amplitude envelope is the preset's volume envelope; the layer's own volume and the
     // engine's headroom multiply into the gain.
-    const float layerGain = dbToGain(program->volumeDb);
+    // A layer that rises from the floor gets its whole level in `updateModulation`.
+    const float layerGain = program->risesFromSilence ? 1.0f : dbToGain(program->volumeDb);
     start(lane, sample, rootKey, note, extraGain * layerGain,
           program->hasVolumeEnvelope ? program->env[static_cast<int>(ProgramEnv::Volume)]
                                      : fallbackEnv);
@@ -365,26 +287,8 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     filterQ01_    = savedQ;
     filterFreq01_ = savedFreq;
 
-    // `start()` set the lane's baselines from the engine-wide Freq; correct them to the preset's
-    // ONLY under the same test the latch above makes.
-    //
-    // THIS LINE IS WHY GUARDING THE LATCH CHANGED NOTHING. `start()` latched the player's Freq
-    // and then these two lines handed the stored Freq straight back, from where the very first
-    // `updateModulation()` of the render pushes it into the live filter with
-    // `filtL_.setFreq01(l, baseFreq01_[l] + mod)`. The stored 0 arrived one control block later
-    // by a second road, so the measured levels did not move by a single sample. Measured over
-    // 7,331 presets: with the latch guarded alone, mean peak 1.068; with this guarded too, 1.449.
-    if (presetOwnsFilter && (type.bypass || type.known)) {
-        // Same guard as above, and it has to be repeated here for the reason the comment above
-        // this block gives: `start()` latched the player's Freq and these two lines hand the
-        // stored one back, from where the first `updateModulation()` pushes it into the live
-        // filter. Guarding one road and not the other moved the measured levels by nothing.
-        const bool shutWithNothingToOpenIt =
-            !(program->filterFreq01 > 0.0f) && !anythingReachesFilterFreq(program->cords);
-        const float freq = shutWithNothingToOpenIt ? 1.0f : program->filterFreq01;
-        baseFreq01_[lane] = freq;
-        laneFreq01_[lane] = freq;
-    }
+    baseFreq01_[lane] = presetFreq01;
+    laneFreq01_[lane] = presetFreq01;
     basePan_[lane]    = static_cast<float>(program->pan) + panTrim_[lane];
 
     // Pitch: transpose shifts the keyboard assignment without resampling, so it is already in the
@@ -402,15 +306,6 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
         inc_[lane] = baseInc_[lane];
     }
 
-    // The two modulation envelopes start with the voice.
-    // An unwritten filter-envelope record drives nothing. See `LayerProgram::hasFilterEnvelope`:
-    // pinned at full scale it would pull every negative cord into Filter Frequency down with it.
-    static constexpr EnvShape kInertEnv{ {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
-                                         {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f} };
-    filtEnv_.noteOn(lane, program->hasFilterEnvelope
-                              ? program->env[static_cast<int>(ProgramEnv::Filter)]
-                              : kInertEnv);
-    auxEnv_.noteOn(lane, program->env[static_cast<int>(ProgramEnv::Auxiliary)]);
     lfo1_.noteOn(lane, program->lfo[0]);
     lfo2_.noteOn(lane, program->lfo[1]);
     baseLfoIndex_[0][lane] = lfoIndexFromRate(program->lfo[0].rateHz);
@@ -420,6 +315,62 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     anyModulated_  = true;
 
     applyNoteOnModulation(lane, *program);
+
+    // The envelopes start LAST, because their rates are modulation destinations: "Attack" and
+    // "Dcy/Rls" are knobs on most factory presets and velocity into attack is common.
+    if (program->hasVolumeEnvelope) env_.noteOn(lane, shapeFor(lane, *program, 0));
+    filtEnv_.noteOn(lane, shapeFor(lane, *program, 1));
+    auxEnv_.noteOn(lane, shapeFor(lane, *program, 2));
+}
+
+template <int Lanes>
+EnvShape VoiceGroup<Lanes>::shapeFor(int lane, const LayerProgram& program,
+                                     int slot) const noexcept {
+    EnvShape shape = program.env[slot];
+
+    // What the cords add to one destination, from the sources as they stand at note-on.
+    const auto cordSum = [&](ModDest dest) {
+        float sum = 0.0f;
+        for (std::size_t i = 0; i < program.cords.count; ++i) {
+            const ModCord& c = program.cords.cord[i];
+            if (c.dest == dest && c.source != ModSource::Off)
+                sum += mod_.sourceValue(lane, c.source) * mod_.effectiveAmount(lane, i);
+        }
+        return sum;
+    };
+    static constexpr ModDest kRates[3][4] = {
+        { ModDest::VolEnvRates, ModDest::VolEnvAttack, ModDest::VolEnvDecay, ModDest::VolEnvRelease },
+        { ModDest::FilEnvRates, ModDest::FilEnvAttack, ModDest::FilEnvDecay, ModDest::FilEnvRelease },
+        { ModDest::AuxEnvRates, ModDest::AuxEnvAttack, ModDest::AuxEnvDecay, ModDest::AuxEnvRelease },
+    };
+    // The cord moves the RATE, so a positive amount is FASTER and the stored number, where larger
+    // is slower, goes down. That is the only reading under which the factory "Attack" knob does
+    // anything: it is patched negative, and the attacks it is patched to are mostly already zero.
+    const float all = cordSum(kRates[slot][0]);
+    const float byStage[3] = { all + cordSum(kRates[slot][1]), all + cordSum(kRates[slot][2]),
+                               all + cordSum(kRates[slot][3]) };
+
+    const PlayerEdits* e = slot < 2 ? edits_[lane] : nullptr;
+    const float* edit = e != nullptr ? e->env[slot] : nullptr;
+    // Which of attack, hold, decay, sustain, release the player's knob moves each stage by.
+    static constexpr int kEditFor[kEnvSegments] = { 0, 1, 2, -1, 4, -1 };
+
+    for (int s = 0; s < kEnvSegments; ++s) {
+        float shift = -byStage[s / 2] * modscale::kEnvRateSpanAtFullScale;
+        if (edit != nullptr && kEditFor[s] >= 0) shift += edit[kEditFor[s]];
+        if (shift == 0.0f) continue;        // exactly the compiled stage, including skipped ones
+        // A second stage that holds the first one's level is a skipped stage on the hardware.
+        const bool skipped = s > 0 && shape.level[s] == shape.level[s - 1];
+        const bool playerMoved = edit != nullptr && kEditFor[s] >= 0 && edit[kEditFor[s]] != 0.0f;
+        if (skipped && !playerMoved) continue;
+        const float rate = clampf(program.envRate01[slot][s] + shift, 0.0f, 1.0f);
+        shape.seconds[s] = envTimeFromRate01(rate, ladderForStage(slot, s));
+    }
+    if (edit != nullptr && edit[3] != 0.0f) {
+        const float floor = slot == 0 ? 0.0f : -1.0f;
+        shape.level[2] = shape.level[3] = clampf(shape.level[3] + edit[3], floor, 1.0f);
+    }
+    return shape;
 }
 
 template <int Lanes>
@@ -431,6 +382,16 @@ void VoiceGroup<Lanes>::applyNoteOnModulation(int lane, const LayerProgram& prog
                           static_cast<float>(noteNumber_[lane]) * (1.0f / 127.0f));
     mod_.setPolarityGroup(lane, ModSource::VelocityPlus, velocity01_[lane]);
     mod_.setSource(lane, ModSource::Gate, 1.0f);
+    for (int k = 0; k < kNumRealtimeControllers; ++k)
+        mod_.setSource(lane, realtimeControllerSource(k), program.controller01[k]);
+    mod_.setSource(lane, ModSource::CrossfadeRandom, nextRandom01());
+    mod_.setSource(lane, ModSource::KeyRandom1, 2.0f * nextRandom01() - 1.0f);
+    mod_.setSource(lane, ModSource::KeyRandom2, 2.0f * nextRandom01() - 1.0f);
+    if (const PartControllers* c = controls_[lane]) {
+        mod_.setSource(lane, ModSource::PitchWheel, c->pitchWheel);
+        mod_.setSource(lane, ModSource::ModWheel, c->modWheel);
+        mod_.setSource(lane, ModSource::Pressure, c->pressure);
+    }
 
     // The envelopes and LFOs are at their starting values, which is what a cord from one of them
     // into a latched destination sees. That is the hardware's behaviour too: a filter envelope
@@ -700,6 +661,15 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         mod_.setPolarityGroup(l, ModSource::AuxEnvPlus, auxEnv_.level(l));
         mod_.setBipolarGroup(l, ModSource::Lfo1Plus, lfo1_.value(l));
         mod_.setBipolarGroup(l, ModSource::Lfo2Plus, lfo2_.value(l));
+        const float noise = 2.0f * nextRandom01() - 1.0f;
+        mod_.setSource(l, ModSource::White, noise);
+        mod_.setSource(l, ModSource::Pink, 0.95f * mod_.sourceValue(l, ModSource::Pink)
+                                               + 0.3f * noise);
+        if (const PartControllers* c = controls_[l]) {
+            mod_.setSource(l, ModSource::PitchWheel, c->pitchWheel);
+            mod_.setSource(l, ModSource::ModWheel, c->modWheel);
+            mod_.setSource(l, ModSource::Pressure, c->pressure);
+        }
     }
 
     mod_.updateBlock();
@@ -720,9 +690,14 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         // --- pitch -------------------------------------------------------------------------
         // `kPitchSemitonesAtFullScale` comes from the manual's own PatchCord Amount Chart; Fine
         // Pitch is in cents. Guarded, because exp2 is the one transcendental on this path.
+        // The pitch wheel's own range is a layer setting and is wired whether or not a cord is.
+        // -1 in the record means "the master setting", which is two semitones.
+        const float range = program_[l]->pitchBendSemis < 0.0f ? 2.0f : program_[l]->pitchBendSemis;
+        const float bendSemis = controls_[l] != nullptr ? controls_[l]->pitchWheel * range : 0.0f;
         const float semis = modv(l, ModDest::Pitch) * modscale::kPitchSemitonesAtFullScale
                           + modv(l, ModDest::FinePitch)
-                                * modscale::kFinePitchCentsAtFullScale * 0.01f;
+                                * modscale::kFinePitchCentsAtFullScale * 0.01f
+                          + bendSemis;
         if (semis != 0.0f && baseInc_[l] != 0) {
             double ratio = std::exp2(static_cast<double>(semis) / 12.0);
             if (!(ratio > 0.0)) ratio = 1.0;
@@ -736,9 +711,16 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         }
 
         // --- filter frequency: THE MORPH AXIS, and the one live filter control ---------------
-        const float freqMod = modv(l, ModDest::FilterFreq);
-        const float freq = clampf(baseFreq01_[l] + freqMod * modscale::kFilterFreqSpanAtFullScale,
-                                  0.0f, 1.0f);
+        float freqSum = baseFreq01_[l]
+                      + modv(l, ModDest::FilterFreq) * modscale::kFilterFreqSpanAtFullScale;
+        if (const PlayerEdits* e = edits_[l]) {
+            // Turning the cutoff DOWN starts from what is heard. A layer whose stored cutoff plus
+            // its filter knob comes to more than fully open would otherwise eat the first part of
+            // the turn and the control would feel dead.
+            if (e->filterFreq01 < 0.0f && freqSum > 1.0f) freqSum = 1.0f;
+            freqSum += e->filterFreq01 + e->filterEnvAmount * filtEnv_.level(l);
+        }
+        const float freq = clampf(freqSum, 0.0f, 1.0f);
         laneFreq01_[l] = freq;
         if (laneModel_[l] > 0) {
             filtL_.setFreq01(l, freq);
@@ -749,7 +731,9 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         const float volMod = modv(l, ModDest::AmpVolume);
         const float panMod = modv(l, ModDest::AmpPan);
         float gain = baseGain_[l];
-        if (volMod != 0.0f)
+        if (program_[l]->risesFromSilence)
+            gain *= dbToGain(clampf(program_[l]->volumeDb + 96.0f * volMod, -96.0f, 10.0f));
+        else if (volMod != 0.0f)
             gain *= clampf(1.0f + volMod * modscale::kAmpVolumeGainOffsetAtFullScale,
                            0.0f, modscale::kAmpVolumeGainCeiling);
         const float pan = basePan_[l] + panMod * modscale::kAmpPanUnitsAtFullScale;

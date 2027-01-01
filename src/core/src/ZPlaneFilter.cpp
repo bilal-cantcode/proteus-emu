@@ -32,6 +32,7 @@ void ZPlaneVoiceFilter<Lanes>::prepare(double sampleRate) noexcept {
         freq01_[l]  = 0.5f;
         freq01Prev_[l] = 0.5f;
         qMul_[l]    = 1.0f;
+        bandGain_[l] = -1.0f;
         makeup_[l]  = 1.0f;
         numSec_[l]  = 1;
         parallel_[l] = false;
@@ -89,6 +90,14 @@ void ZPlaneVoiceFilter<Lanes>::noteOn(int lane, int modelIndex, float q01, float
         const int n = std::max<int>(1, std::min<int>(m.sections, kMaxSections));
         if (m.topology == Topology::Series && n > 1)
             mul = std::pow(mul, 1.0f / static_cast<float>(n));
+        // E-MU's Filter Table 4: gain = -24 dB + 12 dB per 32 steps of 0..127, shared between the
+        // sections because they are in series.
+        bandGain_[lane] = -1.0f;
+        if (m.qIsGain) {
+            mul = 1.0f;
+            const float db = -24.0f + clamp01(q01) * 127.0f * (12.0f / 32.0f);
+            bandGain_[lane] = dbToGain(db / static_cast<float>(n));
+        }
     }
     qMul_[lane] = mul;
 
@@ -278,6 +287,7 @@ void ZPlaneVoiceFilter<Lanes>::updateControlBlock(int len) noexcept {
             sect.mBP[l]  = fa.mBP  + xf * (fb.mBP  - fa.mBP);
             sect.mHP[l]  = fa.mHP  + xf * (fb.mHP  - fa.mHP);
             sect.gain[l] = fa.gain + xf * (fb.gain - fa.gain);
+            if (bandGain_[l] >= 0.0f) sect.mBP[l] = bandGain_[l] * gk.k;
 
             if (!primed_[l]) {
                 sect.snapCoeffs(l, gk.g, gk.k);

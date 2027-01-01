@@ -89,6 +89,19 @@ public:
     void setStep(int stepIndex, const ArpStep&);
 
     /// Called when the editor changes the pattern, so other open views refresh.
+    /// The patch a part is on, by name. For the host rig. Message thread.
+    [[nodiscard]] std::string partPresetNameForTest(int part) const
+    {
+        const int i = partPresetIndex(part);
+        return liveBank != nullptr && i >= 0 ? liveBank->presets()[static_cast<std::size_t>(i)].name
+                                             : std::string{};
+    }
+    /// What the engine currently believes the player has changed. For the host rig.
+    [[nodiscard]] const proteus::PlayerEdits& playerEditsForTest() const noexcept
+    {
+        return engine.playerEdits();
+    }
+
     std::function<void()> onPatternChanged;
 
     /// What the selected preset's own arpeggiator block says, and where it came from. Empty when
@@ -191,6 +204,19 @@ private:
     };
     EngineParams engineParams{};
 
+    /// The on-screen filter and envelope controls that EDIT the loaded preset, and the value each
+    /// one has when the preset is untouched. The engine is given the DIFFERENCE, so loading a
+    /// preset, which moves these knobs, is not mistaken for the player turning them.
+    enum EditControl { kEditType, kEditFreq, kEditQ,
+                       kEditVolA, kEditVolH, kEditVolD, kEditVolS, kEditVolR,
+                       kEditFilA, kEditFilH, kEditFilD, kEditFilS, kEditFilR, kEditFilAmount,
+                       kNumEditControls };
+    std::array<std::atomic<float>*, kNumEditControls> editParam{};
+    std::array<std::atomic<float>, kNumEditControls>  editBaseline{};
+    /// False while a preset is being published, when knobs and baselines disagree.
+    std::atomic<bool> editsReady{ false };
+    void publishEditBaseline(int presetIndex);
+
     /// Per-part parameter pointers, resolved once in the constructor for the same reason
     /// `engineParams` is: `getRawParameterValue` hashes a string and has no business on the audio
     /// thread. Twelve per part, sixteen parts.
@@ -246,7 +272,7 @@ private:
     /// The filter-type choice index last pushed into the engine, so a type that has not moved
     /// does not walk all 16 voice groups on every block. Audio thread only. -1 forces the first
     /// push, which is what connects the filter on the very first block rather than the second.
-    int lastFilterType{ -1 };
+    int lastFilterType{ -1 };   // the program-less fallback filter; presets bring their own
 
     /// Master Transpose, latched per block and applied at note-on. Audio thread only.
     int transposeSemitones{ 0 };

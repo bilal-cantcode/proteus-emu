@@ -46,7 +46,7 @@ namespace {
 int usage()
 {
     std::printf("usage: proteus_hostrig <all|rates|device|state|buses|fuzz|panic|denormals|cpu|"
-                "parts|partpresets|keywindow|arptakeover|presetfilter|soak|ui|write-fixture> [options]\n"
+                "parts|partpresets|keywindow|arptakeover|presetfilter|library|presetedits|soak|ui|write-fixture> [options]\n"
                 "       see the comment at the top of tools/hostrig/main.cpp\n");
     return 2;
 }
@@ -187,6 +187,8 @@ int main(int argc, char** argv)
     if (want("keywindow")) proteus::rig::checkLayerKeyWindows(report, opt);
     if (want("arptakeover")) proteus::rig::checkArpTakeover(report, opt);
     if (want("presetfilter")) proteus::rig::checkPresetFilter(report, opt);
+    if (want("library")) proteus::rig::checkLibrary(report, opt);
+    if (want("presetedits")) proteus::rig::checkPresetEdits(report, opt);
     if (want("cpu"))       proteus::rig::checkWorstCaseCpu(report, opt);
     if (want("ui"))        proteus::rig::checkUiNonBlocking(report, opt);
     if (want("soak"))      proteus::rig::checkSoak(report, opt);

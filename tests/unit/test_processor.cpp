@@ -264,7 +264,7 @@ TEST_CASE("the filter-type choice index selects the model the player read off th
                 "%d of them have designed frames and %d are exact pass-through\n",
                 static_cast<int>(spec->maxValue), numFilterModels(), implemented,
                 numFilterModels() - implemented);
-    CHECK(implemented == 16);
+    CHECK(implemented == 50);
 }
 
 TEST_CASE("the filter contract's defaults are connected but open", "[processor][filter]")
@@ -297,5 +297,5 @@ TEST_CASE("the filter contract's defaults are connected but open", "[processor][
     CHECK(q01 == Catch::Approx(0.0f));             // the designed alignment, no added resonance
     // At 48 kHz this clamps to 0.45*fs = 21.6 kHz, so the default is a lowpass above the
     // top of hearing: connected, and inaudible until the player moves Freq.
-    CHECK(baseHz > 20000.0);
+    CHECK(baseHz >= 20000.0);   // the top of E-MU's published low-pass table
 }

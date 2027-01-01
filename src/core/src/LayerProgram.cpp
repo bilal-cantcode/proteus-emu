@@ -81,7 +81,7 @@ float envTimeFromRate01(float rate01, EnvRateLadder ladder) noexcept {
 
 /// Which ladder a stage of a given envelope uses. Stage order is A1, A2, D1, D2, R1, R2, PROVEN
 /// in `docs/12` §4; only the auxiliary envelope's attack has its own printed table.
-static EnvRateLadder ladderForStage(int slot, int stage) noexcept {
+EnvRateLadder ladderForStage(int slot, int stage) noexcept {
     if (stage <= 1)
         return slot == static_cast<int>(ProgramEnv::Auxiliary) ? EnvRateLadder::AuxAttack
                                                                : EnvRateLadder::AttackRelease;
@@ -117,18 +117,6 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
         // "hold here"), so applying it is reading the record correctly rather than editing it.
         for (int s = 1; s < kEnvSegments; ++s)
             if (shape.level[s] == shape.level[s - 1]) shape.seconds[s] = 0.0f;
-
-        if (slot == static_cast<int>(ProgramEnv::Filter)) {
-            // Written means: it goes somewhere (a level that is not zero) AND it takes time to
-            // get there (a rate in at least one segment). See LayerProgram.h for why the second
-            // half is not optional on this envelope.
-            bool anyLevel = false, anyTimeAnywhere = false;
-            for (int s2 = 0; s2 < kEnvSegments; ++s2) {
-                if (shape.level[s2] != 0.0f)   anyLevel = true;
-                if (shape.seconds[s2] > 0.0f)  anyTimeAnywhere = true;
-            }
-            out.hasFilterEnvelope = anyLevel && anyTimeAnywhere;
-        }
 
         if (slot == static_cast<int>(ProgramEnv::Volume)) {
             // Does this envelope ever leave zero? See LayerProgram.h: a volume envelope that
@@ -237,8 +225,32 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
         if (out.cords.cord[i].source != ModSource::Off
             && out.cords.cord[i].dest == ModDest::AmpVolume)
             out.modulatesAmpVolume = true;
+    if (out.volumeDb <= -96.0f)
+        for (std::size_t i = 0; i < out.cords.count; ++i) {
+            const ModCord& c = out.cords.cord[i];
+            // The "<" forms only ever subtract, so they cannot raise anything.
+            const bool subtractive = c.source == ModSource::VelocityLess
+                                  || c.source == ModSource::VolEnvLess
+                                  || c.source == ModSource::FilEnvLess
+                                  || c.source == ModSource::AuxEnvLess;
+            if (c.dest == ModDest::AmpVolume && c.amount01 > 0.0f && !subtractive)
+                out.risesFromSilence = true;
+        }
 
     out.valid = true;
+}
+
+void applyInitialControllers(const std::uint8_t (&stored)[16], LayerProgram& out) noexcept {
+    for (int k = 0; k < 16; ++k)
+        out.controller01[k] = stored[k] > 127 ? 0.0f : static_cast<float>(stored[k]) / 127.0f;
+
+    out.controllerFreq01 = 0.0f;
+    for (std::size_t i = 0; i < out.cords.count; ++i) {
+        const ModCord& c = out.cords.cord[i];
+        const int knob = static_cast<int>(c.source) - static_cast<int>(ModSource::MidiA);
+        if (c.dest == ModDest::FilterFreq && knob >= 0 && knob < 16)
+            out.controllerFreq01 += out.controller01[knob] * c.amount01;
+    }
 }
 
 }  // namespace proteus

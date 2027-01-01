@@ -119,11 +119,6 @@ bool VoiceEngine::publishPreset(int part, const Bank* bank, std::uint16_t preset
 
     // The mirror goes up BEFORE the selection, and comes down AFTER it, so a reclaimer that sees
     // "not referenced" can never be looking at a part that is about to start using this bank.
-    // A NEWLY LOADED PRESET OWNS ITS FILTER AGAIN. Whatever the player dialled in applied to the
-    // preset they were playing, exactly as the hardware's filter page edits the loaded preset; it
-    // must not follow them into the next one, or choosing a preset would stop changing the sound.
-    for (int g = 0; g < kNumGroups; ++g) groups_[g].clearPlayerFilterOverride();
-
     partBank_[part].store(bank, std::memory_order_release);
     live_[part].store(&slot, std::memory_order_release);
     return true;
@@ -265,6 +260,7 @@ void VoiceEngine::startVoice(int voice, int part, const SampleRef* sample, std::
     // and Q already follow.
     group(voice).setLaneBus(laneOf(voice), parts_[part].outputBus);
     group(voice).setLanePanTrim(laneOf(voice), parts_[part].pan);
+    attachLane(voice, part);
     group(voice).startModulated(laneOf(voice), sample, rootKey, note, velocity, gain, program,
                                 defaultEnv_);
 }
@@ -284,9 +280,7 @@ void VoiceEngine::launchPending() noexcept {
         // move a note the player has already committed to.
         group(v).setLaneBus(laneOf(v), p.bus);
         group(v).setLanePanTrim(laneOf(v), p.panTrim);
-        // The macro row for the part this note belongs to. Pointed, not copied: the row is
-        // rewritten in place when a knob moves, so a held note follows the knob.
-        group(v).setLaneMacroOffsets(laneOf(v), macroOffsets_[p.part]);
+        attachLane(v, p.part);
         group(v).startModulated(laneOf(v), p.sample, p.rootKey, p.note, p.velocity, p.gain,
                                 p.program, p.env);
     }
@@ -369,22 +363,12 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
             // below does not count one: eight layers that cannot sound on this key must not
             // spend the eight-slot cap before a layer that does is reached.
             //
-            // THE VELOCITY WINDOW IS DELIBERATELY NOT GATED HERE. `program->velLow/velHigh`
-            // parse just as cleanly -- zero degenerate values across the corpus -- and the one
-            // line that would gate them is the commented-out condition below. It is out because
-            // it silences patches a player can hear today. `epo:Wurly` in Vintage Pro is a
-            // three-way velocity split: layer 0 at velocity 0..80 and 0 dB, layers 1 and 2 at
-            // 81..119 and 120..127 and BOTH stored at -96 dB, which the skip below treats as
-            // "turned off". Today layer 0 sounds at every velocity so the Wurly plays; gate on
-            // velocity and a hard keystroke finds only the two layers at the floor and the patch
-            // goes silent. Six real Vintage Pro patches do this. Either -96 dB is not really
-            // "off" on these layers or the velocity decode is wrong, and nobody has settled
-            // which -- one measurement does it. Until then the velocity half stays out, because
-            // a velocity split is not what was reported and key ranges are.
-            //
-            //     || velocity < program->velLow || velocity > program->velHigh
-            //
-            if (program != nullptr && (note < program->keyLow || note > program->keyHigh))
+            // The velocity window gates the same way. It was held back while -96 dB was read as
+            // "off", because presets that split by velocity keep some of those layers at the floor
+            // and raise them with a cord; gating without `risesFromSilence` made them go silent.
+            if (program != nullptr
+                && (note < program->keyLow || note > program->keyHigh
+                    || velocity < program->velLow || velocity > program->velHigh))
                 continue;
 
             // A LAYER TURNED OFF DOES NOT SPEND A ZONE SLOT. -96 dB is the floor `dbToGain`
@@ -394,7 +378,8 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
             // 140 zones on key 36 and 91 of them audible, yet played nothing at all: its first
             // eight layers are the turned-off ones, so the cap spent every slot before reaching a
             // layer that sounds. Skipped WITHOUT counting, which is the whole point.
-            if (program != nullptr && program->volumeDb <= -96.0f) continue;
+            if (program != nullptr && program->volumeDb <= -96.0f && !program->risesFromSilence)
+                continue;
 
             // Velocity reaches the amplifier through the preset's own cord when the preset has
             // one; see `LayerProgram::modulatesAmpVolume`. Applying it here as well would square

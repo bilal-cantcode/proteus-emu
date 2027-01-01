@@ -112,4 +112,12 @@ void checkPresetFilter(Report&, const Options&);
 /// fixture is minted when the schema is bumped.
 bool writeStateFixture(const juce::File& file, int version);
 
+/// Plays presets across a whole ROM through the real processor: silent ones, identical ones, and
+/// whether loading a preset is mistaken for the player editing it.
+void checkLibrary(Report&, const Options&);
+
+/// The on-screen filter and envelope knobs against real presets: each must change the sound, and an
+/// edit must end with the preset it was made to.
+void checkPresetEdits(Report&, const Options&);
+
 }  // namespace proteus::rig

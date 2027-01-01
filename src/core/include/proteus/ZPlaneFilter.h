@@ -112,6 +112,7 @@ private:
     float freq01_[Lanes]{};
     float freq01Prev_[Lanes]{};          // for the end-of-block predictor
     float qMul_[Lanes]{};                // latched at note-on, never moves after
+    float bandGain_[Lanes]{};    ///< swept EQ gain per section; negative == not one of those
     float makeup_[Lanes]{};
     int   numSec_[Lanes]{};
     bool  parallel_[Lanes]{};
