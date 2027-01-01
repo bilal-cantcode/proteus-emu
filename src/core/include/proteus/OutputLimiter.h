@@ -19,6 +19,10 @@
 // Real-time contract (docs/11): no allocation, no locks, one divide per sample and only while the
 // signal is over the threshold. Left and right share one gain, so the stereo image does not move.
 // One object per stereo output.
+//
+// A SAFETY NET, NOT A LEVEL CONTROL. With no look-ahead it grabs peaks the moment they arrive, and on
+// dense chords pushed well past the threshold it audibly pumps (an independent review measured 4 to
+// 8 dB of movement). The instrument's default output level has to keep ordinary playing under it.
 #pragma once
 
 #include <cmath>

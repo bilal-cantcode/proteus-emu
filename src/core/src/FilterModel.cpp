@@ -343,11 +343,12 @@ bool buildTable() {
     // the bottom of those sweeps the three stand side by side instead of on top of one another.
     swept(14, kBp1, 1); swept(15, 0.95f, 1.4f); swept(16, 0.9f, 2.0f);
 
-    // 13 ContraBand: a band-pass with a dip that moves the OPPOSITE way. They cross halfway up Freq,
-    // where the dip splits the band in two. Filed under the textbook shapes until the manual was
-    // read: it is the one band-pass E-MU calls novel, and the most used of all the unusual types.
-    design(13, { still(0, frame({ bp(1,0.8f,1), bell(1,2.2f,8), follow(-1, bell(1.07f,1.6f,-30)) })),
-                 still(1, frame({ bp(1,0.8f,1), bell(1,7,20),   follow(-1, bell(1.07f,1.6f,-30)) })) });
+    // 13 ContraBand: a four-pole band-pass with a dip that moves the OPPOSITE way; they cross halfway
+    // up Freq, where the dip splits the band in two. THE DIRECTION IS OUR READING of one ambiguous
+    // line in the manual. Nearly every layer that uses it stores Q 0, so Q 0 is a plain band with no
+    // added ring: the band is the part that is certain.
+    design(13, { still(0, frame({ bp(1,0.91f,1), bp(1,0.91f,1), follow(-1, bell(1.07f,1.6f,-30)) })),
+                 still(1, frame({ bp(1,1.8f,3),  bp(1,1.8f,3),  follow(-1, bell(1.07f,1.6f,-30)) })) });
 
     // --- the 12-pole low-passes ------------------------------------------------------------------
     // 4 MegaSweepz: as steep as twelve poles go, level passband, one hard peak.
@@ -374,10 +375,13 @@ bool buildTable() {
     design(17, { still(0, frame({ bell(0.5f,6,15), bell(1,1.2f,5), lp(4,0.7f) })),
                  still(1, frame({ bell(2.0f,6,15), bell(1,1.2f,5), lp(4,0.7f) })) });
     // 18 AceOfBass: the bass goes from lifted to cut as Freq rises. Q adds a knock at the corner.
+    // The ORDER is assumed from the manual's wording, and most layers that use it are drum kits
+    // resting at the top of Freq. So the cut end is kept to about 6 dB: if the order is the other way
+    // round, a gentle cut is a small mistake and a deep one takes the kick drum away.
     const auto ace = [&](float q01, float knock) {
         return at(q01, frame({ fixedAt(lowShelf(0.20f,0.7f,10)),  fixedAt(lowShelf(0.10f,0.7f,7)),
                                fixedAt(bell(0.24f,2.5f,knock)) }),
-                       frame({ fixedAt(lowShelf(0.20f,0.7f,-12)), fixedAt(lowShelf(0.10f,0.7f,-10)),
+                       frame({ fixedAt(lowShelf(0.20f,0.7f,-4)),  fixedAt(lowShelf(0.10f,0.7f,-2)),
                                fixedAt(bell(0.24f,2.5f,knock)) }));
     };
     design(18, { ace(0, 0), ace(1, 12) });
@@ -560,7 +564,7 @@ bool buildTable() {
     // (pink noise, Q 0.5, Freq 0.5) and pasted back, so changing filter does not change loudness.
     static constexpr float kMakeupDb[kNumFilterTypes] = {
         0.5f, 0.4f, 0.3f, 1.7f, -1.3f, -1.5f, 0.2f, -3.6f, 1.8f, 1.6f,
-        4.7f, 3.4f, 2.8f, 0.0f, 0.0f, 0.0f, -5.5f, -4.0f, -3.5f, -7.1f,
+        4.7f, 3.4f, 4.5f, 0.0f, 0.0f, 0.0f, -5.5f, -5.5f, -3.5f, -7.1f,
         -2.9f, -4.0f, 1.6f, 2.9f, 16.1f, 15.4f, 15.6f, 16.0f, 14.4f, 16.6f,
         13.7f, 17.0f, 1.9f, 1.6f, 1.6f, -1.5f, 1.2f, 1.5f, -5.0f, -1.8f,
         -5.8f, -7.2f, -1.0f, -6.7f, -8.1f, -8.3f, -2.5f, 13.8f, -2.5f, -2.5f,
