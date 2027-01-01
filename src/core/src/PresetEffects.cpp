@@ -39,7 +39,8 @@ void readProcessor(const std::uint8_t* p, PresetEffectProcessor& out, int algori
 
 }  // namespace
 
-float PresetEffects::send(int processor, int bus, float modWheel, float pressure, float pitchWheel) const noexcept
+float PresetEffects::send(int processor, int bus, float modWheel, float pressure, float pitchWheel,
+                          const float* liveKnobs) const noexcept
 {
     const PresetEffectProcessor& fx = processor == 0 ? a : b;
     const int b4 = std::clamp(bus, 0, kFxBusCount - 1);
@@ -50,7 +51,9 @@ float PresetEffects::send(int processor, int bus, float modWheel, float pressure
         if (c.processor != processor || (c.bus >= 0 && c.bus != b4)) continue;
         patched = true;
         float value = 0.0f;
-        if (const int k = knobFor(c.source); k >= 0) value = static_cast<float>(knob[k]) / 127.0f;
+        if (const int k = knobFor(c.source); k >= 0)
+            value = liveKnobs != nullptr && liveKnobs[k] >= 0.0f ? std::min(liveKnobs[k], 1.0f)
+                                                                : static_cast<float>(knob[k]) / 127.0f;
         else if (c.source == 16) value = pitchWheel;
         else if (c.source == 17) value = modWheel;
         else if (c.source == 18) value = pressure;

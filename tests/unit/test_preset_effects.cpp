@@ -81,6 +81,14 @@ TEST_CASE("preset effects: the bank layout and its send cords", "[effects]")
     CHECK(p.send(0) == 64.0f / 127.0f);
     CHECK(p.send(1) == 0.2f);
     CHECK(p.send(1, 0, 1.0f) == 0.7f);  // mod wheel opens B's send
+    // A live knob move wins over the stored position; a negative entry keeps the stored one.
+    std::array<float, 16> knobs{};
+    knobs.fill(-1.0f);
+    CHECK(p.send(0, 0, 0.0f, 0.0f, 0.0f, knobs.data()) == 64.0f / 127.0f);
+    knobs[10] = 0.25f;  // K
+    CHECK(p.send(0, 0, 0.0f, 0.0f, 0.0f, knobs.data()) == 0.25f);
+    knobs[10] = 0.0f;
+    CHECK(p.send(0, 0, 0.0f, 0.0f, 0.0f, knobs.data()) == 0.0f);
     const EffectsSettings s = effectsSettings(p);
     CHECK((s.algorithmA == 6 && s.decay == 70 && s.hfDamp == 71 && s.bToA == 10 && s.delay == -10));
 }

@@ -58,9 +58,10 @@ struct PresetEffects {
     /// The send level, 0..1, for one processor and bus: the stored mix plus every send cord.
     /// A Master processor A with no cord of its own gets the Master's 10 percent. Processor B gets
     /// nothing: a preset is only sent to B if it has a cord (or a stored mix on a named algorithm).
-    /// The wheel arguments are live values (0..1, pitch wheel -1..1).
-    [[nodiscard]] float send(int processor, int bus = 0, float modWheel = 0.0f,
-                             float pressure = 0.0f, float pitchWheel = 0.0f) const noexcept;
+    /// The wheel arguments are live values (0..1, pitch wheel -1..1). `liveKnobs` is sixteen live
+    /// positions A..P, 0..1; a negative entry, or a null pointer, means the preset's stored one.
+    [[nodiscard]] float send(int processor, int bus = 0, float modWheel = 0.0f, float pressure = 0.0f,
+                             float pitchWheel = 0.0f, const float* liveKnobs = nullptr) const noexcept;
 };
 
 /// What the rack should be set to: Master processors take their values from `master`.
