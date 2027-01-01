@@ -334,6 +334,7 @@ private:
     std::vector<std::string> diagnostics_;
     const DumpLibrary* dumps_{nullptr};         ///< valid only inside load()
     std::map<std::string, int> dumpOrigin_;     ///< ditto: which ROMs this bank's presets came from
+    std::size_t presetTotal_{0};   ///< presets the file says it has, known before they are read
     std::size_t silentZones_{0};
     std::size_t multisetups_{0};
     SharedCell<bool> levelsCalibrated_{false};

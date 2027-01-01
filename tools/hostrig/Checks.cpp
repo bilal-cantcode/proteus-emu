@@ -1163,6 +1163,107 @@ void checkEffects(Report& report, const Options& opt)
         report.pass("effects", detail);
 }
 
+void checkRomClicks(Report& report, const Options& opt)
+{
+    Rig rig{ opt.bankDir };
+    auto& proc = rig.processor();
+    const auto wait = [&](const auto& ready, double limit = 20000.0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto ms = [&] {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        while (!ready() && ms() < limit) std::this_thread::sleep_for(std::chrono::microseconds(500));
+        return ms();
+    };
+    wait([&] { return !proc.getRoms().empty() && proc.getLoadedRomPath().isNotEmpty(); });
+    std::vector<juce::String> big;
+    for (const auto& r : proc.getRoms())
+        if (r.tree != nullptr && r.tree->presetCount() >= 500) big.emplace_back(r.path);
+    if (big.size() < 2) { report.pending("rom-clicks", "needs a folder with two large ROMs"); return; }
+    rig.prepare(48000.0, 256);
+
+    const auto idle = [&] { return proc.getLoadingRomPath().isEmpty(); };
+    const auto settle = [&] { wait([&] { return idle() && proc.levelsSettledForTest(); }, 60000.0); };
+    const auto load = [&](const juce::String& rom, int preset, int clicks) {
+        proc.choosePreset(rom, 0, preset);
+        for (int i = 1; i < clicks; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(40)); proc.choosePreset(rom, 0, preset); }
+        return 40.0 * (clicks - 1)
+             + wait([&] { return proc.getLoadedRomPath() == rom && proc.partPresetIndex(0) == preset && idle(); });
+    };
+    std::string wrong;
+    const auto expect = [&](bool ok, const std::string& what) { if (!ok) wrong += (wrong.empty() ? "" : "; ") + what; };
+    const auto parts = [&] {
+        std::string t;
+        for (int p = 0; p < 4; ++p) t += (p > 0 ? "/" : "") + std::to_string(proc.partPresetIndex(p));
+        return t;
+    };
+
+    // Each ROM once first, so that what is timed is the load and not the disk or the loudness pass.
+    for (const auto& rom : { big[0], big[1] }) { load(rom, 1, 1); settle(); }
+    double one = 1.0e9, four = 1.0e9;
+    for (int round = 0; round < 3; ++round) {
+        load(big[0], 1, 1); settle();
+        one = std::min(one, load(big[1], 5, 1)); settle();
+        load(big[0], 1, 1); settle();
+        four = std::min(four, load(big[1], 5, 4)); settle();
+    }
+    // Four clicks take 120 ms to make, so a load shorter than that is over before the last of them.
+    expect(four < std::max(one, 120.0) * 1.5 + 20.0, "four clicks took far longer than one");
+
+    // The last preset clicked is the one that plays.
+    load(big[0], 1, 1); settle();
+    proc.choosePreset(big[1], 0, 5); proc.choosePreset(big[1], 0, 6); proc.choosePreset(big[1], 0, 9);
+    wait([&] { return proc.getLoadedRomPath() == big[1] && idle(); }); settle();
+    expect(proc.partPresetIndex(0) == 9, "three presets clicked in turn ended on " + std::to_string(proc.partPresetIndex(0)) + " and not the last");
+
+    const auto spread = [&] { for (int p = 0; p < 4; ++p) proc.setPartPreset(p, 10 * (p + 1)); };
+    // Part 2, another ROM: refused, and said so.
+    spread();
+    proc.choosePreset(big[0], 1, 7);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); settle();
+    expect(parts() == "10/20/30/40" && proc.getLoadedRomPath() == big[1], "a click for part 2 in another ROM left parts on " + parts());
+    expect(proc.getLoadMessage().contains("share one ROM"), "and nothing said why");
+    // Part 2, the loaded ROM, while another is loading: that load is off, and only part 2 moves.
+    proc.choosePreset(big[0], 0, 3);
+    proc.choosePreset(big[1], 1, 44);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30)); wait(idle); settle();
+    if (proc.getLoadedRomPath() == big[1]) expect(parts() == "10/44/30/40", "a click for part 2 during a load left parts on " + parts());
+    else expect(false, "the abandoned ROM was loaded anyway");
+    // Parts 1 and 2, both in the ROM on its way.
+    proc.choosePreset(big[0], 0, 3);
+    proc.choosePreset(big[0], 1, 8);
+    wait([&] { return proc.getLoadedRomPath() == big[0] && proc.partPresetIndex(1) == 8 && idle(); }, 3000.0); settle();
+    expect(parts() == "3/8/3/3", "clicks for parts 1 and 2 in a ROM on its way left " + parts());
+
+    // A preset with its own arpeggiator brings it along from another ROM.
+    Rig::pump(200);
+    int arps = 0, arpCame = 0;
+    juce::String arpRom; int arpPreset = -1;
+    for (const auto& rom : big) {
+        if (arpPreset >= 0) break;
+        load(rom, 1, 1); settle();
+        const int count = static_cast<int>(proc.getPresetTree().presetCount());
+        for (int i = 0; i < count && arpPreset < 0; ++i) {
+            proc.setPartPreset(0, i);
+            if (proc.isArpEnabled()) { arpPreset = i; arpRom = rom; }
+        }
+    }
+    if (arpPreset >= 0) {
+        ++arps;
+        const juce::String other = arpRom == big[0] ? big[1] : big[0];
+        load(other, 1, 1); settle(); Rig::pump(200);
+        expect(!proc.isArpEnabled(), "the arpeggiator stayed on for a preset without one");
+        load(arpRom, arpPreset, 1); settle(); Rig::pump(200);
+        if (proc.isArpEnabled()) ++arpCame;
+        expect(arpCame == 1, "a preset chosen from another ROM came without its arpeggiator");
+    }
+    const std::string detail = "one click " + juce::String(one, 0).toStdString() + " ms to playable, four clicks "
+        + juce::String(four, 0).toStdString() + " ms; the last preset clicked plays; part 2 never moves the others; "
+        + (arps > 0 ? "a preset's arpeggiator comes with it from another ROM" : "no ROM here has a preset with an arpeggiator");
+    if (wrong.empty()) report.pass("rom-clicks", detail);
+    else               report.fail("rom-clicks", wrong + ". " + detail);
+}
+
 void recordClips(Report& report, const Options& opt)
 {
     Rig rig{ opt.bankDir };

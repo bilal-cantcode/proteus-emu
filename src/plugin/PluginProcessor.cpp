@@ -147,7 +147,8 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     viewState.setProperty("stepPage", 0, nullptr);
     viewState.setProperty("arpField", 0, nullptr);
 
-    partPreset.fill(-1);
+    for (auto& p : partPreset) p.store(-1, std::memory_order_relaxed);
+    partPicks.fill(-1);
     lastChannel.fill(-1);
     for (auto& part : sounding) part.fill(kNotSounding);
 
@@ -276,6 +277,7 @@ ProteusEmuProcessor::~ProteusEmuProcessor()
         const std::lock_guard<std::mutex> lock(loaderMutex);
         loaderQuit = true;
     }
+    loaderStop.store(true, std::memory_order_release);      // a measurement under way returns at once
     loaderCv.notify_one();
     // Joined here, never on the audio thread. By the time the destructor runs the host has stopped
     // calling processBlock, so every bank a voice could point into is safe to release.
@@ -864,7 +866,14 @@ void ProteusEmuProcessor::renderSpan(float* const* left, float* const* right, in
     // Sliced to what `prepareToPlay` allocated, so a host that sends a longer block than it promised
     // costs another turn of this loop and not an allocation.
     const int capacity = sendBuffer.getNumSamples();
-    if (capacity <= 0) return;
+    if (capacity <= 0) {
+        // Called before `prepareToPlay`: silence, and not whatever the host left in its buffer.
+        for (int b = 0; b < buses; ++b) {
+            juce::FloatVectorOperations::clear(left[b], count);
+            if (right[b] != nullptr) juce::FloatVectorOperations::clear(right[b], count);
+        }
+        return;
+    }
     for (int offset = 0; offset < count;) {
         const int len = juce::jmin(capacity, count - offset);
         float* const sends[4] = { sendBuffer.getWritePointer(0), sendBuffer.getWritePointer(1),
@@ -1091,6 +1100,11 @@ void ProteusEmuProcessor::timerCallback()
     if (patternPublishPending)
         patternPublishPending = !arpPlayer.setPattern(editPattern);
 
+    // The arpeggiator of a preset that came with a ROM load. Waits for the patterns to be read, which on
+    // a first start takes longer than the ROM.
+    if (arpLibrary.getIndex() != nullptr && stockArpWanted.exchange(false, std::memory_order_acq_rel))
+        reapplyStockArp();
+
     // A controller knob on the player's keyboard, moved into its macro parameter. Done here, on
     // the message thread, because `setValueNotifyingHost` has no business in `processBlock`.
     for (int m = 0; m < proteus::VoiceEngine::kNumMacros; ++m) {
@@ -1255,22 +1269,56 @@ juce::String ProteusEmuProcessor::getLoadingRomPath() const
 void ProteusEmuProcessor::chooseRom(const juce::String& exbPath, int presetIndex)
 {
     const juce::File f{ exbPath };
-    if (!f.existsAsFile()) return;
+    if (!f.existsAsFile()) {
+        const juce::ScopedLock sl(pathLock);
+        bankMessage = f.getFileName() + " is not there any more";
+        return;
+    }
     requestBankLoad(f, presetIndex);
 }
 
 bool ProteusEmuProcessor::choosePreset(const juce::String& exbPath, int part, int presetIndex)
 {
+    if (part < 0 || part >= proteus::VoiceEngine::kNumParts) return false;
     bool here = false;
     {
-        // With a load under way the click is about what comes after it, whichever ROM it names.
         const std::lock_guard<std::mutex> loader(loaderMutex);
         const juce::ScopedLock sl(pathLock);
-        here = !requestPending && !loaderBusy
-            && (exbPath.isEmpty() || exbPath == loadedRomPath);
+        const bool loading = requestPending || loaderBusy;
+        const bool isLoaded = exbPath.isEmpty() || exbPath == loadedRomPath;
+        here = !loading && isLoaded;
+        if (!here) {
+            const juce::File f{ exbPath };
+            if (!f.existsAsFile()) {
+                bankMessage = f.getFileName() + " is not there any more";
+                return false;
+            }
+            const juce::String coming = requestPending ? juce::String::fromUTF8(requestedPath.c_str())
+                                                       : loadingRomPath;
+            const bool onItsWay = loading && exbPath == coming;
+            // ONE ROM AT A TIME. Loading another one puts every part on it, so a click meant for part 2
+            // must not do that behind the back of the other fifteen.
+            if (part > 0 && !isLoaded && !onItsWay && loadedRomPath.isNotEmpty()) {
+                bankMessage = "All parts share one ROM. To change it to " + f.getFileNameWithoutExtension()
+                            + ", choose a preset with part 1 selected.";
+                return false;
+            }
+            const auto path = exbPath.toStdString();
+            if (picksPath != path) partPicks.fill(-1);
+            picksPath = path;
+            if (part > 0) partPicks[static_cast<std::size_t>(part)] = presetIndex;
+            if (part == 0 || !onItsWay) {
+                // Asked for twice is asked for once: what is already waiting keeps what it was for.
+                const bool again = requestPending && requestedPath == path;
+                if (!again) { requestedPreset = -1; requestedAll = false; }
+                if (part == 0) requestedPreset = presetIndex;
+                requestedPath  = path;
+                requestPending = true;
+            }
+        }
     }
     if (here) return setPartPreset(part, presetIndex);
-    chooseRom(exbPath, presetIndex);
+    loaderCv.notify_one();
     return false;
 }
 
@@ -1296,8 +1344,10 @@ void ProteusEmuProcessor::requestBankLoad(const juce::File& fileOrDir, int prese
     {
         const std::lock_guard<std::mutex> lock(loaderMutex);
         requestedPath   = fileOrDir.getFullPathName().toStdString();
-        requestedPreset = presetIndex;
+        requestedPreset = juce::jmax(0, presetIndex);
+        requestedAll    = true;
         requestPending  = true;
+        partPicks.fill(-1);
     }
     loaderCv.notify_one();
 }
@@ -1375,13 +1425,15 @@ void ProteusEmuProcessor::loaderThreadMain()
 {
     for (;;) {
         std::string path;
-        int preset = 0;
+        int  preset = 0;         // for part 1; -1 leaves it where it is
+        bool all    = true;      // every part goes to it, even when the ROM is already loaded
         {
             std::unique_lock<std::mutex> lock(loaderMutex);
             loaderCv.wait(lock, [this] { return requestPending || loaderQuit; });
             if (loaderQuit) return;
             path           = requestedPath;
             preset         = requestedPreset;
+            all            = requestedAll;
             requestPending = false;
             loaderBusy     = true;
         }
@@ -1405,7 +1457,20 @@ void ProteusEmuProcessor::loaderThreadMain()
             ~Done()
             {
                 set({});
-                const std::lock_guard<std::mutex> lock(owner.loaderMutex);
+                // Clicks for the other parts that came while this was loading.
+                std::unique_lock<std::mutex> lock(owner.loaderMutex);
+                while (std::any_of(owner.partPicks.begin(), owner.partPicks.end(), [](int p) { return p >= 0; })
+                       && !owner.loaderQuit && !owner.requestPending) {
+                    const auto picks = owner.partPicks;
+                    const auto from  = owner.picksPath;
+                    owner.partPicks.fill(-1);
+                    lock.unlock();
+                    if (owner.getLoadedRomPath().toStdString() == from)
+                        for (int part = 1; part < proteus::VoiceEngine::kNumParts; ++part)
+                            if (const int pick = picks[static_cast<std::size_t>(part)]; pick >= 0)
+                                owner.publishPartPreset(part, pick);
+                    lock.lock();
+                }
                 owner.loaderBusy = false;
             }
         } done{ setLoading, *this };
@@ -1445,9 +1510,17 @@ void ProteusEmuProcessor::loaderThreadMain()
         }
 
         // A NEWER CLICK WINS. Checked wherever a load can still be dropped for nothing.
-        const auto superseded = [this] {
+        // The same ROM clicked again is not newer, only more impatient: it keeps the load and takes the
+        // preset. Restarting would make every extra click cost the whole wait again.
+        const auto superseded = [&] {
             const std::lock_guard<std::mutex> lock(loaderMutex);
-            return requestPending || loaderQuit;
+            if (loaderQuit) return true;
+            if (!requestPending) return false;
+            if (requestedPath != path || given.isDirectory()) return true;
+            if (requestedPreset >= 0) preset = requestedPreset;
+            all            = all || requestedAll;
+            requestPending = false;
+            return false;
         };
 
         const auto stamp = static_cast<std::uint64_t>(exb.getSize()) * 1000003u
@@ -1478,13 +1551,41 @@ void ProteusEmuProcessor::loaderThreadMain()
                 say(exb.getFileName() + ": " + juce::String(error));
                 continue;
             }
-            if (superseded()) continue;
         }
+        if (superseded()) continue;
 
         const auto& incoming   = reuse ? *liveBank : *bank;
         const auto presetCount = static_cast<int>(incoming.presets().size());
         if (presetCount == 0) {
             say(exb.getFileName() + ": no presets");
+            continue;
+        }
+        const auto describe = [&exb](const proteus::Bank& from, int at) {
+            juce::String text = exb.getFileNameWithoutExtension() + ", preset " + juce::String(at)
+                              + " \"" + juce::String(from.presets()[static_cast<std::size_t>(at)]
+                                                         .name)
+                              + "\", " + juce::String(static_cast<int>(from.presets().size())) + " presets, "
+                              + juce::String(static_cast<int>(from.resolvedSampleCount()))
+                              + "/" + juce::String(static_cast<int>(from.declaredSampleCount()))
+                              + " samples";
+            if (!from.diagnostics().empty())
+                text += ", " + juce::String(static_cast<int>(from.diagnostics().size()))
+                      + " diagnostics";
+            return text;
+        };
+
+        // The loaded ROM, and a click rather than a session or a folder: part 1 moves, if it was asked to,
+        // and the other fifteen stay where they are.
+        if (reuse && !all) {
+            if (preset < 0 || preset >= presetCount) continue;
+            proteus::calibratePreset(*liveBank, static_cast<std::size_t>(preset), levelState(), &loaderStop);
+            const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
+            const EditPublish publishing{ *this };
+            if (!publishPartPreset(0, preset)) continue;
+            publishPresetToParameters(preset);
+            publishEditBaseline(preset);
+            stockArpWanted.store(true, std::memory_order_release);
+            say(describe(*liveBank, preset));
             continue;
         }
         const int index = (preset >= 0 && preset < presetCount) ? preset : 0;
@@ -1504,11 +1605,11 @@ void ProteusEmuProcessor::loaderThreadMain()
             if (levelFile(levelKey).loadFileAsData(saved))
                 proteus::restoreLevels(*bank, levelKey, static_cast<const std::uint8_t*>(saved.getData()), saved.getSize());
         }
-        proteus::calibratePreset(reuse ? *liveBank : *bank, static_cast<std::size_t>(index), levelState());
+        proteus::calibratePreset(reuse ? *liveBank : *bank, static_cast<std::size_t>(index), levelState(), &loaderStop);
         // A restored session opens on its parts' own presets and not on this one.
         for (const auto& wanted : pendingPartPreset)
             if (const int w = wanted.load(std::memory_order_acquire); w >= 0 && w < presetCount)
-                proteus::calibratePreset(reuse ? *liveBank : *bank, static_cast<std::size_t>(w), levelState());
+                proteus::calibratePreset(reuse ? *liveBank : *bank, static_cast<std::size_t>(w), levelState(), &loaderStop);
 
         const std::lock_guard<std::recursive_mutex> bankLock(bankMutex);
         if (!reuse) {
@@ -1563,6 +1664,8 @@ void ProteusEmuProcessor::loaderThreadMain()
         if (pendingPartPreset[0].load(std::memory_order_acquire) < 0) {
             publishPresetToParameters(index);
             publishEditBaseline(index);
+            // Its arpeggiator too, but from the message thread, which owns the pattern.
+            stockArpWanted.store(true, std::memory_order_release);
         }
 
         // A RELOADED SESSION PUTS ITS OWN PATCHES BACK. The sixteen-everywhere publish above is
@@ -1572,17 +1675,7 @@ void ProteusEmuProcessor::loaderThreadMain()
         // the publish it has to beat, and consumed once.
         applyPendingPartPresets();
 
-        juce::String text = exb.getFileNameWithoutExtension() + ", preset " + juce::String(index)
-                          + " \"" + juce::String(published->presets()[static_cast<std::size_t>(index)]
-                                                     .name)
-                          + "\", " + juce::String(presetCount) + " presets, "
-                          + juce::String(static_cast<int>(published->resolvedSampleCount()))
-                          + "/" + juce::String(static_cast<int>(published->declaredSampleCount()))
-                          + " samples";
-        if (!published->diagnostics().empty())
-            text += ", " + juce::String(static_cast<int>(published->diagnostics().size()))
-                  + " diagnostics";
-        say(text);
+        say(describe(*published, index));
         if (!reuse) startLevels();
     }
 }
@@ -1743,7 +1836,7 @@ void ProteusEmuProcessor::getStateInformation(juce::MemoryBlock& destData)
     {
         juce::StringArray indices;
         for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
-            indices.add(juce::String(partPreset[static_cast<std::size_t>(part)]));
+            indices.add(juce::String(partPreset[static_cast<std::size_t>(part)].load()));
         root.setProperty(kPartPresetsKey, indices.joinIntoString(","), nullptr);
     }
 
@@ -1821,6 +1914,7 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
     // here would be overwritten by it. Parked instead, and drained by the loader the moment after
     // that publish; if no load follows, it is applied against the live bank a few lines down.
     bool havePendingPartPresets = false;
+    stockArpWanted.store(false, std::memory_order_release);      // the session's own pattern wins
     if (root.hasProperty(kPartPresetsKey)) {
         const auto list = juce::StringArray::fromTokens(
             root.getProperty(kPartPresetsKey).toString(), ",", "");
@@ -1978,7 +2072,8 @@ void ProteusEmuProcessor::applyPresetArp(int presetIndex)
     // `.syx` counterpart in the folder simply leaves the arp alone, which is the right thing: a
     // player who has chosen a pattern does not want it silently cleared by a preset that has
     // nothing to say about the arpeggiator.
-    const PresetArpEntry* stock = findPresetArp(*index, stockArp.presetName);
+    const PresetArpEntry* stock = findPresetArp(*index, stockArp.presetName,
+                                               juce::String(presets[static_cast<std::size_t>(presetIndex)].dumpRom));
     if (stock == nullptr) return;
 
     stockArp.found    = true;

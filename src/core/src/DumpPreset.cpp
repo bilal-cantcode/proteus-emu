@@ -158,7 +158,7 @@ void applyDumpLayer(const DumpLayer& d, LayerParams& e) noexcept {
                                 static_cast<std::uint8_t>(d.cord[i].dest & 0xFF),
                                 static_cast<float>(std::clamp<int>(d.cord[i].amount, -100, 100)) };
 
-    if (d.bendRange >= 0) e.pitchBendUpSemis = e.pitchBendDownSemis = d.bendRange;
+    if (d.bendRange >= 0) e.pitchBendUpSemis = e.pitchBendDownSemis = static_cast<float>(std::min<int>(d.bendRange, 24));
     else                  e.pitchBendUpSemis = e.pitchBendDownSemis = -1.0f;
     OscillatorParams& osc     = e.oscillator;
     osc.glideSecondsPerOctave = glideSecondsFromRate(static_cast<float>(d.glideRate));

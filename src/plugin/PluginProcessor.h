@@ -170,7 +170,8 @@ public:
     /// asking for another ROM abandons the one in progress.
     void chooseRom(const juce::String& exbPath, int presetIndex = 0);
     /// What a click on a preset in the picker means: the part goes to it at once if its ROM is the loaded
-    /// one, and otherwise the ROM is loaded on that preset. True when it has already happened.
+    /// one. For part 1 another ROM is loaded on that preset, which moves every part to it; for the others
+    /// that is refused with a message. True when it has already happened.
     bool choosePreset(const juce::String& exbPath, int part, int presetIndex);
     /// Leaves both effects processors out. For the host rig, where a check is about when notes stop.
     void setEffectsOffForTest(bool off) noexcept { effectsOff.store(off, std::memory_order_relaxed); }
@@ -412,7 +413,12 @@ private:
     std::mutex loaderMutex;
     std::condition_variable loaderCv;
     std::string requestedPath;                            ///< guarded by loaderMutex
-    int requestedPreset{ 0 };                             ///< guarded by loaderMutex
+    int requestedPreset{ 0 };                             ///< guarded by loaderMutex; -1 leaves part 1 alone
+    bool requestedAll{ true };                            ///< guarded by loaderMutex; every part, or only part 1
+    std::string picksPath;                                ///< guarded by loaderMutex; the ROM `partPicks` is about
+    std::array<int, proteus::VoiceEngine::kNumParts> partPicks{};   ///< guarded by loaderMutex; -1 is none
+    std::atomic<bool> loaderStop{ false };
+    std::atomic<bool> stockArpWanted{ false };            ///< the loaded preset's arpeggiator is still to be applied
     bool requestPending{ false };                         ///< guarded by loaderMutex
     bool loaderQuit{ false };                             ///< guarded by loaderMutex
     bool loaderBusy{ false };                             ///< guarded by loaderMutex; a request is being carried out
@@ -732,8 +738,8 @@ private:
     /// Applies and clears anything `pendingPartPreset` is holding. Loader/message threads.
     void applyPendingPartPresets();
 
-    /// Which preset each part is pointed at. Message thread only; -1 means "nothing published".
-    std::array<int, proteus::VoiceEngine::kNumParts> partPreset{};   ///< filled with -1 in the constructor
+    /// Which preset each part is pointed at. Written under `bankMutex`; -1 means "nothing published".
+    std::array<std::atomic<int>, proteus::VoiceEngine::kNumParts> partPreset{};   ///< filled with -1 in the constructor
     /// Pushes the note-on-latched parameters into the engine. Audio thread ONLY — the engine's
     /// default envelope is read by noteOn() on this same thread, so writing it here is ordered
     /// against every reader and is not a race. Doing it from the message thread would be.

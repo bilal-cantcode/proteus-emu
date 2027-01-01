@@ -1585,6 +1585,18 @@ preset before showing any, and a walk of the whole banks folder on every load.
 `midi-panic-host` measure when notes stop, so they run with the effects out. All Sound Off (CC 120) fades
 the effects as well; All Notes Off lets them ring, because hosts send it on every stop.
 
+**Reviewed (Fable), and what it found.** Clicking a preset again while its ROM loaded restarted the load, so
+four clicks took four times as long; it now keeps the load and takes the last preset. A click for part 2 in
+another ROM, or during a load, moved all sixteen parts; now only that part moves, and another ROM is refused
+with a message unless part 1 is selected. Found while fixing those: a preset chosen from another ROM came
+without its arpeggiator. `proteus_hostrig romclicks` covers all three. A dump now has to come from a ROM that
+makes up at least a tenth of the bank (five presets had taken a stranger's settings). Thread and address
+sanitizers are clean over random clicks against a live audio thread.
+
+LEFT AS IT IS: a preset never measured before is measured when clicked, on the message thread: 45 ms on
+average and 153 at worst on an M4, only until the background pass has been through that ROM once. A Pi will
+need it moved.
+
 **Still not done:** function generators, assign groups, envelope repeat, tempo-based envelopes, per-layer
 chorus amount (21% of layers), real-time crossfade windows, linked presets (likely what the PX-7 kits are).
 All parts share one ROM at a time. **There is still no recording of the real instrument.**

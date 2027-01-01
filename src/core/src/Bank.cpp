@@ -450,6 +450,7 @@ bool Bank::load(const std::string& exbPath, std::string& error, const DumpLibrar
     for (const TocEntry& entry : container.toc)
         if (entry.tag == tags::E5P1) presetNames.push_back(entry.name);
     presets_.reserve(presetNames.size());
+    presetTotal_ = presetNames.size();
     dumpOrigin_.clear();
     if (dumps_ != nullptr) dumpOrigin_ = dumps_->originOf(presetNames);
 
@@ -584,7 +585,10 @@ bool Bank::parsePreset(const ByteView& view, const Chunk& chunk, const TocEntry&
             // original dump; what the converter folded in from the instrument stays. A layer with no
             // counterpart in the dump keeps its own settings.
             if (dumps_ != nullptr)
-                if (const auto match = dumps_->find(preset.name, params.layers, dumpOrigin_); match.preset != nullptr) {
+                if (const auto match = dumps_->find(preset.name, params.layers, dumpOrigin_);
+                    // From a ROM this bank is made of. A name and an open filter can agree by chance.
+                    match.preset != nullptr
+                    && static_cast<std::size_t>(dumpOrigin_[match.preset->rom]) * 10 >= presetTotal_) {
                     for (std::size_t i = 0; i < params.layers.size(); ++i)
                         if (match.layerFor[i] >= 0)
                             applyDumpLayer(match.preset->layer[match.layerFor[i]], params.layers[i]);

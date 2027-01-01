@@ -131,6 +131,8 @@ void checkSustain(Report&, const Options&);
 void checkGlide(Report&, const Options&);
 /// Effects reach the output and can be turned off; big chords stay under full scale.
 void checkEffects(Report&, const Options&);
+/// Clicks as they really come: twice, four times, for part 2, in another ROM, while one is loading.
+void checkRomClicks(Report&, const Options&);
 /// Not a check: records presets through the whole plugin, for a person to listen to. PROTEUS_RIG_PRESETS
 /// is a comma-separated list of names or numbers; one WAV, in the working directory.
 void recordClips(Report&, const Options&);
