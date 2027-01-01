@@ -260,7 +260,7 @@ bool buildTable() {
         m.fitErrorDb = -1.0f;
     }
 
-    // --- tier A, the 13 conventional types. Textbook, not approximations. -----
+    // --- tier A, the conventional types. Textbook, not approximations. ---------
     {   // 1 Smooth, 2-pole LPF
         FilterModel& m = g_models[1]; applyConventional(m);
         m.a = lpFrame(kBw2, 1); m.b = m.a;

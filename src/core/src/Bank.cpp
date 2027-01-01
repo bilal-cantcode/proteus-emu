@@ -148,7 +148,7 @@ float mostItCouldRise(const LayerProgram& program) noexcept {
         if (m.qIsGain)         filter = std::pow(10.0f, 0.05f * std::max(0.0f, 47.6f * resonance - 24.0f));
         else if (m.cls == FilterClass::VOW) filter = 5.0f + 4.0f * resonance;
         else if (m.qStops > 0) filter = 3.0f + 4.0f * resonance;      // the peaky ones
-        else                   filter = 1.2f + 6.0f * resonance;
+        else                   filter = 1.0f + 7.0f * resonance;
     }
     return amp * filter;
 }

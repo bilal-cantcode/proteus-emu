@@ -17,11 +17,11 @@ Orders: 2-pole (3), 4-pole (3), 6-pole (11), 12-pole (33)
 
 | Tier | Count | Meaning |
 |---|---|---|
-| A exact | 13 | Conventional topology — textbook, not an approximation. |
+| A exact | 12 | Conventional topology — textbook, not an approximation. |
 | B high | 19 | Target is a documented thing (vowel formants / parametric EQ with a stated dB range and bandwidth). Designable well without hearing the hardware. |
-| C needs measurement | 18 | Bespoke. Pole count and class known; actual pole placement and Q behaviour not derivable from prose. |
+| C needs measurement | 19 | Bespoke. Pole count and class known; actual pole placement and Q behaviour not derivable from prose. |
 
-**64% buildable properly from documentation alone.** The remaining 18 are the characterful ones.
+**62% buildable properly from documentation alone.** The remaining 19 are the characterful ones.
 
 Priority order comes from the data, not taste: 11,904 presets each name a filter index, so once the
 preset parser lands we compute which types the library actually uses and rank tier C by that.
@@ -40,7 +40,7 @@ preset parser lands we compute which types the library actually uses and rank ti
 | 10 | Deeper | 4-pole | HPF | A |
 | 11 | Band-pass1 | 2-pole | BPF | A |
 | 12 | Band-pass2 | 4-pole | BPF | A |
-| 13 | ContraBand | 6-pole | BPF | A |
+| 13 | ContraBand | 6-pole | BPF | C |
 | 14 | Swept1>1oct | 6-pole | EQ+ | B |
 | 15 | Swept2>1oct | 6-pole | EQ+ | B |
 | 16 | Swept3>1oct | 6-pole | EQ+ | B |
@@ -97,6 +97,67 @@ cutoff curve for each class, which `applyAxis` in `FilterModel.cpp` uses:
 On the swept EQs the Q parameter is the band's gain, -24 to +23.6 dB. The specification gives no
 curve for the 12-pole types, so those use their class's.
 
-**What is ours and not E-MU's:** the shapes of the 34 types beyond the 13 conventional ones and the
-three first vowels. They have the right class, pole count and axis and are designed to sound like
-their description, not measured.
+**What is ours and not E-MU's:** every shape that is not one of the twelve textbook ones. They have
+the right class, pole count and axis, and they do what the manual says they do. They are not measured
+against a unit, because there is no recording of one.
+
+---
+
+## What each one has to do
+
+The manual's line on each filter, in our own words and as something that can be measured.
+`tests/unit/test_zplane.cpp` measures all of it, tag `[brief]`, at low, middle and high Freq and at both
+ends of Q. "Layers" is how many audible layers of the 17 ROMs use it.
+
+| # | Filter | Layers | Claim under test |
+|---|---|---|---|
+| 4 | MegaSweepz | 208 | Steep low-pass; hard peak with Q; the passband does not sink when Q rises |
+| 5 | EarlyRizer | 526 | Analogue-style low-pass, hot peak, and the lows come up with Q |
+| 6 | Millennium | 242 | No peaks at Q 0, three separate spikes at full Q |
+| 7 | KlubKlassik | 49 | More than 15 dB between the peak at Q 0 and at full Q |
+| 8 | BassBox-303 | 195 | Lows lifted at every Q; thin peak at high Q |
+| 13 | ContraBand | 1371 | A band-pass whose dip moves against its peak; they cross halfway up Freq |
+| 14-16 | Swept EQs | 1335 | -24 to +23.6 dB; one, two or three octaves wide at the bottom, one at the top |
+| 17 | DJAlkaline | 115 | One ringing band; Q moves its pitch two octaves and not its height |
+| 18 | AceOfBass | 410 | Bass against treble falls steadily from a boost to a cut as Freq rises |
+| 19 | TB-OrNot-TB | 13 | Resonant low-pass that gains bass with Q instead of losing it |
+| 20 | BolandBass | 74 | Bass boost the same at any Freq and Q; Q lifts the mid range |
+| 21 | BassTracer | 8 | Bass boost at low Q; at Q 115 a strong peak at the cutoff instead |
+| 22 | RogueHertz | 295 | Bass and mid range both lifted; Q is a hump over half an octave wide |
+| 23 | RazorBlades | 11 | Five or more cuts; the bands cut at one end of Q pass at the other |
+| 24 | RadioCraze | 14 | 25 dB down at 80 Hz and at 15 kHz |
+| 25, 26 | AahAyEeh, Ooh-To-Aah | 298 | Formants on the named vowels at each end of Freq; Q lowers them all |
+| 27 | MultiQVox | 38 | Q alone changes the vowel |
+| 28-30 | Ooh-To-Eee, TalkingHedz, Eeh-To-Aah | 200 | Named vowels at each end; Q makes them peakier, and adds peaks on 29 |
+| 31 | UbuOrator | 66 | Almost no peaks at Q 0; aah to uh with Q up |
+| 32 | DeepBouche | 20 | "ou" to "est"; peakier with Q |
+| 33, 34 | PhazeShift1, 2 | 800 | Three notches, moved by Freq, deepened by Q; the two differ in where |
+| 35 | FreakShifta | 13 | Five notches that close up as Freq rises; a ring at high Q |
+| 36 | CruzPusher | 6 | Nearly flat at Q 0; harmonics 1, 2 and 3 stand up at high Q |
+| 37 | FlangerLite | 361 | Three notches at 1, 3 and 5; Freq moves them and the gap; Q is depth |
+| 38 | AngelzHairz | 25 | Six odd-harmonic notches, gentler; nothing boosted |
+| 39 | DreamWeava | 10 | Freq moves it down at low Q and up at high Q |
+| 40 | MeatyGizmo | 89 | Three peaks below the middle of Q, the same bands cut above it |
+| 41 | DeadRinger | 25 | Rings at least 15 dB at every Q; Q changes the intervals |
+| 42 | ZoomPeaks | 7 | No bottom; three tall narrow peaks between 500 Hz and 4 kHz |
+| 43 | AcidRavage | 31 | No peak at Q 0, more than 18 dB of it at full Q |
+| 44 | BassOMatic | 28 | Lows lifted; clean until the top of Q, over 10% distortion there |
+| 45 | LucifersQ | 38 | At least 8 dB hotter through Q 44-86 than at either end |
+| 46 | ToothComb | 46 | Six harmonics of one pitch, moving together, strongest at middle Q |
+| 47 | EarBender | 46 | Strong middle with a second formant; harsher with Q |
+| 48 | FuzziFace | 11 | Over 10% distortion at any Q; Q is an 18 dB mid-range tone control |
+| 49 | BlissBatz | 556 | Three notches with a peak in each gap, both stronger with Q |
+| 50 | KlangKling | 8 | A flanger with a ring that Q tunes over two octaves |
+
+**Judgement calls, where the manual leaves room.** The notches of the phasers and flangers are 11 dB
+deep at Q 0, because most presets that use them store Q 0 and a flat phaser would be no phaser.
+AceOfBass boosts at the bottom of Freq and cuts at the top, the order the manual gives the words in; most
+of its presets sit at the top. FreakShifta, CruzPusher and TB-OrNot-TB have almost no description and
+are mostly ours.
+
+**How a model is written.** `FilterModel` holds two frames that Freq morphs between. On most of these Q
+is not a resonance, so a model may give its frames at up to four positions of Q and the note takes the
+blend at its own (`QStop`). A section can also be fixed in place or made to run against Freq (`track`),
+and can state its height in dB (`peak`).
+
+**The picture.** `tools/filterplot` draws all fifty responses on one page.
