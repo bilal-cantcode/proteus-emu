@@ -37,7 +37,6 @@ constexpr float kBw12[6] = { 0.50431448f, 0.54119610f, 0.63023621f,
 // 1 + Q^2 * delta^2 = 2^(1/n) with delta = sqrt(2) - 1/sqrt(2), so delta^2 = 1/2.
 constexpr float kBp1 = 1.41421356f;   // n = 1  ->  2-pole
 constexpr float kBp2 = 0.91018027f;   // n = 2  ->  4-pole
-constexpr float kBp3 = 0.72100096f;   // n = 3  ->  6-pole
 
 inline float dbLin(float db) { return std::pow(10.0f, db * 0.05f); }
 
@@ -303,12 +302,6 @@ bool buildTable() {
         m.a = bpFrame(kBp2, 2); m.b = m.a;
         m.makeupGainDb = 3.4f;
     }
-    {   // 13 ContraBand, 6-pole BPF, one octave wide
-        FilterModel& m = g_models[13]; applyConventional(m);
-        m.a = bpFrame(kBp3, 3); m.b = m.a;
-        m.makeupGainDb = 2.9f;
-    }
-
     // --- everything that is not a textbook shape. The name, class, pole count and the
     // meaning of Q come from the owner's manual; the numbers are ours. Each line of docs/07's
     // "what each one has to do" table is what the matching entry here is built to meet.
@@ -349,6 +342,12 @@ bool buildTable() {
     // One section cannot cut more than about two octaves (its poles would have to split and stop ringing), so at
     // the bottom of those sweeps the three stand side by side instead of on top of one another.
     swept(14, kBp1, 1); swept(15, 0.95f, 1.4f); swept(16, 0.9f, 2.0f);
+
+    // 13 ContraBand: a band-pass with a dip that moves the OPPOSITE way. They cross halfway up Freq,
+    // where the dip splits the band in two. Filed under the textbook shapes until the manual was
+    // read: it is the one band-pass E-MU calls novel, and the most used of all the unusual types.
+    design(13, { still(0, frame({ bp(1,0.8f,1), bell(1,2.2f,8), follow(-1, bell(1.07f,1.6f,-30)) })),
+                 still(1, frame({ bp(1,0.8f,1), bell(1,7,20),   follow(-1, bell(1.07f,1.6f,-30)) })) });
 
     // --- the 12-pole low-passes ------------------------------------------------------------------
     // 4 MegaSweepz: as steep as twelve poles go, level passband, one hard peak.
@@ -511,12 +510,13 @@ bool buildTable() {
                  still(1, frame({ lp(1,0.60f), lp(1,24.0f), fixedAt(lowShelf(0.12f,0.7f,4)) })) });
     // 44 BassOMatic: lifted lows, and the top of Q runs the whole thing into clipping.
     const auto omatic = [&](float q01, float q, float out) {
-        SectionFrame last = fixedAt(bell(1, 0.7f, 0));
-        last.gain = out;
+        const SectionFrame flat = fixedAt(bell(1, 0.7f, 0));
+        SectionFrame last = flat;
+        last.gain = out;                 // after the last clip, which would otherwise hold it down
         return still(q01, frame({ fixedAt(lowShelf(0.15f,0.7f,7)), fixedAt(lowShelf(0.08f,0.7f,4)),
-                                  lp(1,0.6f), lp(1,q), last }));
+                                  lp(1,0.6f), lp(1,q), flat, last }));
     };
-    design(44, { omatic(0, 1.2f, 1), omatic(0.75f, 4, 1), driven(3, omatic(1, 6, 3.5f)) });
+    design(44, { omatic(0, 1.2f, 1), omatic(0.75f, 4, 1), driven(3, omatic(1, 6, 2.6f)) });
     // 45 LucifersQ: the violence is in the middle of Q; both ends are tamer.
     const auto lucifer = [&](float q01, float db, float q) {
         return still(q01, frame({ lp(1.4f,0.6f), lp(1.4f,1), bell(0.71f,q,db), bell(0.84f,q,db),

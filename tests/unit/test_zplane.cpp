@@ -274,7 +274,8 @@ TEST_CASE("conventional types hit the textbook figures", "[zplane][response]") {
         { 1,  "Smooth",     2, 'L' }, { 2,  "Classic",    4, 'L' },
         { 3,  "Steeper",    6, 'L' }, { 9,  "Shallow",    2, 'H' },
         { 10, "Deeper",     4, 'H' }, { 11, "Band-pass1", 2, 'B' },
-        { 12, "Band-pass2", 4, 'B' }, { 13, "ContraBand", 6, 'B' }
+        { 12, "Band-pass2", 4, 'B' }
+        // 13 is not here: ContraBand is not a textbook band-pass. See "brief: ContraBand".
     };
 
     std::printf("\n[conventional]  f0 = 1000 Hz, Q knob at 0 (= the designed alignment)\n");
@@ -1332,6 +1333,28 @@ TEST_CASE("brief: the 12-pole low-passes", "[zplane][brief]") {
     }
     // KlubKlassik: a wide spread of Q.
     CHECK(Response(7, 127, 0.5).top() - Response(7, 0, 0.5).top() > 15.0);
+}
+
+TEST_CASE("brief: ContraBand's dip runs against its peak", "[zplane][brief]") {
+    for (double q : { 0.0, 64.0, 127.0 }) {
+        double lastPeak = 0.0, lastDip = 1e9;
+        for (double f : { 0.25, 0.4, 0.6, 0.75 }) {
+            const Response r(13, q, f);
+            const auto d = r.dips(3);
+            INFO("Freq " << f << " Q " << q);
+            REQUIRE(d.size() == 1);
+            CHECK(r.topHz() > lastPeak * 1.2);
+            CHECK(d[0] < lastDip / 1.2);
+            CHECK((f < 0.5) == (d[0] > r.topHz()));          // they have passed each other by 0.6
+            CHECK(r.at(35) < r.top() - 15.0);                // still a band-pass
+            CHECK(r.at(19000) < r.top() - 15.0);
+            lastPeak = r.topHz();
+            lastDip = d[0];
+        }
+        const auto split = Response(13, q, 0.5);
+        CHECK(split.peaks(6).size() == 2);                   // and where they meet, a hole
+        CHECK(near(split.dips(6).at(0), 1040, 0.15));
+    }
 }
 
 TEST_CASE("brief: swept EQs boost and cut 24 dB at the widths in their names", "[zplane][brief]") {
