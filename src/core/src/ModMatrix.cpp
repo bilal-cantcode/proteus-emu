@@ -216,6 +216,30 @@ bool isNoteOnSource(ModSource s) noexcept {
     }
 }
 
+bool isModSourceLive(ModSource s) noexcept {
+    switch (s) {
+        case ModSource::ReleaseVelocity:
+        case ModSource::PresetLagOut:
+        case ModSource::PresetRampOut:
+        case ModSource::ProcFlipFlop:
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool isModDestLive(ModDest d) noexcept {
+    switch (d) {
+        case ModDest::ChorusAmount:
+        case ModDest::SampleLoop:
+        case ModDest::RealtimeCrossfade:
+        case ModDest::ProcFlipFlop:
+            return false;
+        default:
+            return true;
+    }
+}
+
 ModRate modDestRate(ModDest d) noexcept {
     switch (d) {
         // The manual marks these note-on, with a leading apostrophe on its own list for the two

@@ -62,6 +62,8 @@ std::vector<Entry> enumerateAll()
     for (int m = 1; m <= p::kNumMacros; ++m)
         collect(p::kMacroSpecs, p::kNumMacroSpecs, 0, 0, m, "rt" + std::to_string(m));
 
+    collect(p::kPerformanceSpecs, p::kNumPerformanceSpecs, 0, 0, 0, "perf");
+
     return out;
 }
 

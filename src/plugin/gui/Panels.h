@@ -190,6 +190,9 @@ public:
     /// 0 macros, 1 amp envelope, 2 filter envelope. Out of range is ignored.
     void setPage(int page);
     [[nodiscard]] int page() const noexcept { return activePage; }
+    /// The envelope pages edit part 1, like the Synth page, so they go insensitive with it when the
+    /// player selects another part. The macros follow the selection and stay live.
+    void setEnvelopePagesEnabled(bool enabled);
 
 private:
     /// One page's controls. `subLabels` carries the macros' CC readout and is empty elsewhere,
@@ -209,6 +212,7 @@ private:
     std::array<Page, 3> pages;
     std::array<std::unique_ptr<juce::TextButton>, 3> tabs;
     int activePage{ 0 };
+    bool envelopesEnabled{ true };
     std::vector<std::unique_ptr<juce::ParameterAttachment>> ccWatches;
     std::array<std::atomic<int>, params::kNumMacros> ccValues{};
 };

@@ -882,7 +882,9 @@ TEST_CASE("a preset loads, resolves and plays", "[voice][engine][banks]") {
     CHECK(bank->presets()[0].trimGain > 0.0f);
     //   * and the layers' own filters. Code 1 is Smooth, a 2-pole low-pass, and these layers store
     //     cutoff 0 with the preset's knob A patched to the cutoff. This number is what that plays.
-    CHECK(peakOf(left) == Catch::Approx(0.3405).epsilon(0.02));
+    //   * and layer 4's Transpose of +7, which plays it a fifth up. It used to double the others at
+    //     the unison, for a peak of 0.3405.
+    CHECK(peakOf(left) == Catch::Approx(0.3090).epsilon(0.02));
 
     engine.noteOff(69);
     engine.render(left.data(), right.data(), 4800);
@@ -1589,9 +1591,11 @@ TEST_CASE("the engine routes the filter to every voice it owns", "[voice][filter
         e.setDefaultEnvelope(EnvShape::ahdsr(0.002f, 0.0f, 0.0f, 1.0f, 0.100f));
         // A preset's layers bring their own filters, so what the player does arrives as an edit.
         PlayerEdits edits;
-        edits.filterType   = type > 0 ? type : -1;
-        edits.filterFreq01 = freq01 - 1.0f;
-        edits.filterQ01    = q01;
+        for (LayerEdits& l : edits.layer) {
+            l.filterType   = type > 0 ? type : -1;
+            l.filterFreq01 = freq01 - 1.0f;
+            l.filterQ01    = q01;
+        }
         e.setPlayerEdits(edits);
         e.noteOn(60, 110);
         std::vector<float> left(static_cast<std::size_t>(n), 0.0f);

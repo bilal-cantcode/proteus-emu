@@ -2,6 +2,7 @@
 
 #include "FilterTypeNames.h"
 #include "ParameterLayout.h"
+#include "gui/Widgets.h"
 #include "PluginEditor.h"
 #include "proteus/ParameterIds.h"
 #include "proteus/PresetArp.h"
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -4595,8 +4597,7 @@ void checkLibrary(Report& report, const Options& opt)
             rig.cc(120, 0);
             rig.renderBlocks(1);
         }
-        const auto& e = proc.playerEditsForTest();
-        if (e.filterType != -1 || e.filterFreq01 != 0.0f || e.filterQ01 != 0.0f) ++editsSeen;
+        if (!(proc.playerEditsForTest() == proteus::PlayerEdits{})) ++editsSeen;
         if (peak > 2.0) ++loud;
         levels.push_back(best);
         if (best < 2.0e-4) silent.push_back(std::to_string(i) + " " + proc.partPresetNameForTest(0));
@@ -4622,8 +4623,86 @@ void checkLibrary(Report& report, const Options& opt)
 }
 
 // ---------------------------------------------------------------------------------------------
-// Do the on-screen filter and envelope knobs change a real preset, and let go of the next one?
+// Does every control on the Synth page change a real preset, on every layer tab, and only its own?
 // ---------------------------------------------------------------------------------------------
+namespace {
+
+/// One setting, in the parameter's own units.
+struct Turn { juce::String id; float value; };
+
+/// A preset and key on which one layer tab is heard alone.
+struct Place { int preset; int layer; int key; };
+
+class EditBench {
+public:
+    explicit EditBench(Rig& r) : rig(r) {}
+
+    /// Plays one key from a reset engine, so that two runs with the same settings are the same run and
+    /// whatever differs between them is drift worth subtracting.
+    std::vector<float> play(const Place& at, const std::vector<Turn>& turns)
+    {
+        auto& proc = rig.processor();
+        proc.setPartPreset(0, at.preset);
+        proc.setArpEnabled(false);
+        for (int l = 1; l <= params::kNumLayers; ++l)
+            if (l != at.layer) rig.setParamValue("part1_l" + juce::String(l) + "_layer_enable", 0.0f);
+        for (const Turn& t : turns) rig.setParamValue(t.id, t.value);
+        rig.prepare(rig.sampleRate(), rig.blockSize());
+        std::vector<float> out;
+        rig.capture = &out;
+        rig.cc(1, 90);                                    // most presets patch the wheel to something
+        rig.noteOn(at.key, 100);
+        rig.renderBlocks(kHeld);
+        rig.noteOff(at.key);
+        rig.renderBlocks(kTail);
+        rig.capture = nullptr;
+        return out;
+    }
+
+    /// How far two runs are apart, as a share of how loud the first is: the larger of the held note
+    /// and the tail after the key comes up, so a release is not averaged away by the note before it.
+    static double apart(const std::vector<float>& a, const std::vector<float>& b)
+    {
+        const std::size_t split = a.size() * kHeld / (kHeld + kTail);
+        const auto rms = [](const std::vector<float>& x, const std::vector<float>* y,
+                            std::size_t from, std::size_t to) {
+            double sum = 0.0;
+            for (std::size_t i = from; i < to; ++i) {
+                const double v = static_cast<double>(x[i])
+                               - (y != nullptr ? static_cast<double>((*y)[i]) : 0.0);
+                sum += v * v;
+            }
+            return std::sqrt(sum / static_cast<double>(std::max<std::size_t>(1, to - from)));
+        };
+        if (a.size() != b.size()) return 0.0;
+        const double held = std::max(1.0e-5, rms(a, nullptr, 0, split));
+        return std::max(rms(a, &b, 0, split) / held,
+                        rms(a, &b, split, a.size())
+                            / std::max(0.05 * held, rms(a, nullptr, split, a.size())));
+    }
+
+    /// The change one turn makes, less three times what two untouched runs differ by.
+    double effect(const Place& at, const std::vector<Turn>& before, std::vector<Turn> turned)
+    {
+        const auto a = play(at, before), b = play(at, before);
+        turned.insert(turned.begin(), before.begin(), before.end());
+        return apart(a, play(at, turned)) - 3.0 * apart(a, b);
+    }
+
+    static double level(const std::vector<float>& x)
+    {
+        double sum = 0.0;
+        for (const float v : x) sum += static_cast<double>(v) * static_cast<double>(v);
+        return x.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(x.size()));
+    }
+
+private:
+    static constexpr int kHeld = 75, kTail = 30;      // 0.4 s and 0.16 s at 256 and 48 kHz
+    Rig& rig;
+};
+
+}  // namespace
+
 void checkPresetEdits(Report& report, const Options& opt)
 {
     if (!opt.realBank) { report.pending("preset-edits", "needs PROTEUS_RIG_BANK"); return; }
@@ -4635,54 +4714,494 @@ void checkPresetEdits(Report& report, const Options& opt)
     }
     auto& proc = rig.processor();
     const int presets = static_cast<int>(proc.getPresetTree().presetCount());
+    EditBench bench{ rig };
+    constexpr double kAudible = 0.01;
+    constexpr std::size_t kPlaces = 8;
 
-    // Attack is measured over the start of the note and release after the key comes up; the rest
-    // over the whole note.
-    struct Knob { const char* id; float to; int from; int blocks; bool afterKeyUp; };
-    static const Knob kKnobs[] = {
-        { "filter_freq",     0.15f, 0, 60, false }, { "filter_type",     0.18f, 0, 60, false },
-        { "volenv_attack",   0.55f, 0, 20, false }, { "volenv_decay",    0.0f,  0, 90, false },
-        { "volenv_sustain",  0.0f,  0, 90, false }, { "volenv_release",  0.6f,  0, 60, true },
-        { "filtenv_amount",  0.0f,  0, 60, false }, { "filtenv_attack",  0.5f,  0, 60, false },
-        { "filtenv_sustain", 0.0f,  0, 90, false },
+    // Where each tab can be heard on its own. Presets with more than four layers are left out here:
+    // their other layers cannot be switched off from the page.
+    std::vector<Place> places[params::kNumLayers];
+    for (int i = 0; i < presets; ++i) {
+        proc.setPartPreset(0, i);
+        const int layers = proc.editableLayerCount();
+        if (layers > params::kNumLayers) continue;
+        for (int l = 1; l <= layers; ++l) {
+            auto& spots = places[l - 1];
+            if (spots.size() >= kPlaces) continue;
+            for (const int key : { 60, 48, 36, 72 })
+                if (EditBench::level(bench.play({ i, l, key }, {})) > 0.005) {
+                    spots.push_back({ i, l, key });
+                    break;
+                }
+        }
+    }
+
+    const auto cordId = [](int layer, int row, const char* end) {
+        return proteus::ui::cordParamId(1, layer, row, end);
     };
-    const auto play = [&](int preset, const Knob* k) {
+    constexpr float kDc     = static_cast<float>(proteus::ModSource::DC);
+    constexpr float kPitch  = static_cast<float>(proteus::ModDest::Pitch);
+    constexpr float kAmpPan = static_cast<float>(proteus::ModDest::AmpPan);
+
+    std::string dead;
+    int controls = 0, rows = 0;
+    double weakest = 1.0e9;
+    std::string weakestName;
+    const auto judge = [&](const std::string& name, double best) {
+        if (best < weakest) { weakest = best; weakestName = name; }
+        if (best < kAudible) dead += (dead.empty() ? "" : ", ") + name;
+    };
+
+    for (int layer = 1; layer <= params::kNumLayers; ++layer) {
+        const auto& spots = places[layer - 1];
+        if (spots.empty()) {
+            dead += " no preset lets L" + std::to_string(layer) + " be heard alone";
+            continue;
+        }
+
+        // --- every knob, menu and switch --------------------------------------------------------
+        for (const auto& spec : params::kLayerSpecs) {
+            const std::string section = spec.section, control = spec.control;
+            if (section == "sample" && control == "index") continue;      // not on the page
+            const juce::String id{ params::makeId(spec, 1, layer) };
+            ++controls;
+
+            // A modulator no cord uses is silent by design, so give it one: cord 24, to Pitch.
+            std::vector<Turn> patched;
+            const auto patch = [&](proteus::ModSource s) {
+                patched = { { cordId(layer, 24, "source"), static_cast<float>(s) },
+                            { cordId(layer, 24, "dest"), kPitch },
+                            { cordId(layer, 24, "amount"), 40.0f } };
+            };
+            if (section == "lfo1") patch(proteus::ModSource::Lfo1Bipolar);
+            if (section == "lfo2") patch(proteus::ModSource::Lfo2Bipolar);
+            if (section == "auxenv") patch(proteus::ModSource::AuxEnvPlus);
+            if (section == "filtenv" && control != "amount") patch(proteus::ModSource::FilEnvPlus);
+            // And a decay needs somewhere lower to go.
+            if (section == "volenv" && control == "decay")
+                patched = { { "part1_l" + juce::String(layer) + "_volenv_sustain", 30.0f } };
+
+            double best = 0.0;
+            for (const Place& at : spots) {
+                if (best >= 0.1) break;
+                proc.setPartPreset(0, at.preset);
+                const float now = proc.getState().getRawParameterValue(id)->load();
+                const float mid = 0.5f * (spec.minValue + spec.maxValue);
+                // To the far end of the control from where the preset leaves it, except where that end
+                // is minutes away.
+                float to = now > mid ? spec.minValue : spec.maxValue;
+                if (spec.type == params::Type::Float && spec.maxValue == 1.0f)
+                    to = now > 0.3f ? 0.0f : 0.5f;
+                if (control == "delay") to = section == "sample" ? 120.0f : 30.0f;
+                if (control == "shape") to = now == 3.0f ? 0.0f : 3.0f;
+                best = std::max(best, bench.effect(at, patched, { { id, to } }));
+            }
+            judge("L" + std::to_string(layer) + " " + section + " " + control, best);
+        }
+
+        // --- every cord row: its amount, its source and its destination ---------------------------
+        const Place& at = spots.front();
+        for (int row = 1; row <= params::kNumCords; ++row) {
+            ++rows;
+            const std::vector<Turn> on{ { cordId(layer, row, "source"), kDc },
+                                        { cordId(layer, row, "dest"), kPitch },
+                                        { cordId(layer, row, "amount"), 20.0f } };
+            const std::string name = "L" + std::to_string(layer) + " cord " + std::to_string(row);
+            judge(name + " amount", bench.effect(at, on, { { cordId(layer, row, "amount"), 60.0f } }));
+            judge(name + " source", bench.effect(at, on, { { cordId(layer, row, "source"), 0.0f } }));
+            judge(name + " dest",   bench.effect(at, on, { { cordId(layer, row, "dest"), kAmpPan } }));
+        }
+    }
+
+    // --- an edit reaches its own layer and no other --------------------------------------------------
+    // The second layer is switched off, so whatever is then done to it must leave the sound of the
+    // first exactly alone.
+    int isolated = 0, leaked = 0;
+    for (const Place& at : places[0]) {
+        proc.setPartPreset(0, at.preset);
+        if (proc.editableLayerCount() < 2) continue;
+        ++isolated;
+        if (bench.effect(at, {}, { { "part1_l2_filter_freq", 20.0f }, { "part1_l2_volenv_attack", 0.6f },
+                                   { "part1_l2_sample_coarse", 7.0f }, { "part1_l2_layer_pan", -60.0f } })
+            > 1.0e-6)
+            ++leaked;
+    }
+
+    // --- the preset's own cords are the ones in the matrix -----------------------------------------
+    // Zeroing a cord the preset uses should be heard. Counted over the routings where it must be: from
+    // a source that is moving in this test, straight into pitch, cutoff, level or pan. A knob stored
+    // at 0 or an untouched pitch wheel adds nothing to begin with.
+    int own = 0, ownHeard = 0;
+    for (const auto& spots : places)
+        for (std::size_t n = 0; n < std::min<std::size_t>(3, spots.size()); ++n)
+            for (int row = 1; row <= params::kNumCords; ++row) {
+                proc.setPartPreset(0, spots[n].preset);
+                const auto raw = [&](const char* end) {
+                    return proc.getState().getRawParameterValue(cordId(spots[n].layer, row, end))->load();
+                };
+                if (raw("source") < 0.5f || raw("dest") < 0.5f || std::abs(raw("amount")) < 5.0f) continue;
+                using S = proteus::ModSource;
+                using D = proteus::ModDest;
+                const auto src = static_cast<S>(juce::roundToInt(raw("source")));
+                const auto dst = static_cast<D>(juce::roundToInt(raw("dest")));
+                const bool moving = (src >= S::KeyPlus && src <= S::VelocityLess) || src == S::ModWheel
+                                 || (src >= S::VolEnvPlus && src <= S::Lfo2Bipolar) || src == S::DC;
+                const bool direct = dst == D::Pitch || dst == D::FinePitch || dst == D::FilterFreq
+                                 || dst == D::AmpVolume || dst == D::AmpPan;
+                if (!moving || !direct) continue;
+                ++own;
+                if (bench.effect(spots[n], {}, { { cordId(spots[n].layer, row, "amount"), 0.0f } }) > 0.001)
+                    ++ownHeard;
+            }
+
+    // --- the performance strip moves every layer, the ones with no tab included ----------------------
+    std::string stripDead;
+    {
+        int big = -1, bigKey = 60;
+        for (int i = 0; i < presets && big < 0; ++i) {
+            proc.setPartPreset(0, i);
+            if (proc.editableLayerCount() <= params::kNumLayers) continue;
+            for (const int k : { 36, 38, 42, 48, 60 })       // layer 0 is no tab, so all four are off
+                if (EditBench::level(bench.play({ i, 0, k }, {})) > 0.005) { big = i; bigKey = k; break; }
+        }
+        for (const auto& spec : params::kPerformanceSpecs) {
+            const juce::String id{ params::makeId(spec) };
+            double best = 0.0;
+            for (const float to : { spec.maxValue * 0.5f, spec.minValue })
+                for (const Place& at : places[0])
+                    if (best < 0.1) best = std::max(best, bench.effect(at, {}, { { id, to } }));
+            if (best < kAudible) stripDead += (stripDead.empty() ? "" : ", ") + id.toStdString();
+        }
+        if (big >= 0
+            && bench.effect({ big, 0, bigKey }, {}, { { "rt_ampenv_attack", 70.0f } }) < kAudible)
+            stripDead += " (layers past the fourth)";
+    }
+
+    // --- an edit ends with its preset, and a session brings it back ------------------------------------
+    const proteus::PlayerEdits none{};
+    proc.setPartPreset(0, places[1].empty() ? 0 : places[1].front().preset);
+    rig.setParamValue("part1_l1_filter_freq", 31.0f);
+    rig.setParamValue("part1_l2_sample_coarse", 5.0f);
+    rig.setParamValue("part1_l2_cord03_amount", 77.0f);
+    rig.setParamValue("rt_ampenv_release", 20.0f);
+    rig.renderBlocks(2);
+    const proteus::PlayerEdits made = proc.playerEditsForTest();
+    juce::MemoryBlock saved;
+    proc.getStateInformation(saved);
+    proc.setPartPreset(0, presets - 1);
+    rig.renderBlocks(2);
+    const bool ends = !(made == none) && proc.playerEditsForTest() == none;
+
+    const auto comesBack = [&](const juce::File& startWith) {
+        Rig other{ startWith };
+        juce::String m;
+        if (startWith != juce::File{} && !other.waitForBank(60000, m)) return false;
+        other.processor().setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+        if (!other.waitForBank(60000, m)) return false;
+        other.prepare(48000.0, 256);
+        other.renderBlocks(2);
+        return other.processor().playerEditsForTest() == made;
+    };
+    const bool backSameBank   = comesBack(opt.bankDir);
+    const bool backFreshStart = comesBack(juce::File{});
+
+    // --- a session from before the layers could be edited apart -----------------------------------------
+    // Layer 1's filter and envelope knobs moved every layer then, and nothing read the cords, which sat at
+    // Off. Loaded now, the one must still reach every layer and the other must not count as edits.
+    bool oldSession = false;
+    {
+        proc.setPartPreset(0, places[1].empty() ? 0 : places[1].front().preset);
+        rig.setParam("part1_l1_volenv_attack", rig.getParam("part1_l1_volenv_attack") + 0.25f);
+        juce::MemoryBlock block;
+        proc.getStateInformation(block);
+        auto xml = juce::AudioProcessor::getXmlFromBinary(block.getData(), static_cast<int>(block.getSize()));
+        if (xml != nullptr) {
+            xml->setAttribute("stateVersion", 3);
+            if (auto* tree = xml->getChildByName("params"))
+                for (int i = tree->getNumChildElements(); --i >= 0;) {
+                    auto* p = tree->getChildElement(i);
+                    const auto id = p->getStringAttribute("id");
+                    if (id.startsWith("rt_ampenv_") || id.startsWith("rt_filtenv_")) tree->removeChildElement(p, true);
+                    else if (id.contains("_cord")) p->setAttribute("value", 0.0);
+                }
+            juce::MemoryBlock old;
+            juce::AudioProcessor::copyXmlToBinary(*xml, old);
+            Rig other{ opt.bankDir };
+            juce::String m;
+            if (other.waitForBank(60000, m)) {
+                other.setParamValue("rt_ampenv_decay", 50.0f);      // left over from the session before
+                other.processor().setStateInformation(old.getData(), static_cast<int>(old.getSize()));
+                other.prepare(48000.0, 256);
+                other.renderBlocks(2);
+                const auto& e = other.processor().playerEditsForTest();
+                oldSession = e.all == none.all;
+                for (int l = 0; l < 2; ++l)
+                    oldSession = oldSession && e.layer[l].env[0][0] > 0.2f && !e.layer[l].anyCord;
+            }
+        }
+    }
+
+    std::string detail = std::to_string(controls) + " controls and " + std::to_string(rows)
+        + " cord rows turned over L1 to L4, each against an untouched run; weakest "
+        + weakestName + " at " + juce::String(100.0 * weakest, 1).toStdString() + "%. "
+        + std::to_string(leaked) + " of " + std::to_string(isolated) + " presets let an edit to L2 reach L1. "
+        + "Presets' own cords: " + std::to_string(ownHeard) + " of " + std::to_string(own)
+        + " that should be heard are, when zeroed. "
+        + (ends ? "An edit ends with its preset. " : "AN EDIT LEAKED INTO THE NEXT PRESET. ")
+        + (backSameBank && backFreshStart
+               ? std::string("A saved session restores its edits.")
+               : std::string("A SAVED SESSION LOST ITS EDITS (bank open: ") + (backSameBank ? "ok" : "lost")
+                     + ", fresh start: " + (backFreshStart ? "ok)." : "lost)."));
+    detail += oldSession ? " An older session still does what it did." : " AN OLDER SESSION LOADED WRONG.";
+    if (!dead.empty()) detail = "dead: [" + dead + "]. " + detail;
+    if (!stripDead.empty()) detail = "dead on the strip: [" + stripDead + "]. " + detail;
+    if (!dead.empty() || !stripDead.empty() || leaked > 0 || !ends || !backSameBank || !backFreshStart
+        || !oldSession || ownHeard * 3 < own * 2)
+        report.fail("preset-edits", detail);
+    else
+        report.pass("preset-edits", detail);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sustain pedal, through the processor: it holds, it lets go, and it never strands a note.
+// ---------------------------------------------------------------------------------------------
+void checkSustain(Report& report, const Options& opt)
+{
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("sustain-pedal", "no audible bank: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+    proc.setArpEnabled(false);
+    const int presets = static_cast<int>(proc.getPresetTree().presetCount());
+
+    // --- held, and released by the pedal, on a spread of presets --------------------------------------
+    // A preset whose voices end by themselves, as a drum's do, has nothing for the pedal to hold, so what
+    // counts is that the pedal keeps more sounding than the same notes without it.
+    int tried = 0, held = 0, letGo = 0;
+    for (int i = 0; i < presets; i += std::max(1, presets / 40)) {
+        proc.setPartPreset(0, i);
+        proc.setArpEnabled(false);
+        const auto after = [&](bool pedal) {
+            rig.cc(120, 0);
+            rig.renderBlocks(2);
+            if (pedal) rig.cc(64, 127);
+            rig.chordOn(55, 4);
+            rig.renderBlocks(20);
+            rig.chordOff(55, 4);
+            // Long enough for a release to finish, or nearly: the slow ones are compared like with like.
+            rig.renderBlocks(300);
+            return rig.activeVoices();
+        };
+        const int without = after(false), with = after(true);
+        if (with == 0 && without == 0) continue;
+        ++tried;
+        if (with > without) ++held;
+        rig.cc(64, 0);
+        rig.renderBlocks(300);
+        if (rig.activeVoices() <= without) ++letGo;
+    }
+
+    // --- nothing is ever stranded --------------------------------------------------------------------
+    // Random playing with the pedal, both transposes and the part's channel moving, more notes than
+    // voices, and the arp cutting in and out. Then every key and the pedal come up, and it must go quiet.
+    std::mt19937 rng{ 20270101u };
+    const auto roll = [&rng](int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); };
+    int rounds = 0, stranded = 0;
+    std::string where;
+    for (int round = 0; round < 60; ++round) {
+        proc.setPartPreset(0, roll(std::max(1, presets)));
+        const bool arp = round % 3 == 2;
+        std::array<std::array<bool, 128>, 2> down{};
+        for (int step = 0; step < 120; ++step) {
+            const int part = roll(2), key = 24 + roll(72), ch = part + 1;
+            switch (roll(12)) {
+                case 0: rig.ccCh(ch, 64, 127); break;
+                case 1: rig.ccCh(ch, 64, 0); break;
+                case 2: rig.setParamValue("part" + juce::String(ch) + "_setup_transpose",
+                                          static_cast<float>(roll(25) - 12)); break;
+                case 3: rig.setParamValue("global_master_transpose", static_cast<float>(roll(25) - 12)); break;
+                case 4: if (arp) proc.setArpEnabled(roll(2) == 0); break;
+                case 5: if (roll(8) == 0) rig.setParamValue("part2_setup_channel", static_cast<float>(1 + roll(3)));
+                        break;
+                default: {
+                    bool& isDown = down[static_cast<std::size_t>(part)][static_cast<std::size_t>(key)];
+                    if (isDown) rig.noteOffCh(ch, key); else rig.noteOnCh(ch, key, 60 + roll(60));
+                    isDown = !isDown;
+                }
+            }
+            rig.renderBlocks(1 + roll(3));
+        }
+        for (int part = 0; part < 2; ++part) {
+            for (int key = 0; key < 128; ++key)
+                if (down[static_cast<std::size_t>(part)][static_cast<std::size_t>(key)])
+                    rig.noteOffCh(part + 1, key);
+            rig.ccCh(part + 1, 64, 0);
+        }
+        rig.renderBlocks(1);
+        proc.setArpEnabled(false);
+        ++rounds;
+        // Nothing may still be HELD. A long release is allowed to ring, so ask the engine which.
+        rig.renderBlocks(4);
+        if (const int stuck = proc.heldVoicesForTest(); stuck > 0) {
+            ++stranded;
+            if (where.empty()) where = " (first in round " + std::to_string(round) + ", "
+                                     + std::to_string(stuck) + " voices)";
+        }
+        rig.cc(120, 0);
+        rig.ccCh(2, 120, 0);
+        rig.setParamValue("part2_setup_channel", 2.0f);
+        rig.setParamValue("part1_setup_transpose", 0.0f);
+        rig.setParamValue("part2_setup_transpose", 0.0f);
+        rig.setParamValue("global_master_transpose", 0.0f);
+        rig.renderBlocks(2);
+    }
+
+    // --- the pedal holds the arp's keys, not its notes ---------------------------------------------------
+    std::string arpText = "arp not checked: no pattern here";
+    bool arpOk = true;
+    {
+        proc.setPartPreset(0, 0);
+        rig.setParamValue("seq_arp_mode", 1.0f);            // Up, so no pattern library is needed
+        rig.setParamValue("seq_feel_hold", 0.0f);
+        rig.setParamValue("seq_sync_midi_channel", 1.0f);
+        proc.setArpEnabled(true);
+        rig.renderBlocks(2);
+        rig.chordOn(60, 3);
+        rig.renderBlocks(4);
+        rig.cc(64, 127);
+        rig.renderBlocks(1);
+        rig.chordOff(60, 3);
+        int most = 0;
+        for (int b = 0; b < 400; ++b) { rig.renderBlocks(1); most = std::max(most, proc.heldVoicesForTest()); }
+        int still = 0;
+        for (int b = 0; b < 200; ++b) { rig.renderBlocks(1); still = std::max(still, proc.heldVoicesForTest()); }
+        rig.cc(64, 0);
+        rig.renderBlocks(300);
+        const int afterwards = proc.heldVoicesForTest();
+        proc.setArpEnabled(false);
+        rig.renderBlocks(4);
+        // Three keys, so at most a note or two at a time; with the pedal reaching the engine it was all
+        // of them, for ever.
+        arpOk = still > 0 && most <= 16 && afterwards == 0 && proc.heldVoicesForTest() == 0;
+        arpText = "arp with the keys let go under the pedal: still playing, " + std::to_string(most)
+                + " voices held at most, " + std::to_string(afterwards) + " after the pedal lifts";
+        if (still == 0) arpText = "THE ARP STOPPED when the keys were let go under the pedal";
+    }
+
+    const std::string detail = std::to_string(held) + " of " + std::to_string(tried)
+        + " presets sound longer with the pedal down, and " + std::to_string(letGo)
+        + " let go when it lifts; " + std::to_string(stranded) + " of " + std::to_string(rounds)
+        + " rounds of random playing left a note held" + where + "; " + arpText;
+    // Some presets leave the pedal unpatched or end on their own, so most is the bar and not all.
+    if (stranded > 0 || letGo != tried || held * 2 < tried || !arpOk) report.fail("sustain-pedal", detail);
+    else report.pass("sustain-pedal", detail);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Glide, through the processor: the second of two notes slides from the first when the layer glides.
+// ---------------------------------------------------------------------------------------------
+void checkGlide(Report& report, const Options& opt)
+{
+    if (!opt.realBank) { report.pending("glide", "needs PROTEUS_RIG_BANK"); return; }
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("glide", "no audible bank: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+    const int presets = static_cast<int>(proc.getPresetTree().presetCount());
+    // Two notes, the first one quiet and short, with or without a cord that turns every layer's glide on.
+    const auto play = [&](int preset, int first, float amount) {
         proc.setPartPreset(0, preset);
         proc.setArpEnabled(false);
-        rig.cc(120, 0);
-        rig.renderBlocks(4);
-        if (k != nullptr) rig.setParam("part1_l1_" + juce::String(k->id), k->to);
-        rig.noteOn(60, 100);
-        auto r = rig.renderBlocks(k != nullptr && k->afterKeyUp ? 40 : (k != nullptr ? k->blocks : 60));
-        rig.noteOff(60);
-        if (k != nullptr && k->afterKeyUp) r = rig.renderBlocks(k->blocks);
-        return r.rms();
-    };
-    std::string detail, dead;
-    for (const Knob& k : kKnobs) {
-        double best = 0.0;
-        for (int i = 0; i < std::min(presets, 120) && best < 0.1; i += 3) {
-            Knob still = k;      // same windows, knob left where the preset puts it
-            proc.setPartPreset(0, i);
-            still.to = rig.getParam("part1_l1_" + juce::String(k.id));
-            const double a = play(i, &still), b = play(i, &still), c = play(i, &k);
-            if (a < 1.0e-4) continue;
-            best = std::max(best, std::abs(c - a) / a - 3.0 * std::abs(b - a) / a);
+        for (int l = 1; l <= params::kNumLayers; ++l) {
+            const auto set = [&](const char* end, float v) {
+                rig.setParamValue(proteus::ui::cordParamId(1, l, 24, end), v);
+            };
+            set("source", static_cast<float>(proteus::ModSource::DC));
+            set("dest",   static_cast<float>(proteus::ModDest::Glide));
+            set("amount", amount);
         }
-        detail += std::string(k.id) + " " + juce::String(100.0 * best, 0).toStdString() + "%; ";
-        if (best < 0.02) dead += std::string(k.id) + " ";
+        rig.prepare(rig.sampleRate(), rig.blockSize());
+        rig.noteOn(first, 30);
+        rig.renderBlocks(1);
+        rig.noteOff(first);
+        std::vector<float> out;
+        rig.capture = &out;
+        rig.noteOn(60, 100);
+        rig.renderBlocks(60);
+        rig.capture = nullptr;
+        rig.noteOff(60);
+        return out;
+    };
+    int tried = 0, slid = 0, restrikes = 0;
+    for (int i = 0; i < presets && tried < 24; i += std::max(1, presets / 60)) {
+        const auto plain = play(i, 48, 0.0f);
+        if (EditBench::level(plain) < 0.005) continue;
+        // The cord reaches the four tabs, so leave out presets with more layers.
+        if (proc.editableLayerCount() > params::kNumLayers) continue;
+        ++tried;
+        // The first note is the same in both, so the cord is the only difference.
+        if (EditBench::apart(plain, play(i, 48, 50.0f)) > 0.05) ++slid;
+        // And striking the same key twice has nowhere to slide from.
+        if (EditBench::apart(play(i, 60, 0.0f), play(i, 60, 50.0f)) > 1.0e-6) ++restrikes;
     }
-    // And the edit must not follow the player into the next preset.
-    proc.setPartPreset(0, 0);
-    rig.setParam("part1_l1_filter_freq", 0.1f);
-    rig.renderBlocks(2);
-    const bool seen = proc.playerEditsForTest().filterFreq01 != 0.0f;
-    proc.setPartPreset(0, 1);
-    rig.renderBlocks(2);
-    const bool gone = proc.playerEditsForTest().filterFreq01 == 0.0f;
-    detail += seen && gone ? "an edit ends with the preset it was made to" : "AN EDIT LEAKED INTO THE NEXT PRESET";
-    if (!dead.empty() || !seen || !gone) report.fail("preset-edits", "dead: [" + dead + "] " + detail);
-    else report.pass("preset-edits", detail);
+    const std::string detail = std::to_string(slid) + " of " + std::to_string(tried)
+        + " presets slide into a note an octave up once a cord turns their glide on, and "
+        + std::to_string(restrikes) + " do when the same key is struck twice";
+    if (tried == 0 || slid * 4 < tried * 3 || restrikes > 0) report.fail("glide", detail);
+    else report.pass("glide", detail);
+}
+
+// ---------------------------------------------------------------------------------------------
+// One number for "what the plugin sounds like with nothing touched". Two builds that print the same
+// number render every sampled preset bit for bit alike, which is how a change that claims to alter
+// nothing proves it. Not a verdict: it reports, and the reader compares.
+// ---------------------------------------------------------------------------------------------
+void checkFingerprint(Report& report, const Options& opt)
+{
+    Rig rig{ opt.bankDir };
+    juce::String message;
+    if (!bringUp(rig, 48000.0, 256, message)) {
+        report.pending("fingerprint", "no audible bank: " + message.toStdString());
+        return;
+    }
+    auto& proc = rig.processor();
+    const int presets = static_cast<int>(proc.getPresetTree().presetCount());
+    const int every = juce::SystemStats::getEnvironmentVariable("PROTEUS_RIG_EVERY", "0").getIntValue();
+    const int step = every > 0 ? every : std::max(1, presets / 64);
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&hash](double v) {
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        hash = (hash ^ bits) * 1099511628211ull;
+    };
+    int played = 0;
+    for (int i = 0; i < presets; i += step) {
+        if (!proc.setPartPreset(0, i)) continue;
+        proc.setArpEnabled(false);
+        rig.cc(1, 64);
+        for (int key : { 36, 48, 60, 67, 72 }) rig.noteOn(key, 96);
+        const auto held = rig.renderBlocks(80);
+        for (int key : { 36, 48, 60, 67, 72 }) rig.noteOff(key);
+        const auto tail = rig.renderBlocks(20);
+        rig.cc(120, 0);
+        rig.renderBlocks(1);
+        for (const auto* r : { &held, &tail }) {
+            mix(r->sumSquaresCh[0]); mix(r->sumSquaresCh[1]); mix(static_cast<double>(r->peak));
+        }
+        ++played;
+        if (std::getenv("PROTEUS_RIG_VERBOSE") != nullptr)
+            std::printf("  %d %s %016llx\n", i, proc.partPresetNameForTest(0).c_str(),
+                        static_cast<unsigned long long>(hash));
+    }
+    char text[64];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+    report.pass("fingerprint", std::to_string(played) + " presets, nothing touched: " + text);
 }
 
 }  // namespace proteus::rig

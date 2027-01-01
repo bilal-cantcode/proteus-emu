@@ -268,6 +268,7 @@ void ProteusEmuEditor::setSelectedPart(int part1Based)
     // label beside the selector names the part the knobs belong to.
     const bool deepEditable = shown <= p::kDeepEditParts;
     synthPage.setDeepEditEnabled(deepEditable, shown);
+    performance.setEnvelopePagesEnabled(deepEditable);
 
     refreshPartChannelLabel();
     resized();

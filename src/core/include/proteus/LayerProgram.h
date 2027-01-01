@@ -23,27 +23,94 @@
 
 namespace proteus {
 
-/// What the player has changed since the preset was loaded, as DIFFERENCES from the preset.
-///
-/// Differences, because every layer of a preset has its own filter and envelopes and there is one
-/// set of knobs. Adding the knob's movement to each layer keeps the layers' relationships, and with
-/// nothing touched every field is neutral and the preset plays exactly as stored.
-struct PlayerEdits {
-    int   filterType{-1};        ///< 1..50 replaces every layer's filter; -1 leaves them alone
+// What the player has changed since the preset was loaded, as DIFFERENCES from the preset. With
+// nothing touched every field is neutral and the preset plays exactly as stored (ADR 0007).
+
+/// One row of the patch-cord page. -1 leaves that end of the stored cord alone.
+struct CordEdit {
+    std::int8_t source{-1};      ///< a ModSource
+    std::int8_t dest{-1};        ///< a ModDest
+    float       amount01{0.0f};  ///< added to the stored amount
+    bool operator==(const CordEdit&) const = default;
+};
+
+/// The Synth page's L1..L4 tabs: each edits that one layer of the preset and no other.
+struct LayerEdits {
+    int   filterType{-1};        ///< 1..50 replaces the layer's filter; -1 leaves it alone
     float filterFreq01{0.0f};
     float filterQ01{0.0f};
-    /// [0] volume envelope, [1] filter envelope; attack, hold, decay, sustain, release, each 0..1.
-    float env[2][5]{};
+    /// Indexed by ProgramEnv, then attack, hold, decay, sustain, release, each in 0..1 units.
+    float env[3][5]{};
     float filterEnvAmount{0.0f}; ///< extra filter-envelope-to-cutoff depth, -1..1
+    /// -1..1. Scales what the auxiliary envelope sends down the layer's cords: -1 is none of it,
+    /// +1 is twice as much. The aux envelope has no fixed destination to add depth to.
+    float auxEnvAmount{0.0f};
+
+    float coarseSemis{0.0f};
+    float fineCents{0.0f};
+    float startDelaySeconds{0.0f};
+
+    float gain{1.0f};            ///< the Level knob, multiplied into the layer's own volume
+    float pan{0.0f};             ///< added, in the hardware's -64..+63 units
+    std::int8_t enable{0};       ///< -1 the player switched the layer off, +1 on, 0 untouched
+
+    struct Lfo {
+        float rateIndex{0.0f};   ///< in the hardware's 0..127 rate steps
+        int   shape{-1};         ///< an LfoSettings::shapeIndex; -1 leaves it alone
+        float delaySeconds{0.0f};
+        float variation{0.0f};   ///< 0..1
+        bool operator==(const Lfo&) const = default;
+    } lfo[2];
+
+    bool     anyCord{false};     ///< false means `cord` is all neutral and need not be looked at
+    CordEdit cord[kUserCordCount]{};
+    bool operator==(const LayerEdits&) const = default;
 };
+
+/// The performance strip's envelope pages, which move EVERY layer of the preset alike, including
+/// the ones past the fourth that have no tab.
+struct PerformanceEdits {
+    float env[2][5]{};           ///< volume and filter envelope, as LayerEdits::env
+    float filterEnvAmount{0.0f};
+    bool operator==(const PerformanceEdits&) const = default;
+};
+
+inline constexpr int kEditLayers = 4;
+
+struct PlayerEdits {
+    LayerEdits       layer[kEditLayers]{};
+    PerformanceEdits all{};
+    bool operator==(const PlayerEdits&) const = default;
+};
+
+/// What a cord is once the player's edit of its row is applied.
+[[nodiscard]] ModCord editedCord(const ModCord& stored, const CordEdit& edit) noexcept;
 
 /// The performance controls one part is receiving right now.
 struct PartControllers {
     float pitchWheel{0.0f};      ///< -1..1
     float modWheel{0.0f};        ///< 0..1
     float pressure{0.0f};        ///< 0..1
+    float pedal{0.0f};           ///< the continuous pedal, controller 4, 0..1
+    float volume{1.0f};          ///< controller 7
+    float pan{0.5f};             ///< controller 10
+    /// Foot switches 1 to 3, which the instrument takes from controllers 64, 65 and 66: 0 or 1. The
+    /// first is the sustain pedal.
+    float foot[3]{};
+    /// The same three as flip-flops: each press turns it over.
+    float footFlip[3]{};
 };
 
+
+/// The layer's Solo Mode, numbered as the SysEx specification prints LAYER_SOLO. Anything but Off allows
+/// the layer one note at a time.
+enum class SoloMode : std::uint8_t {
+    Off = 0,
+    MultipleTrigger,                       ///< the last key, started afresh every time
+    MelodyLast, MelodyLow, MelodyHigh,     ///< legato; letting go of the sounding key ends the note
+    SynthLast, SynthLow, SynthHigh,        ///< legato, and letting go goes back to a key still held
+    FingeredGlide                          ///< as SynthLast, gliding only when playing legato
+};
 
 struct LayerParams;  // PresetParams.h
 
@@ -110,10 +177,24 @@ struct LayerProgram {
     std::int8_t pan{0};           ///< [-64, +63], negative is left
 
     // --- pitch ----------------------------------------------------------------------------------
-    std::int8_t transposeSemis{0};    ///< shifts the keyboard assignment; does not resample
+    /// Slides the keyboard under the instrument: the layer plays what it would play on a key this far
+    /// away, so it picks that key's sample as well as its pitch. Its key window stays where it is.
+    std::int8_t transposeSemis{0};
+    bool        nonTranspose{false};  ///< the keyboard does not control the pitch
     std::int8_t coarseTuneSemis{0};   ///< resamples
     float       fineTuneCents{0.0f};
-    float       pitchBendSemis{2.0f}; ///< -1 means "Master", i.e. defer to the global setting
+    float       pitchBendSemis{2.0f}; ///< wheel up; -1 means "Master", the global setting
+    float       pitchBendDownSemis{2.0f};
+
+    // --- glide and solo --------------------------------------------------------------------------
+    float        glideSecondsPerOctave{0.0f};   ///< 0 is no glide
+    std::uint8_t glideCurve{0};                 ///< 0 linear, 1..8 more and more exponential
+    SoloMode     soloMode{SoloMode::Off};
+
+    // --- when and where the sample starts --------------------------------------------------------
+    float        startOffset01{0.0f};
+    float        startDelaySeconds{0.0f};
+    std::uint8_t startDelayDivision{0};   ///< 1..25 replaces the seconds with a note value
 
     // --- modulation ------------------------------------------------------------------------------
     LayerCords cords{};
@@ -190,31 +271,20 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept;
 /// `compileLayerProgram`: the knobs belong to the preset and the cords that read them to the layer.
 void applyInitialControllers(const std::uint8_t (&stored)[16], LayerProgram& out) noexcept;
 
-/// Which of E-MU's printed rate ladders a stage uses. The Proteus/1 operation manual p.116
-/// prints FOUR, not one, and they differ in both shape and ceiling: at the top of the panel
-/// Hold reaches 6.5 s where Decay reaches 40 s and Release 60 s. Using one ladder for every
-/// stage makes holds far too long and decays too short. See `docs/12-preset-parameters.md` §4.
-///
-/// Attack and Release share a ladder because the manual's own page says so -- "the alternate and
-/// auxiliary envelope parameters are identical except for the attack times" -- and the two
-/// printed columns are identical to the digit.
-enum class EnvRateLadder : std::uint8_t {
-    AttackRelease,  ///< Alternate Attack and Release. The default, and the volume envelope's.
-    Hold,           ///< Shortest ceiling of the four.
-    Decay,          ///< Between Hold and Release.
-    AuxAttack       ///< The auxiliary envelope's attack only; the longest of the four.
-};
+/// The Glide Rate's 0..127 in seconds per octave, and back, from the table and function E-MU publishes
+/// for LAYER_GLIDE_RATE. In between for anything between.
+[[nodiscard]] float glideSecondsFromRate(float rate0to127) noexcept;
+[[nodiscard]] float glideRateFromSeconds(float secondsPerOctave) noexcept;
 
-/// The envelope-stage rate curve, continuous. `envTimeFromRate` takes the panel's 0..127 integer;
-/// this takes the normalised rate the record actually stores, which ADR 0003 part 2 showed no
-/// integer range can hold. Same curve, not quantised.
+/// How much of a glide is left after `x` of its time, 1 down to 0.
 ///
-/// The ladder defaults to `AttackRelease` so that a caller which does not know its stage still
-/// gets the commonest curve rather than a wrong one.
-[[nodiscard]] float envTimeFromRate01(float rate01,
-                                      EnvRateLadder ladder = EnvRateLadder::AttackRelease) noexcept;
+/// ASSUMED: the manual says the curves run from linear to most exponential and shows no numbers. Each
+/// step here bends the approach by the same amount, fast at first and settling at the end.
+[[nodiscard]] float glideRemaining(float x01, int curve) noexcept;
 
-/// The printed rate table a stage of an envelope uses. `slot` is a `ProgramEnv`, stage 0..5.
-[[nodiscard]] EnvRateLadder ladderForStage(int slot, int stage) noexcept;
+/// Seconds an envelope segment takes at a stored rate, 0..1 for the panel's 0..127. One table for every
+/// stage, and E-MU's own; see `kEnvUnits`. Continuous, because the record stores rates finer than the
+/// panel shows. 0 is a skipped segment.
+[[nodiscard]] float envTimeFromRate01(float rate01) noexcept;
 
 }  // namespace proteus

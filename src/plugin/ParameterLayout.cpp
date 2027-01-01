@@ -28,7 +28,8 @@ juce::StringArray midiChannelChoices()
 juce::StringArray fromTable(const char* const* items, std::size_t n)
 {
     juce::StringArray out;
-    for (std::size_t i = 0; i < n; ++i) out.add(items[i]);
+    // Some of the names carry a plus-minus sign, and a bare `const char*` is read as ASCII.
+    for (std::size_t i = 0; i < n; ++i) out.add(juce::String::fromUTF8(items[i]));
     return out;
 }
 
@@ -44,8 +45,15 @@ juce::StringArray arpResolutionChoices()
 
 /// Formats a value for a host's generic UI and for our own readouts. One formatter, so a number
 /// never reads differently in two places.
+/// An envelope rate is stored 0..1 and shown as the front panel's 0..127 (ADR 0003 part 2).
+bool isEnvRate(const p::Spec& spec)
+{
+    return spec.type == p::Type::Float && spec.unit == p::Unit::Raw && spec.maxValue == 1.0f;
+}
+
 juce::String formatValue(const p::Spec& spec, float value)
 {
+    if (isEnvRate(spec)) return juce::String(p::envRateDisplay(value));
     switch (spec.unit) {
         case p::Unit::Decibels:
             return value <= spec.minValue + 0.01f
@@ -113,6 +121,10 @@ std::unique_ptr<juce::RangedAudioParameter> makeParameter(const p::Spec& spec, c
                     .withLabel(spec.group)
                     .withStringFromValueFunction([spec](float v, int) {
                         return formatValue(spec, v);
+                    })
+                    .withValueFromStringFunction([spec](const juce::String& text) {
+                        const float v = text.getFloatValue();
+                        return isEnvRate(spec) ? v / 127.0f : v;
                     }));
         }
     }
@@ -203,6 +215,7 @@ bool isNoteOnLatchedId(const juce::String& parameterId)
             }
         for (int m = 1; m <= p::kNumMacros; ++m)
             collect(p::kMacroSpecs, p::kNumMacroSpecs, 0, 0, m);
+        collect(p::kPerformanceSpecs, p::kNumPerformanceSpecs, 0, 0, 0);
 
         return ids;
     }();
@@ -310,6 +323,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout buildParameterLayout()
             }
         }
 
+        layout.add(std::move(g));
+    }
+
+    // --- Performance strip envelopes --------------------------------------------------------
+    // LAST, so that no parameter that existed before them changes its place in a host's list.
+    {
+        auto g = std::make_unique<juce::AudioProcessorParameterGroup>("perf", "Performance Envelopes", "|");
+        addGrouped(*g, p::kPerformanceSpecs, p::kNumPerformanceSpecs, 0, 0, 0, "perf");
         layout.add(std::move(g));
     }
 

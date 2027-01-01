@@ -1,5 +1,6 @@
 #include "proteus/Lfo.h"
 
+#include "proteus/ParameterIds.h"
 #include "proteus/PresetParams.h"
 
 #include <cmath>
@@ -33,32 +34,32 @@ constexpr float pulse(float p, float duty) noexcept { return p < duty ? 1.0f : -
 // ---------------------------------------------------------------------------------------------
 // The patterned shapes.
 //
-// INFERRED, every one of them. The manual draws these as pictures with no numbers and no step
+// The manual draws these as pictures with no numbers and no step
 // counts, so what is encoded below is what each NAME describes, expressed as a stepped sequence
 // over one cycle and normalised to [-1, 1]. They sit in tables so that correcting one against a
 // real unit is a table edit and touches nothing else.
 //
-// The step VALUES are chosen so that a cord into Pitch at the amount the manual's own chart gives
-// for the interval produces that interval: `modscale::kPitchSemitonesAtFullScale` is 31.6
-// semitones at +100, so a step value of 12/31.6 = 0.3797 is one octave at full cord amount. That
-// makes "Octaves" actually play octaves when it is patched the way the manual describes, which is
-// the only check available without hardware.
+// THE STEP VALUES ARE THE MANUAL'S. "References to musical intervals in the pattern LFO shapes are with
+// the LFO routed to pitch and a PatchCord amount of +38." A cord of 38 is twelve semitones at full
+// scale, so full scale is an octave and one semitone is 1/12. Factory presets patch these waves at
+// exactly 38. The intervals come from the letters on the figure; ASSUMED: the order the steps run in.
 // ---------------------------------------------------------------------------------------------
 
-constexpr float kSemitoneStep = 1.0f / 31.6f;   // one semitone at a full-scale pitch cord
+constexpr float kSemi = 1.0f / 12.0f;
 
-/// "Pat: Octaves" — root, octave up, root, octave up.
-constexpr float kPatOctaves[] = { 0.0f, 12.0f * kSemitoneStep, 0.0f, 12.0f * kSemitoneStep };
-/// "Pat: Fifth+Octave" — root, fifth, octave, fifth.
-constexpr float kPatFifthOctave[] = { 0.0f, 7.0f * kSemitoneStep, 12.0f * kSemitoneStep,
-                                      7.0f * kSemitoneStep };
-/// "Pat: Sus4 Trip" — a suspended-fourth triplet: root, fourth, fifth.
-constexpr float kPatSus4Trip[] = { 0.0f, 5.0f * kSemitoneStep, 7.0f * kSemitoneStep };
-/// "Pat: Neener" — the two-note taunt, a minor third down and back, as the name says.
-constexpr float kPatNeener[] = { 0.0f, -3.0f * kSemitoneStep };
-/// "Hemi-Quaver" — a dotted, uneven eighth-note figure. Eight steps, alternating long and short
-/// emphasis, which is what the name means and what the drawing shows.
-constexpr float kHemiQuaver[] = { 1.0f, 0.5f, 1.0f, 0.5f, -0.5f, -1.0f, -0.5f, -1.0f };
+/// "Pat: Octaves": the figure marks one step "+ Octave" and one "- Octave". The EOS specification
+/// prints the same wave as 0,1,0,-1.
+constexpr float kPatOctaves[] = { 0.0f, 1.0f, 0.0f, -1.0f };
+/// "Pat: Fifth+Octave": C, G, C.
+constexpr float kPatFifthOctave[] = { 0.0f, 7.0f * kSemi, 1.0f };
+/// "Pat: Sus4 trip": C, F, G.
+constexpr float kPatSus4Trip[] = { 0.0f, 5.0f * kSemi, 7.0f * kSemi };
+/// "Pat: Neener": C, A#, G, downwards.
+constexpr float kPatNeener[] = { 0.0f, -2.0f * kSemi, -5.0f * kSemi };
+/// "Hemi-quaver": "to Pitch: +38 = major scale, -38 = phrygian scale, +76 = whole tone scale". The
+/// steps of a major scale are the one set of levels that gives all three.
+constexpr float kHemiQuaver[] = { 0.0f, 2.0f * kSemi, 4.0f * kSemi, 5.0f * kSemi,
+                                  7.0f * kSemi, 9.0f * kSemi, 11.0f * kSemi, 1.0f };
 
 template <std::size_t N>
 constexpr float stepped(const float (&table)[N], float p) noexcept {
@@ -79,6 +80,44 @@ float lfoIndexFromRate(float hz) noexcept {
     if (!(v > 0.0f)) return 0.0f;
     const float i = 35.0f * std::log2(v);
     return i < 0.0f ? 0.0f : (i > 127.0f ? 127.0f : i);
+}
+
+float lfoDelayFromIndex(float index0to127) noexcept {
+    const float i = index0to127 < 0.0f ? 0.0f : (index0to127 > 127.0f ? 127.0f : index0to127);
+    return 0.14875f * (std::pow(2.0f, i / 17.6f) - 1.0f);
+}
+
+float lfoIndexFromDelay(float seconds) noexcept {
+    if (!(seconds > 0.0f)) return 0.0f;
+    const float i = 17.6f * std::log2(1.0f + seconds / 0.14875f);
+    return i > 127.0f ? 127.0f : i;
+}
+
+namespace {
+/// In `params::kLfoShapes` order.
+constexpr std::uint8_t kShapeForChoice[] = {
+    static_cast<std::uint8_t>(LfoShape::Triangle),    static_cast<std::uint8_t>(LfoShape::Sine),
+    static_cast<std::uint8_t>(LfoShape::Sawtooth),    static_cast<std::uint8_t>(LfoShape::Square),
+    static_cast<std::uint8_t>(LfoShape::Pulse33),     static_cast<std::uint8_t>(LfoShape::Pulse25),
+    static_cast<std::uint8_t>(LfoShape::Random),      kLfoShapeRandomSmooth,
+    static_cast<std::uint8_t>(LfoShape::Pulse16),     static_cast<std::uint8_t>(LfoShape::Pulse12),
+    static_cast<std::uint8_t>(LfoShape::PatOctaves),  static_cast<std::uint8_t>(LfoShape::PatFifthOctave),
+    static_cast<std::uint8_t>(LfoShape::PatSus4Trip), static_cast<std::uint8_t>(LfoShape::PatNeener),
+    static_cast<std::uint8_t>(LfoShape::Sine12),      static_cast<std::uint8_t>(LfoShape::Sine135),
+    static_cast<std::uint8_t>(LfoShape::SinePlusNoise), static_cast<std::uint8_t>(LfoShape::HemiQuaver),
+};
+constexpr int kNumShapeChoices = static_cast<int>(sizeof(kShapeForChoice));
+static_assert(kNumShapeChoices == static_cast<int>(params::kNumLfoShapes));
+}  // namespace
+
+std::uint8_t lfoShapeForChoice(int choice) noexcept {
+    return kShapeForChoice[choice >= 0 && choice < kNumShapeChoices ? choice : 0];
+}
+
+int lfoChoiceForShape(std::uint8_t shapeIndex) noexcept {
+    for (int c = 0; c < kNumShapeChoices; ++c)
+        if (kShapeForChoice[c] == shapeIndex) return c;
+    return 0;   // an unknown byte plays as a triangle, and so that is what the page shows
 }
 
 template <int Lanes>
@@ -125,8 +164,7 @@ float LfoBank<Lanes>::shapeValue(std::uint8_t shapeIndex, float phase01,
         }
         case LfoShape::HemiQuaver: return stepped(kHemiQuaver, p);
     }
-    // The 17th shape never occurs in the corpus and an out-of-range byte is the converter writing
-    // -1 (247 records do, per docs/12 §5). Triangle is the record's own default shape.
+    // Not a shape. Triangle is the record's own default.
     return p < 0.5f ? (4.0f * p - 1.0f) : (3.0f - 4.0f * p);
 }
 
@@ -141,11 +179,13 @@ void LfoBank<Lanes>::reset() noexcept {
     for (int lane = 0; lane < Lanes; ++lane) {
         phase_[lane]    = 0.0f;
         rateHz_[lane]   = 4.0815f;
+        rateScale_[lane] = 1.0f;
         value_[lane]    = 0.0f;
         delay_[lane]    = 0;
         shape_[lane]    = static_cast<std::uint8_t>(LfoShape::Triangle);
         keySync_[lane]  = true;
         held_[lane]     = 0.0f;
+        heldBefore_[lane] = 0.0f;
         lastStep_[lane] = 0xFF;
         // A per-lane seed, so four lanes on the same random shape are not the same noise and a
         // reset reproduces exactly.
@@ -171,13 +211,13 @@ void LfoBank<Lanes>::noteOn(int lane, const LfoSettings& settings) noexcept {
     // LFO". A per-note multiplier on the rate, drawn once here, centred on 1 so variation 0 is
     // exactly the programmed rate. +-50% at variation 1.0, which is the widest reading of
     // "slightly different modulation rate" that still leaves the rate recognisable.
-    float rate = settings.rateHz;
+    rateScale_[lane] = 1.0f;
     if (settings.variation > 0.0f) {
         const std::uint32_t r = nextRandom(lane);
         const float u = static_cast<float>(static_cast<std::int32_t>(r)) * (1.0f / 2147483648.0f);
-        rate *= 1.0f + 0.5f * settings.variation * u;
+        rateScale_[lane] = 1.0f + 0.5f * settings.variation * u;
     }
-    rateHz_[lane] = clampRate(rate);
+    rateHz_[lane] = clampRate(settings.rateHz * rateScale_[lane]);
 
     const double delay = settings.delaySeconds > 0.0f ? settings.delaySeconds : 0.0f;
     delay_[lane] = static_cast<std::int32_t>(delay * sampleRate_);
@@ -194,7 +234,7 @@ void LfoBank<Lanes>::noteOff(int) noexcept {
 template <int Lanes>
 void LfoBank<Lanes>::setRateHz(int lane, float hz) noexcept {
     if (lane < 0 || lane >= Lanes) return;
-    rateHz_[lane] = clampRate(hz);
+    rateHz_[lane] = clampRate(hz * rateScale_[lane]);
 }
 
 template <int Lanes>
@@ -228,15 +268,18 @@ void LfoBank<Lanes>::advance(int samples) noexcept {
         const bool wrapped = phase_[lane] < before;
 
         const std::uint8_t shape = shape_[lane];
-        if (shape == static_cast<std::uint8_t>(LfoShape::Random)) {
+        if (shape == static_cast<std::uint8_t>(LfoShape::Random) || shape == kLfoShapeRandomSmooth) {
             // Sample and hold, once per cycle: the shape is a staircase, not noise.
             if (wrapped || lastStep_[lane] == 0xFF) {
                 std::uint32_t r = rng_[lane];
-                held_[lane] = shapeValue(shape, phase_[lane], r);
+                heldBefore_[lane] = held_[lane];
+                held_[lane] = shapeValue(static_cast<std::uint8_t>(LfoShape::Random), phase_[lane], r);
                 rng_[lane] = r;
                 lastStep_[lane] = 0;
             }
-            value_[lane] = held_[lane];
+            value_[lane] = shape == kLfoShapeRandomSmooth
+                               ? heldBefore_[lane] + (held_[lane] - heldBefore_[lane]) * phase_[lane]
+                               : held_[lane];
             continue;
         }
 

@@ -51,6 +51,8 @@ juce::String scopeParamId(p::Scope scope, const char* section, const char* contr
         case p::Scope::Fx:     table = p::kFxSpecs;     n = p::kNumFxSpecs;     break;
         case p::Scope::Seq:    table = p::kSeqSpecs;    n = p::kNumSeqSpecs;    break;
         case p::Scope::Macro:  table = p::kMacroSpecs;  n = p::kNumMacroSpecs;  break;
+        case p::Scope::Performance:
+            table = p::kPerformanceSpecs; n = p::kNumPerformanceSpecs; break;
         case p::Scope::Part:
         case p::Scope::Layer:
         case p::Scope::Cord:
@@ -81,6 +83,7 @@ const p::Spec* specForParamId(const juce::String& id)
         for (std::size_t i = 0; i < p::kNumGlobalSpecs; ++i) add(p::kGlobalSpecs[i], 0, 0, 0);
         for (std::size_t i = 0; i < p::kNumFxSpecs;     ++i) add(p::kFxSpecs[i],     0, 0, 0);
         for (std::size_t i = 0; i < p::kNumSeqSpecs;    ++i) add(p::kSeqSpecs[i],    0, 0, 0);
+        for (std::size_t i = 0; i < p::kNumPerformanceSpecs; ++i) add(p::kPerformanceSpecs[i], 0, 0, 0);
         for (std::size_t i = 0; i < p::kNumMacroSpecs;  ++i)
             for (int k = 1; k <= p::kNumMacros; ++k) add(p::kMacroSpecs[i], 0, 0, k);
         for (std::size_t i = 0; i < p::kNumPartSpecs; ++i)
@@ -440,7 +443,14 @@ void Panel::paint(juce::Graphics& g)
     if (heading.isNotEmpty()) {
         auto r = getLocalBounds().reduced(juce::roundToInt(8.0f * uiScale),
                                           juce::roundToInt(5.0f * uiScale));
-        t::drawHeading(g, r.removeFromTop(headingHeight()), heading, uiScale);
+        auto row = r.removeFromTop(headingHeight());
+        t::drawHeading(g, row, heading, uiScale);
+        if (note.isNotEmpty()) {
+            g.setColour(t::textDim);
+            g.setFont(t::uiFont(t::fontSize(9.5f, uiScale, 8.5f)));
+            g.drawFittedText(note, row.removeFromRight(row.getWidth() * 3 / 5),
+                             juce::Justification::centredRight, 1, 0.8f);
+        }
     }
 }
 

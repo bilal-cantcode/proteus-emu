@@ -79,11 +79,12 @@ namespace proteus::params {
 //   part1_l2_filter_freq          Scope::Layer  (N = 1..16, M = 1..4)
 //   part1_l2_cord07_amount        Scope::Cord   (K = 1..24)
 //   rt_knob4_value                Scope::Macro  (K = 1..6)
+//   rt_ampenv_attack              Scope::Performance
 //
 // The layer and cord infixes extend the original three-part scheme, which predates the decision
 // to expose four layers per part. The extension is additive: no id that the document already
 // published changes shape.
-enum class Scope : std::uint8_t { Global, Fx, Seq, Part, Layer, Cord, Macro };
+enum class Scope : std::uint8_t { Global, Fx, Seq, Part, Layer, Cord, Macro, Performance };
 
 enum class Type : std::uint8_t { Float, Int, Bool, Choice };
 
@@ -202,12 +203,14 @@ inline constexpr std::size_t kNumModDests = sizeof(kModDests) / sizeof(kModDests
 /// stays because Filter Resonance is the one the parameter contract itself is built around.
 inline constexpr int kModDestFilterRes = 10;
 
-/// LFO shapes. Append-only, and a GENERIC set: the manual's own shape table has not been
-/// transcribed, so these names are ours. Replacing them with the hardware's list means appending
-/// the missing ones and relabelling, never reordering.
+/// LFO shapes. Append-only. The first eight came first and keep their places; the rest are the
+/// hardware's remaining shapes, appended so that every shape a preset stores can be shown.
+/// "Random Smooth" is ours and no preset stores it. `lfoShapeForChoice` turns one of these into the
+/// engine's own shape index, which is a different order.
 inline constexpr const char* kLfoShapes[] = {
     "Triangle", "Sine", "Sawtooth", "Square", "Pulse 33%", "Pulse 25%", "Random S&H",
-    "Random Smooth",
+    "Random Smooth", "Pulse 16%", "Pulse 12%", "Pat: Octaves", "Pat: Fifth+Oct", "Pat: Sus4 Trip",
+    "Pat: Neener", "Sine 1,2", "Sine 1,3,5", "Sine + Noise", "Hemi-quaver",
 };
 inline constexpr std::size_t kNumLfoShapes = sizeof(kLfoShapes) / sizeof(kLfoShapes[0]);
 
@@ -374,7 +377,7 @@ inline constexpr Spec kLayerSpecs[] = {
     { "sample", "fine",   "Fine Tune",    Scope::Layer, Type::Int,    -50.0f,   50.0f,  0.0f, kLinear, Unit::Cents,     Latch::Block,  "Sample",    "" },
     { "sample", "delay",  "Start Delay",  Scope::Layer, Type::Float,    0.0f, 2000.0f,  0.0f, 100.0f, Unit::Milliseconds, Latch::NoteOn, "Sample", "" },
 
-    { "layer",  "level",  "Layer Level",  Scope::Layer, Type::Int,      0.0f,  127.0f,127.0f, kLinear, Unit::Raw,       Latch::Smooth, "Layer Mix", "Hardware 0-127." },
+    { "layer",  "level",  "Layer Level",  Scope::Layer, Type::Int,      0.0f,  127.0f,127.0f, kLinear, Unit::Raw,       Latch::Smooth, "Layer Mix", "Trim under the preset's own layer volume: 127 is as stored." },
     { "layer",  "pan",    "Layer Pan",    Scope::Layer, Type::Int,    -64.0f,   63.0f,  0.0f, kLinear, Unit::Pan,       Latch::Smooth, "Layer Mix", "Hardware range." },
     { "layer",  "enable", "Layer On",     Scope::Layer, Type::Bool,     0.0f,    1.0f,  1.0f, kLinear, Unit::None,      Latch::Smooth, "Layer Mix", "Ramped. Layer 1 defaults on, 2-4 off." },
 
@@ -401,15 +404,15 @@ inline constexpr Spec kLayerSpecs[] = {
     { "auxenv",  "decay",   "Aux Decay",   Scope::Layer, Type::Float, 0.0f, 1.0f, 0.503937f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
     { "auxenv",  "sustain", "Aux Sustain", Scope::Layer, Type::Int, 0.0f, 127.0f,  64.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env AHDS",     "" },
     { "auxenv",  "release", "Aux Release", Scope::Layer, Type::Float, 0.0f, 1.0f, 0.251969f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "" },
-    { "auxenv",  "amount",  "Aux Env Amt", Scope::Layer, Type::Int,-100.0f,100.0f,  0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "Cord amount, +-100 (ADR 0003 part 3). Routed through the matrix, not hard-wired." },
+    { "auxenv",  "amount",  "Aux Env Amt", Scope::Layer, Type::Int,-100.0f,100.0f,  0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Aux Env R",        "How much of this envelope the layer's patch cords receive: 0 as stored, -100 none, +100 double. Routed through the matrix, not hard-wired, so it does nothing until a cord uses AuxEnv." },
 
     { "lfo1", "rate",      "LFO 1 Rate",      Scope::Layer, Type::Int,    0.0f, 127.0f, 64.0f, kLinear, Unit::Raw,   Latch::Block,  "LFO 1", "" },
-    { "lfo1", "shape",     "LFO 1 Shape",     Scope::Layer, Type::Choice, 0.0f,   7.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "LFO 1", "kLfoShapes. Latched because a shape change mid-cycle steps the output. Our decision." },
+    { "lfo1", "shape",     "LFO 1 Shape",     Scope::Layer, Type::Choice, 0.0f,  17.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "LFO 1", "kLfoShapes. Latched because a shape change mid-cycle steps the output. Our decision." },
     { "lfo1", "delay",     "LFO 1 Delay",     Scope::Layer, Type::Int,    0.0f, 127.0f,  0.0f, kLinear, Unit::Raw,   Latch::NoteOn, "LFO 1", "" },
-    { "lfo1", "variation", "LFO 1 Variation", Scope::Layer, Type::Int,    0.0f, 127.0f,  0.0f, kLinear, Unit::Raw,   Latch::NoteOn, "LFO 1", "Per-voice phase scatter." },
+    { "lfo1", "variation", "LFO 1 Variation", Scope::Layer, Type::Int,    0.0f, 127.0f,  0.0f, kLinear, Unit::Raw,   Latch::NoteOn, "LFO 1", "How much the rate differs from one note to the next." },
 
     { "lfo2", "rate",      "LFO 2 Rate",      Scope::Layer, Type::Int,    0.0f, 127.0f, 64.0f, kLinear, Unit::Raw,   Latch::Block,  "LFO 2", "" },
-    { "lfo2", "shape",     "LFO 2 Shape",     Scope::Layer, Type::Choice, 0.0f,   7.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "LFO 2", "kLfoShapes" },
+    { "lfo2", "shape",     "LFO 2 Shape",     Scope::Layer, Type::Choice, 0.0f,  17.0f,  0.0f, kLinear, Unit::Index, Latch::NoteOn, "LFO 2", "kLfoShapes" },
     { "lfo2", "delay",     "LFO 2 Delay",     Scope::Layer, Type::Int,    0.0f, 127.0f,  0.0f, kLinear, Unit::Raw,   Latch::NoteOn, "LFO 2", "" },
     { "lfo2", "variation", "LFO 2 Variation", Scope::Layer, Type::Int,    0.0f, 127.0f,  0.0f, kLinear, Unit::Raw,   Latch::NoteOn, "LFO 2", "" },
 };
@@ -433,6 +436,25 @@ inline constexpr Spec kMacroSpecs[] = {
     { "knob", "cc",    "CC",    Scope::Macro, Type::Int,   0.0f, 127.0f,  0.0f, kLinear, Unit::Index, Latch::Block,  "Macro", "Incoming CC number that drives this macro. Defaults from the hardware's real-time controllers for 1-4; 5 and 6 default to 0 (unassigned)." },
 };
 inline constexpr std::size_t kNumMacroSpecs = sizeof(kMacroSpecs) / sizeof(kMacroSpecs[0]);
+
+// The performance strip's two envelope pages (ADR 0007). Each is an OFFSET that moves every layer of
+// part 1's preset alike, in the panel's own 0..127 steps, and 0 is "as the preset stores it". They go
+// back to 0 when a preset is loaded. The Synth page's envelope knobs are the other kind: one layer,
+// and the preset's own number.
+inline constexpr Spec kPerformanceSpecs[] = {
+    { "ampenv",  "attack",  "Amp Env Attack",   Scope::Performance, Type::Int, -127.0f, 127.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Amp Env AHDS",    "Moves the whole preset. 0 is as stored." },
+    { "ampenv",  "hold",    "Amp Env Hold",     Scope::Performance, Type::Int, -127.0f, 127.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Amp Env AHDS",    "Moves the whole preset. 0 is as stored." },
+    { "ampenv",  "decay",   "Amp Env Decay",    Scope::Performance, Type::Int, -127.0f, 127.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Amp Env AHDS",    "Moves the whole preset. 0 is as stored." },
+    { "ampenv",  "sustain", "Amp Env Sustain",  Scope::Performance, Type::Int, -127.0f, 127.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Amp Env AHDS",    "Moves the whole preset. 0 is as stored." },
+    { "ampenv",  "release", "Amp Env Release",  Scope::Performance, Type::Int, -127.0f, 127.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Amp Env R",       "Moves the whole preset. 0 is as stored." },
+    { "filtenv", "attack",  "Filter Env Attack", Scope::Performance, Type::Int, -127.0f, 127.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS", "Moves the whole preset. 0 is as stored." },
+    { "filtenv", "hold",    "Filter Env Hold",  Scope::Performance, Type::Int, -127.0f, 127.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS", "Moves the whole preset. 0 is as stored." },
+    { "filtenv", "decay",   "Filter Env Decay", Scope::Performance, Type::Int, -127.0f, 127.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS", "Moves the whole preset. 0 is as stored." },
+    { "filtenv", "sustain", "Filter Env Sustain", Scope::Performance, Type::Int, -127.0f, 127.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env AHDS", "Moves the whole preset. 0 is as stored." },
+    { "filtenv", "release", "Filter Env Release", Scope::Performance, Type::Int, -127.0f, 127.0f, 0.0f, kLinear, Unit::Raw, Latch::NoteOn, "Filter Env R",  "Moves the whole preset. 0 is as stored." },
+    { "filtenv", "amount",  "Filter Env Amount", Scope::Performance, Type::Int, -100.0f, 100.0f, 0.0f, kLinear, Unit::Raw, Latch::Smooth, "Filter Env R",   "Extra filter envelope into every layer's cutoff." },
+};
+inline constexpr std::size_t kNumPerformanceSpecs = sizeof(kPerformanceSpecs) / sizeof(kPerformanceSpecs[0]);
 
 /// Default CC numbers for the six macros. 1-4 are the hardware's four real-time controllers as
 /// they arrive over MIDI; `docs/03-midi-spec.md` lists the CC map as an open question, so these
@@ -473,6 +495,7 @@ inline constexpr int kMacroDefaultCc[kNumMacros] = { 21, 22, 23, 24, 25, 26 };
             id += "part" + std::to_string(part) + "_l" + std::to_string(layer) + "_";
             break;
         case Scope::Macro:
+        case Scope::Performance:
             id += "rt_";
             break;
     }
@@ -501,7 +524,8 @@ inline constexpr int kMacroDefaultCc[kNumMacros] = { 21, 22, 23, 24, 25, 26 };
          + static_cast<int>(kNumSeqSpecs)
          + kNumParts * static_cast<int>(kNumPartSpecs)
          + kDeepEditParts * kNumLayers * perLayer
-         + kNumMacros * static_cast<int>(kNumMacroSpecs);
+         + kNumMacros * static_cast<int>(kNumMacroSpecs)
+         + static_cast<int>(kNumPerformanceSpecs);
 }
 
 /// True when the control's travel is non-linear, i.e. `skewCentre` names a real value.
@@ -518,6 +542,15 @@ inline constexpr int kMacroDefaultCc[kNumMacros] = { 21, 22, 23, 24, 25, 26 };
     for (std::size_t i = 0; i < count; ++i)
         if (section == specs[i].section && control == specs[i].control) return &specs[i];
     return nullptr;
+}
+
+/// The row of a table a control sits in, for code that keeps one value per row. A control that is
+/// not in the table is a compile error rather than a wrong row.
+[[nodiscard]] consteval std::size_t layerSpecIndex(std::string_view section, std::string_view control)
+{
+    for (std::size_t i = 0; i < kNumLayerSpecs; ++i)
+        if (section == kLayerSpecs[i].section && control == kLayerSpecs[i].control) return i;
+    throw "no such layer control";
 }
 
 /// True when the engine must sample this value at note-on and hold it, rather than smoothing it.
@@ -569,7 +602,7 @@ inline constexpr int kMacroDefaultCc[kNumMacros] = { 21, 22, 23, 24, 25, 26 };
 /// Plugin state schema version, written into `getStateInformation`. Bump on any schema change;
 /// `setStateInformation` must keep loading every older value (docs/11-live-performance.md: a
 /// session that will not reload is a set that does not happen).
-inline constexpr int kStateVersion = 3;
+inline constexpr int kStateVersion = 4;
 
 /// State schema history, so a migration can be written against something other than memory.
 ///   1  the original frozen contract (PR #2).
@@ -588,6 +621,12 @@ inline constexpr int kStateVersionEnvRateFloat = 2;
 /// loaded while the player has Modern selected would keep Modern and silently re-time its arps.
 /// `setStateInformation` therefore writes Classic into the tree explicitly below this version.
 inline constexpr int kStateVersionEngineMode = 3;
+
+/// Version 4 (ADR 0007): the Synth page edits layers 1..4 one at a time, and the performance strip
+/// gained its own eleven parameters. Before it, layer 1's filter and envelope knobs moved EVERY layer
+/// and no other layer control was read at all, so an older session's other values mean nothing and
+/// must not come back as edits. See `ProteusEmuProcessor::adoptRestoredKnobs`.
+inline constexpr int kStateVersionLayerEdits = 4;
 
 /// The envelope-rate display convention: the integer the hardware's front panel shows for a
 /// normalised stage rate. The panel shows 0..127, the record stores twice that resolution, and

@@ -3,6 +3,7 @@
 #include "../FilterTypeNames.h"
 #include "../ParameterLayout.h"
 
+#include "proteus/Lfo.h"
 #include "proteus/ModMatrix.h"
 #include "proteus/VoiceEngine.h"   // kMacroName: the knobs are named for what they drive
 
@@ -59,14 +60,21 @@ std::unique_ptr<juce::ParameterAttachment> mirror(juce::AudioProcessorValueTreeS
     return attachment;
 }
 
-/// Hardware envelope rates are a 0-127 index into a table the manual has and we have not
-/// transcribed (docs/02-dsp-spec.md). For DRAWING only, the index is mapped to a normalised time
-/// with a square law, which is the right general shape for a synth rate table: the low half of the
-/// dial covers short times. The engine will use the real table; this affects the picture, not the
-/// sound, and no parameter value depends on it.
-float rateToNormalisedTime(float index0to127)
+/// Greys out the entries of a patch-cord list that the engine does not act on. A preset that uses one
+/// still shows it; it just cannot be picked.
+template <typename IsLive>
+void disableDead(juce::ComboBox& box, IsLive isLive)
 {
-    const float x = juce::jlimit(0.0f, 1.0f, index0to127 / 127.0f);
+    for (int i = 0; i < box.getNumItems(); ++i)
+        box.setItemEnabled(box.getItemId(i), isLive(i));
+}
+
+/// For DRAWING only, a stored 0..1 envelope rate is mapped to a normalised time
+/// with a square law, which is the right general shape for a synth rate table: the low half of the
+/// dial covers short times. This affects the picture, not the sound.
+float rateToNormalisedTime(float rate01)
+{
+    const float x = juce::jlimit(0.0f, 1.0f, rate01);
     return x * x;
 }
 
@@ -95,7 +103,8 @@ void OscPanel::setLayer(int layer)
         knobs.push_back(std::move(k));
     };
 
-    add("sample", "index",  "Sample",  false);
+    // `sample_index` has no knob. A layer here is a whole map of samples rather than one, so there is
+    // no single number to show and nothing reads the parameter.
     add("sample", "coarse", "Coarse",  true);
     add("sample", "fine",   "Fine",    true);
     add("sample", "delay",  "Delay",   false);
@@ -126,7 +135,7 @@ void OscPanel::resized()
     if (enable) enable->setBounds(area.removeFromBottom(juce::roundToInt(20.0f * uiScale)));
     area.removeFromBottom(gap);
 
-    // Two rows of three, so the knobs stay big enough to grab at 800 px wide. A single row of six
+    // Two rows, so the knobs stay big enough to grab at 800 px wide. A single row of six
     // gives 6 px of knob on a Pi screen, which is a dot, not a control.
     const int rowH = (area.getHeight() - gap) / 2;
     auto top = area.removeFromTop(rowH);
@@ -492,6 +501,8 @@ void LfoPanel::drawShape(juce::Graphics& g, juce::Rectangle<float> r) const
     constexpr int steps = 72;
     juce::Random rng{ 0x517e1f0 };  // fixed seed: the random shapes must draw the same every frame
 
+    std::uint32_t drawRng = 0x517e1f0u;
+
     float sampleHold = rng.nextFloat() * 2.0f - 1.0f;
     for (int i = 0; i <= steps; ++i) {
         const float x = static_cast<float>(i) / static_cast<float>(steps);
@@ -500,19 +511,16 @@ void LfoPanel::drawShape(juce::Graphics& g, juce::Rectangle<float> r) const
         float y = 0.0f;
 
         switch (idx) {
-            case 0: y = 1.0f - 4.0f * std::abs(frac - 0.5f); break;                 // triangle
-            case 1: y = std::sin(frac * juce::MathConstants<float>::twoPi); break;  // sine
-            case 2: y = frac * 2.0f - 1.0f; break;                                  // saw
-            case 3: y = frac < 0.5f ? 1.0f : -1.0f; break;                          // square
-            case 4: y = frac < 0.33f ? 1.0f : -1.0f; break;                         // pulse 33
-            case 5: y = frac < 0.25f ? 1.0f : -1.0f; break;                         // pulse 25
-            case 6:
+            case 6:   // random: a staircase, held for a cycle at a time
                 if (i % 9 == 0) sampleHold = rng.nextFloat() * 2.0f - 1.0f;
                 y = sampleHold;
                 break;
-            default:
+            case 7:   // random smooth
                 y = std::sin(frac * juce::MathConstants<float>::twoPi * 0.7f)
                   * 0.6f + std::sin(frac * 5.3f) * 0.3f;
+                break;
+            default:  // drawn by the code that plays it
+                y = proteus::LfoBank<1>::shapeValue(proteus::lfoShapeForChoice(idx), frac, drawRng);
                 break;
         }
 
@@ -551,9 +559,16 @@ public:
         dest   = std::make_unique<ParamChoice>(s, cordParamId(part, layer, cord, "dest"), "");
         amount = std::make_unique<juce::Slider>(juce::Slider::LinearHorizontal,
                                                juce::Slider::NoTextBox);
-        // -128..+127, so it fills from the centre: an amount of 0 is "not routed" and has to look
+        // -100..+100, so it fills from the centre: an amount of 0 is "not routed" and has to look
         // like nothing rather than like a cord at half strength.
         amount->getProperties().set(ProteusLookAndFeel::kBipolarProperty, true);
+
+        disableDead(source->getBox(), [](int i) {
+            return proteus::isModSourceLive(static_cast<proteus::ModSource>(i));
+        });
+        disableDead(dest->getBox(), [](int i) {
+            return proteus::isModDestLive(static_cast<proteus::ModDest>(i));
+        });
 
         source->setShowLabel(false);
         dest->setShowLabel(false);
@@ -729,41 +744,35 @@ PerformanceStrip::PerformanceStrip(juce::AudioProcessorValueTreeState& s)
 
     // ---- pages 1 and 2: the envelopes -------------------------------------------------------
     //
-    // PART 1, LAYER 1 -- the same scope the Synth page's own envelope panels use, so the two
-    // always show the same numbers. Parts are 1-BASED here: `SynthPage` builds every one of its
-    // LayerPanels with part 1, and `layerParamId` hands an out-of-range part straight back as an
-    // empty id, which `ParamKnob` attaches to nothing. A knob built that way still draws -- arc,
-    // caption and all -- and is simply dead, which is how this got as far as a screenshot.
-    struct Stage { const char* control; const char* caption; bool bipolar; };
+    // THE WHOLE PRESET, which is what a performer expects of this row: each knob is an offset from
+    // the centre that moves every layer alike. One layer at a time is the Synth page's job (ADR 0007).
+    struct Stage { const char* control; const char* caption; };
     static constexpr Stage kEnvStages[] = {
-        { "attack",  "Attack",  false },
-        { "hold",    "Hold",    false },
-        { "decay",   "Decay",   false },
-        { "sustain", "Sustain", false },
-        { "release", "Release", false },
+        { "attack",  "Attack"  }, { "hold",    "Hold"    }, { "decay", "Decay" },
+        { "sustain", "Sustain" }, { "release", "Release" },
     };
 
     const auto buildEnvPage = [this](int index, juce::String name, const char* section,
                                      bool withAmount) {
         pages[static_cast<std::size_t>(index)].name = std::move(name);
         for (const auto& st : kEnvStages) {
-            auto k = std::make_unique<ParamKnob>(state, layerParamId(1, 1, section, st.control),
-                                                 st.caption, st.bipolar);
+            auto k = std::make_unique<ParamKnob>(
+                state, scopeParamId(p::Scope::Performance, section, st.control), st.caption, true);
             addChildComponent(*k);              // hidden until its page is selected
             pages[static_cast<std::size_t>(index)].knobs.push_back(std::move(k));
         }
         if (withAmount) {
             // The filter envelope is not heard directly -- it is heard through a PatchCord into
             // Filter Frequency, and Amount is how far that cord opens or closes the filter. It is
-            // signed, so this one is the page's only bipolar knob. Without it the other five do
-            // nothing audible, which is why the filter page gets six knobs and the amp page five.
-            auto k = std::make_unique<ParamKnob>(state, layerParamId(1, 1, section, "amount"),
-                                                 "Amount", true);
+            // signed. On a preset with no such cord the other five do nothing until this one is
+            // turned, which is why the filter page gets six knobs and the amp page five.
+            auto k = std::make_unique<ParamKnob>(
+                state, scopeParamId(p::Scope::Performance, section, "amount"), "Amount", true);
             addChildComponent(*k);
             pages[static_cast<std::size_t>(index)].knobs.push_back(std::move(k));
         }
     };
-    buildEnvPage(1, "Amp Env", "volenv", false);
+    buildEnvPage(1, "Amp Env", "ampenv", false);
     buildEnvPage(2, "Filter Env", "filtenv", true);
 
     // ---- the tabs ----------------------------------------------------------------------------
@@ -776,6 +785,15 @@ PerformanceStrip::PerformanceStrip(juce::AudioProcessorValueTreeState& s)
         tabs[static_cast<std::size_t>(i)] = std::move(b);
     }
     setPage(0);
+}
+
+void PerformanceStrip::setEnvelopePagesEnabled(bool enabled)
+{
+    if (enabled == envelopesEnabled) return;
+    envelopesEnabled = enabled;
+    for (std::size_t i = 1; i < pages.size(); ++i)
+        for (auto& k : pages[i].knobs) k->setEnabled(enabled);
+    repaint();
 }
 
 void PerformanceStrip::setPage(int pageIndex)
@@ -854,13 +872,14 @@ void PerformanceStrip::paint(juce::Graphics& g)
 {
     Panel::paint(g);
 
-    // The CC numbers are what make this strip usable from a controller keyboard, so the heading
+    // The envelope pages say whose envelopes they are. The CC numbers are what make this strip usable from a controller keyboard, so the heading
     // says what they are for rather than leaving six bare numbers under six knobs.
-    // Only on the macro page, and only in the room the tabs leave. The hint is about CC numbers
-    // and the envelope pages have none, so on those it would be telling the player to route a
-    // control that is not on screen. It is also right-aligned into the same corner the tabs now
+    // Only in the room the tabs leave. It is right-aligned into the same corner the tabs now
     // occupy, so it has to stop where they start or it reads as a clipped word.
-    if (activePage != 0) return;
+    const juce::String hint =
+        activePage == 0 ? "incoming CC" + kDot + "route in Patch Cords as RT Knob N"
+        : envelopesEnabled ? "every layer of part 1's preset" + kDot + "centre is as stored"
+                           : juce::String("these edit PART 1 only");
     g.setColour(t::textDim.withAlpha(0.7f));
     g.setFont(t::uiFont(t::fontSize(9.5f, uiScale, 8.5f)));
     auto r = getLocalBounds().reduced(juce::roundToInt(8.0f * uiScale),
@@ -868,8 +887,7 @@ void PerformanceStrip::paint(juce::Graphics& g)
     auto row = r.removeFromTop(headingHeight());
     row.removeFromRight(tabStripWidth() + juce::roundToInt(6.0f * uiScale));
     if (row.getWidth() > juce::roundToInt(120.0f * uiScale))
-        g.drawText("incoming CC" + kDot + "route in Patch Cords as RT Knob N",
-                   row, juce::Justification::centredRight, false);
+        g.drawText(hint, row, juce::Justification::centredRight, false);
 }
 
 }  // namespace proteus::ui

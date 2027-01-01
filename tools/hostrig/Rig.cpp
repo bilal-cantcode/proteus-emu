@@ -337,6 +337,7 @@ RenderStats Rig::renderBlocks(int blocks)
         float blockPeak = 0.0f;
         for (int ch = 0; ch < buffer_.getNumChannels(); ++ch) {
             const float* p = buffer_.getReadPointer(ch);
+            if (capture != nullptr) capture->insert(capture->end(), p, p + blockSize_);
             for (int s = 0; s < blockSize_; ++s) {
                 const float v = p[s];
                 if (!std::isfinite(v)) { ++stats.nonFinite; continue; }

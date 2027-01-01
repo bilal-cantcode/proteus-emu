@@ -6,32 +6,18 @@
 //   global_master_transpose     added at note-on; the sounding note is remembered per key so a
 //                               transpose change between key-down and key-up cannot strand a note
 //   global_engine_voice_limit   reported to the UI voice readout (the pool itself is fixed at 64)
-//   part1_l1_volenv_{attack,hold,decay,sustain,release}
-//                               the voice amplitude envelope, through `envTimeFromRate` and
-//                               `EnvShape::ahdsr`. VoiceEngine holds ONE default envelope for
-//                               every zone until the per-layer E5Am block is parsed, so layer 1's
-//                               envelope is what every voice gets. That is the engine's own
-//                               documented interim shape, not a choice made here.
-//   part1_l1_filter_type        the Z-plane model, as a 0..49 choice index over the same table
-//                               docs/07 numbers from 1, so the engine's model index is this + 1.
-//                               Latched per voice at note-on, as the hardware latches it.
-//   part1_l1_filter_freq        THE MORPH AXIS, 0..255. One control driving both morph position
-//                               and frequency shift, per model. The only live filter axis, routed
-//                               once per block.
-//   part1_l1_filter_q           0..127, LATCHED AT NOTE-ON and never smoothed, because the
-//                               hardware says "the Q parameter can be modulated only at note-on
-//                               time" and the filter has no setQ() to break that with.
+//   part1_l1..l4_*              the Synth page: every control of every tab edits that one layer of
+//                               part 1's preset, as a difference from what the preset stores. Read in
+//                               `readPlayerEdits`, and described in ADR 0007. The one exception is
+//                               `sample_index`, which nothing reads and no page shows.
+//   part1_l1..l4_cordNN_*       the patch-cord matrix, the same way.
+//   rt_ampenv_*, rt_filtenv_*   the performance strip's envelope pages: the same edits, but to every
+//                               layer of the preset at once.
+//   part1_l1_volenv_*, part1_l1_filter_*
+//                               also the FALLBACK envelope and filter, for a bank whose layer
+//                               parameters did not read and which therefore has nothing to edit.
 //
-// Everything else is inert, and deliberately so: the 16-part mixer has no 16 parts (VoiceEngine
-// is mono-timbral for this pass and says so); the cords have no modulation matrix; the arp
-// produces no notes. Each of those is a real engine feature somebody is writing, and faking a
-// connection would make its absence harder to find, not easier.
-//
-// WHAT IS STILL NOT CONNECTED ABOUT THE FILTER, stated plainly: a loaded preset's own filter
-// settings do not reach it. The stored type is a code, not an index (ADR 0003 — 54 codes running
-// to 163, half of them bypass), and that mapping is deliberately unresolved until it can be closed
-// against Proteus VX. So the filter plays what the player selects on the filter page, for every
-// preset. The filter itself is real; which filter a preset asks for is the open question.
+// The `fx_*` parameters are inert: there is no effects bus here yet.
 //
 // BANK AND PRESET SELECTION have no parameter yet, on purpose: adding one would change the frozen
 // contract. Until a browser exists the bank comes from the player's banks folder (the same folder
@@ -48,6 +34,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <utility>
 
 #include "proteus/LayerProgram.h"   // envTimeFromRate01
@@ -65,6 +52,10 @@ constexpr const char* kStateRoot    = "ProteusEmuState";
 constexpr const char* kBanksRootKey = "banksRoot";
 constexpr const char* kPatternKey   = "arpPattern";
 constexpr const char* kVersionKey   = "stateVersion";
+/// The ROM that was loaded. The folder alone is not enough: with several ROMs in it, reopening a
+/// session loaded the first one, and the saved preset numbers and knob positions then belonged to
+/// sounds that were not there.
+constexpr const char* kRomPathKey   = "romPath";
 /// Which preset each of the sixteen parts is pointed at, as a comma-separated list of indices
 /// into the loaded bank, -1 for "nothing published".
 ///
@@ -109,6 +100,29 @@ juce::File resolveBankFile(const juce::File& fileOrDir)
     return {};
 }
 
+/// Rows of `params::kLayerSpecs`. The envelopes' and LFOs' controls follow each of these in order.
+constexpr std::size_t kFilterType = params::layerSpecIndex("filter", "type");
+constexpr std::size_t kFilterFreq = params::layerSpecIndex("filter", "freq");
+constexpr std::size_t kFilterQ    = params::layerSpecIndex("filter", "q");
+constexpr std::size_t kVolAttack  = params::layerSpecIndex("volenv", "attack");
+constexpr std::size_t kFilAttack  = params::layerSpecIndex("filtenv", "attack");
+constexpr std::size_t kFilAmount  = params::layerSpecIndex("filtenv", "amount");
+constexpr std::size_t kAuxAttack  = params::layerSpecIndex("auxenv", "attack");
+constexpr std::size_t kAuxAmount  = params::layerSpecIndex("auxenv", "amount");
+constexpr std::size_t kCoarse     = params::layerSpecIndex("sample", "coarse");
+constexpr std::size_t kFine       = params::layerSpecIndex("sample", "fine");
+constexpr std::size_t kStartDelay = params::layerSpecIndex("sample", "delay");
+constexpr std::size_t kLevel      = params::layerSpecIndex("layer", "level");
+constexpr std::size_t kPan        = params::layerSpecIndex("layer", "pan");
+constexpr std::size_t kEnable     = params::layerSpecIndex("layer", "enable");
+constexpr std::size_t kLfo1Rate   = params::layerSpecIndex("lfo1", "rate");
+constexpr std::size_t kLfo2Rate   = params::layerSpecIndex("lfo2", "rate");
+static_assert(params::layerSpecIndex("volenv", "release") == kVolAttack + 4
+              && params::layerSpecIndex("filtenv", "release") == kFilAttack + 4
+              && params::layerSpecIndex("auxenv", "release") == kAuxAttack + 4
+              && params::layerSpecIndex("lfo1", "variation") == kLfo1Rate + 3
+              && params::layerSpecIndex("lfo2", "variation") == kLfo2Rate + 3);
+
 int presetIndexFromEnvironment()
 {
     const char* env = std::getenv("PROTEUS_PRESET");
@@ -134,6 +148,7 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     viewState.setProperty("arpField", 0, nullptr);
 
     partPreset.fill(-1);
+    lastChannel.fill(-1);
     for (auto& part : sounding) part.fill(kNotSounding);
 
     // Parameter pointers are resolved once, here. `getRawParameterValue` hashes a string, which
@@ -157,20 +172,17 @@ ProteusEmuProcessor::ProteusEmuProcessor()
     engineParams.filterType      = raw(layerParamId(1, 1, "filter", "type"));
     engineParams.filterFreq      = raw(layerParamId(1, 1, "filter", "freq"));
     engineParams.filterQ         = raw(layerParamId(1, 1, "filter", "q"));
-    {
-        struct Id { EditControl which; const char* section; const char* control; };
-        static constexpr Id kIds[] = {
-            { kEditType, "filter", "type" }, { kEditFreq, "filter", "freq" }, { kEditQ, "filter", "q" },
-            { kEditVolA, "volenv", "attack" }, { kEditVolH, "volenv", "hold" },
-            { kEditVolD, "volenv", "decay" },  { kEditVolS, "volenv", "sustain" },
-            { kEditVolR, "volenv", "release" },
-            { kEditFilA, "filtenv", "attack" }, { kEditFilH, "filtenv", "hold" },
-            { kEditFilD, "filtenv", "decay" },  { kEditFilS, "filtenv", "sustain" },
-            { kEditFilR, "filtenv", "release" }, { kEditFilAmount, "filtenv", "amount" },
-        };
-        for (const Id& id : kIds)
-            editParam[static_cast<std::size_t>(id.which)] = raw(layerParamId(1, 1, id.section, id.control));
+    for (int layer = 1; layer <= params::kNumLayers; ++layer) {
+        auto& slots = layerParam[static_cast<std::size_t>(layer - 1)];
+        for (std::size_t i = 0; i < params::kNumLayerSpecs; ++i)
+            slots.control[i] = raw(juce::String(params::makeId(params::kLayerSpecs[i], 1, layer)));
+        for (int cord = 1; cord <= params::kNumCords; ++cord)
+            for (std::size_t i = 0; i < params::kNumCordSpecs; ++i)
+                slots.cord[static_cast<std::size_t>(cord - 1)][i] =
+                    raw(juce::String(params::makeId(params::kCordSpecs[i], 1, layer, cord)));
     }
+    for (std::size_t i = 0; i < params::kNumPerformanceSpecs; ++i)
+        performanceParam[i] = raw(juce::String(params::makeId(params::kPerformanceSpecs[i])));
 
     arpParams.mode        = raw(scopeParamId(params::Scope::Seq, "arp",  "mode"));
     arpParams.octaveRange = raw(scopeParamId(params::Scope::Seq, "arp",  "octave_range"));
@@ -342,6 +354,8 @@ void ProteusEmuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     // behind at the old rate.
     engine.allNotesOff();
     for (auto& part : sounding) part.fill(kNotSounding);
+    arpPedalDown = false;
+    arpKeysOnPedal.fill(false);
     lastEnvRates.fill(-1.0f);   // forces the envelope to be rebuilt on the first block
     lastFilterType = -1;     // ...and the filter type to be pushed again at the new rate
 
@@ -448,6 +462,11 @@ void ProteusEmuProcessor::latchParameters() noexcept
         // the channel number. Defaults to the part number (see ParameterLayout.cpp), which is
         // what makes the out-of-the-box map "part N answers channel N" with nothing configured.
         const int channel = juce::jlimit(0, 16, readInt(pp.channel, part + 1));
+        // A part that has just changed channel will never hear its keys or its pedal come up.
+        if (channel != lastChannel[static_cast<std::size_t>(part)]) {
+            if (lastChannel[static_cast<std::size_t>(part)] >= 0) releasePart(part);
+            lastChannel[static_cast<std::size_t>(part)] = channel;
+        }
         if (channel > 0)
             channelParts[static_cast<std::size_t>(channel - 1)] |=
                 static_cast<std::uint16_t>(1u << static_cast<unsigned>(part));
@@ -483,28 +502,29 @@ void ProteusEmuProcessor::latchParameters() noexcept
     // 0..1 overload has existed in `LayerProgram.h` the whole time and is pinned by
     // `test_mod_matrix.cpp` against the integer table at rate 64. Sustain is the exception: it is
     // a LEVEL and `Type::Int` 0..127, so it still reads as an integer, below.
-    const std::array<float, 5> rates{ { readFloat(engineParams.volAttack, 0.0f),
-                                       readFloat(engineParams.volHold, 0.0f),
-                                       readFloat(engineParams.volDecay, 0.503937f),
-                                       static_cast<float>(readInt(engineParams.volSustain, 127)),
-                                       readFloat(engineParams.volRelease, 0.251969f) } };
+    //
+    // With a preset loaded these are layer 1's UNTOUCHED values: what the player does to an envelope
+    // reaches each layer as its own edit, and must not reach a neighbour that falls back to this one.
+    std::array<float, 5> rates{ { readFloat(engineParams.volAttack, 0.0f),
+                                 readFloat(engineParams.volHold, 0.0f),
+                                 readFloat(engineParams.volDecay, 0.503937f),
+                                 static_cast<float>(readInt(engineParams.volSustain, 127)),
+                                 readFloat(engineParams.volRelease, 0.251969f) } };
+    if (editsValid.load(std::memory_order_acquire))
+        for (std::size_t k = 0; k < rates.size(); ++k)
+            rates[k] = layerBaseline[0].control[kVolAttack + k].load(std::memory_order_relaxed);
     if (rates != lastEnvRates) {
         lastEnvRates = rates;
         // Safe to write here and nowhere else: the engine reads this shape in noteOn(), on this
         // same thread, so the write below is ordered against every read of it. Writing it from the
         // message thread would be a race, which is what `setDefaultEnvelope`'s own comment warns
         // about.
-        // Each stage takes its OWN printed ladder. Hold and Decay are not the same curve as
-        // Attack and Release -- E-MU printed four tables, and Hold tops out at 6.5 s where
-        // Release reaches 60 s. Passing the default ladder for all five, as this did, stretched
-        // every hold by roughly a factor of nine at the top of the panel.
-        using proteus::EnvRateLadder;
         engine.setDefaultEnvelope(proteus::EnvShape::ahdsr(
-            proteus::envTimeFromRate01(rates[0], EnvRateLadder::AttackRelease),
-            proteus::envTimeFromRate01(rates[1], EnvRateLadder::Hold),
-            proteus::envTimeFromRate01(rates[2], EnvRateLadder::Decay),
+            proteus::envTimeFromRate01(rates[0]),
+            proteus::envTimeFromRate01(rates[1]),
+            proteus::envTimeFromRate01(rates[2]),
             rates[3] / 127.0f,
-            proteus::envTimeFromRate01(rates[4], EnvRateLadder::AttackRelease)));
+            proteus::envTimeFromRate01(rates[4])));
     }
 
     // --- the filter -------------------------------------------------------------------------
@@ -539,29 +559,114 @@ void ProteusEmuProcessor::latchParameters() noexcept
     }
 
     // --- the player's edits to the loaded preset --------------------------------------------
-    proteus::PlayerEdits edits;
-    if (editsReady.load(std::memory_order_acquire)) {
-        // How far a control has been moved from where the preset put it, in units of its range.
-        const auto moved = [this](EditControl c, float range) {
-            const auto i = static_cast<std::size_t>(c);
-            if (editParam[i] == nullptr) return 0.0f;
-            const float d = (editParam[i]->load(std::memory_order_relaxed)
-                             - editBaseline[i].load(std::memory_order_relaxed)) / range;
-            return std::fabs(d) < 0.002f ? 0.0f : d;    // a host's round trip is not an edit
-        };
-        if (moved(kEditType, 1.0f) != 0.0f)
-            edits.filterType = static_cast<int>(std::lround(
-                editParam[kEditType]->load(std::memory_order_relaxed))) + 1;
-        edits.filterFreq01 = moved(kEditFreq, 255.0f);
-        edits.filterQ01    = moved(kEditQ, 127.0f);
-        for (int k = 0; k < 5; ++k) {
-            const float range = k == 3 ? 127.0f : 1.0f;     // sustain is a 0..127 level
-            edits.env[0][k] = moved(static_cast<EditControl>(kEditVolA + k), range);
-            edits.env[1][k] = moved(static_cast<EditControl>(kEditFilA + k), range);
-        }
-        edits.filterEnvAmount = moved(kEditFilAmount, 100.0f);
+    const std::uint32_t generation = editGeneration.load(std::memory_order_acquire);
+    if (generation != seenEditGeneration) {
+        seenEditGeneration = generation;
+        engine.beginPlayerEdits();
     }
-    engine.setPlayerEdits(edits);
+    if (editPublishers.load(std::memory_order_acquire) == 0) {
+        const proteus::PlayerEdits edits = readPlayerEdits();
+        // Read again: a preset change that began while the knobs were being read makes them a mixture.
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (editPublishers.load(std::memory_order_relaxed) == 0
+            && editGeneration.load(std::memory_order_relaxed) == generation)
+            engine.setPlayerEdits(edits);
+    }
+}
+
+proteus::PlayerEdits ProteusEmuProcessor::readPlayerEdits() const noexcept
+{
+    proteus::PlayerEdits out;
+    const auto perf = [this](std::size_t i, float range) {
+        return performanceParam[i] != nullptr
+                   ? performanceParam[i]->load(std::memory_order_relaxed) / range : 0.0f;
+    };
+    for (std::size_t k = 0; k < 5; ++k) {
+        out.all.env[0][k] = perf(k, 127.0f);
+        out.all.env[1][k] = perf(5 + k, 127.0f);
+    }
+    out.all.filterEnvAmount = perf(10, 100.0f);
+
+    if (!editsValid.load(std::memory_order_acquire)) return out;
+
+    for (std::size_t n = 0; n < layerParam.size(); ++n) {
+        const auto& now  = layerParam[n];
+        const auto& base = layerBaseline[n];
+        proteus::LayerEdits& e = out.layer[n];
+
+        // A host's round trip through text or 0..1 is not an edit: a switch or a whole number has to
+        // land on a different one, and a continuous control has to move by more than a 500th.
+        const auto value = [&](std::size_t i) { return now.control[i]->load(std::memory_order_relaxed); };
+        const auto moved = [&](std::size_t i) {
+            const auto& spec = params::kLayerSpecs[i];
+            const float d = value(i) - base.control[i].load(std::memory_order_relaxed);
+            const float least = spec.type == params::Type::Float
+                                    ? 0.002f * (spec.maxValue - spec.minValue) : 0.5f;
+            return std::fabs(d) < least ? 0.0f : d;
+        };
+        const auto index = [&](std::size_t i) { return static_cast<int>(std::lround(value(i))); };
+
+        if (moved(kFilterType) != 0.0f) e.filterType = index(kFilterType) + 1;
+        e.filterFreq01 = moved(kFilterFreq) / 255.0f;
+        e.filterQ01    = moved(kFilterQ) / 127.0f;
+        for (std::size_t k = 0; k < 5; ++k) {
+            const float range = k == 3 ? 127.0f : 1.0f;     // sustain is a 0..127 level
+            e.env[0][k] = moved(kVolAttack + k) / range;
+            e.env[1][k] = moved(kFilAttack + k) / range;
+            e.env[2][k] = moved(kAuxAttack + k) / range;
+        }
+        e.filterEnvAmount = moved(kFilAmount) / 100.0f;
+        e.auxEnvAmount    = moved(kAuxAmount) / 100.0f;
+
+        e.coarseSemis       = moved(kCoarse);
+        e.fineCents         = moved(kFine);
+        e.startDelaySeconds = moved(kStartDelay) * 0.001f;
+        if (moved(kLevel) != 0.0f) {
+            // The MIDI volume law, 40 log10: half way down is -12 dB. Level starts at 127, "as
+            // stored", so it only ever turns a layer down.
+            const float v = value(kLevel) / 127.0f;
+            e.gain = v * v;
+        }
+        e.pan = moved(kPan);
+        if (moved(kEnable) != 0.0f) e.enable = value(kEnable) >= 0.5f ? 1 : -1;
+
+        for (std::size_t n2 = 0; n2 < 2; ++n2) {
+            const std::size_t at = n2 == 0 ? kLfo1Rate : kLfo2Rate;      // rate, shape, delay, variation
+            auto& l = e.lfo[n2];
+            l.rateIndex = moved(at);
+            if (moved(at + 1) != 0.0f) l.shape = proteus::lfoShapeForChoice(index(at + 1));
+            if (moved(at + 2) != 0.0f)
+                l.delaySeconds = proteus::lfoDelayFromIndex(value(at + 2))
+                               - proteus::lfoDelayFromIndex(base.control[at + 2].load(std::memory_order_relaxed));
+            l.variation = moved(at + 3) / 127.0f;
+        }
+
+        for (std::size_t c = 0; c < now.cord.size(); ++c) {
+            const auto cur  = [&](std::size_t i) { return now.cord[c][i]->load(std::memory_order_relaxed); };
+            const auto diff = [&](std::size_t i) {
+                const float d = cur(i) - base.cord[c][i].load(std::memory_order_relaxed);
+                return std::fabs(d) < 0.5f ? 0.0f : d;
+            };
+            proteus::CordEdit& cord = e.cord[c];
+            if (diff(0) != 0.0f) cord.source = static_cast<std::int8_t>(std::lround(cur(0)));
+            if (diff(1) != 0.0f) cord.dest   = static_cast<std::int8_t>(std::lround(cur(1)));
+            cord.amount01 = diff(2) / proteus::kCordAmountFullScale;
+            e.anyCord = e.anyCord || cord != proteus::CordEdit{};
+        }
+    }
+    return out;
+}
+
+bool ProteusEmuProcessor::anyCordUses(int layer1Based,
+                                      std::initializer_list<proteus::ModSource> sources) const noexcept
+{
+    if (layer1Based < 1 || layer1Based > params::kNumLayers) return false;
+    for (const auto& cord : layerParam[static_cast<std::size_t>(layer1Based - 1)].cord) {
+        const auto src = static_cast<proteus::ModSource>(std::lround(cord[0]->load(std::memory_order_relaxed)));
+        if (cord[1]->load(std::memory_order_relaxed) < 0.5f) continue;    // no destination
+        for (const auto s : sources) if (s == src) return true;
+    }
+    return false;
 }
 
 void ProteusEmuProcessor::handleMidi(const std::uint8_t* data, int numBytes) noexcept
@@ -632,6 +737,22 @@ void ProteusEmuProcessor::handleMidiForPart(int part, const std::uint8_t* data,
                     engine.setPartControllers(part, c);
                     return;
                 }
+                case 4: case 7: case 10: {
+                    auto c = engine.partControllers(part);
+                    const float v = static_cast<float>(data[2] & 0x7F) / 127.0f;
+                    (data[1] == 4 ? c.pedal : data[1] == 7 ? c.volume : c.pan) = v;
+                    engine.setPartControllers(part, c);
+                    return;
+                }
+                case 64: case 65: case 66: {  // foot switches 1 to 3, and 64 is the sustain pedal
+                    auto c = engine.partControllers(part);
+                    const int n   = (data[1] & 0x7F) - 64;
+                    const float v = (data[2] & 0x7F) >= 64 ? 1.0f : 0.0f;
+                    if (v > c.foot[n]) c.footFlip[n] = 1.0f - c.footFlip[n];
+                    c.foot[n] = v;
+                    engine.setPartControllers(part, c);
+                    return;
+                }
                 case 120:  // All Sound Off
                 case 121:  // Reset All Controllers
                 case 123:  // All Notes Off
@@ -682,15 +803,30 @@ void ProteusEmuProcessor::releaseKey(int part, int playedNote) noexcept
     engine.noteOff(part, sounded);
 }
 
+void ProteusEmuProcessor::releasePart(int part) noexcept
+{
+    for (std::uint8_t& slot : sounding[static_cast<std::size_t>(part)]) {
+        if (slot == kNotSounding) continue;
+        engine.noteOff(part, slot);
+        slot = kNotSounding;
+    }
+    // After the keys, so that what the pedal was holding goes with them.
+    auto c = engine.partControllers(part);
+    for (float& f : c.foot) f = 0.0f;
+    engine.setPartControllers(part, c);
+}
+
 void ProteusEmuProcessor::releaseAllPlayedKeys() noexcept
 {
-    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
-        for (std::size_t key = 0; key < sounding[static_cast<std::size_t>(part)].size(); ++key) {
-            std::uint8_t& slot = sounding[static_cast<std::size_t>(part)][key];
-            if (slot == kNotSounding) continue;
-            engine.noteOff(part, slot);
-            slot = kNotSounding;
-        }
+    for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part) releasePart(part);
+}
+
+void ProteusEmuProcessor::liftArpPedal(int offset) noexcept
+{
+    arpPedalDown = false;
+    for (std::size_t key = 0; key < arpKeysOnPedal.size(); ++key)
+        if (arpKeysOnPedal[key]) arpPlayer.noteOff(static_cast<int>(key), offset);
+    arpKeysOnPedal.fill(false);
 }
 
 void ProteusEmuProcessor::renderSpan(float* left, float* right, int count) noexcept
@@ -977,17 +1113,21 @@ juce::File ProteusEmuProcessor::getBanksRoot() const
 
 void ProteusEmuProcessor::setBanksRoot(const juce::File& dir)
 {
+    // The same folder feeds both halves of the plugin: `exb/` is where the voice engine's banks
+    // live and `syx/` is where the arp dumps live, which is why the editor asks for the folder
+    // holding both. Returns immediately — the walk and the load are the loader thread's work.
+    adoptBanksFolder(dir);
+    requestBankLoad(dir, presetIndexFromEnvironment());
+}
+
+void ProteusEmuProcessor::adoptBanksFolder(const juce::File& dir)
+{
     {
         const juce::ScopedLock sl(pathLock);
         banksRoot = dir;
         loadMessage = "Scanning " + dir.getFileName() + "...";
         bankMessage = "Looking for a bank in " + dir.getFileName() + "...";
     }
-
-    // The same folder feeds both halves of the plugin: `exb/` is where the voice engine's banks
-    // live and `syx/` is where the arp dumps live, which is why the editor asks for the folder
-    // holding both. Returns immediately — the walk and the load are the loader thread's work.
-    requestBankLoad(dir, presetIndexFromEnvironment());
 
     arpLibrary.onScanFinished = [this] {
         const auto idx = arpLibrary.getIndex();
@@ -1207,14 +1347,13 @@ void ProteusEmuProcessor::loaderThreadMain()
         // fall back on it, and the plugin's own default is built from the volume-envelope page and
         // is not the engine's built-in shape -- the literals below are the same parameter defaults
         // `latchParameters` reads as its fallbacks a few hundred lines up.
-        using proteus::EnvRateLadder;
         proteus::CalibrationState calibration{};
         calibration.defaultEnvelope = proteus::EnvShape::ahdsr(
-            proteus::envTimeFromRate01(0.0f, EnvRateLadder::AttackRelease),
-            proteus::envTimeFromRate01(0.0f, EnvRateLadder::Hold),
-            proteus::envTimeFromRate01(0.503937f, EnvRateLadder::Decay),
+            proteus::envTimeFromRate01(0.0f),
+            proteus::envTimeFromRate01(0.0f),
+            proteus::envTimeFromRate01(0.503937f),
             127.0f / 127.0f,
-            proteus::envTimeFromRate01(0.251969f, EnvRateLadder::AttackRelease));
+            proteus::envTimeFromRate01(0.251969f));
         proteus::calibrateBankLevels(*bank, calibration);
 
         const auto presetCount = static_cast<int>(bank->presets().size());
@@ -1283,6 +1422,11 @@ void ProteusEmuProcessor::loaderThreadMain()
         // channels, and the player has no way to tell that from a broken bank. They all start on
         // the same preset and each can be pointed somewhere else afterwards, which is what
         // "synth1, synth2, each selecting its own patch" means in practice.
+        // The filter and envelope pages show the preset that is now playing, on a fresh load as
+        // much as on a click. Left out, the knobs kept the previous bank's values and the first
+        // touch of one was measured from the wrong place. Opened BEFORE the publish, so that no note
+        // of the new preset can be played with the old one's edits.
+        const EditPublish publishing{ *this };
         bool anyPublished = false;
         for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
             if (engine.publishPreset(part, published, static_cast<std::uint16_t>(index)))
@@ -1294,15 +1438,9 @@ void ProteusEmuProcessor::loaderThreadMain()
         for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
             partPreset[static_cast<std::size_t>(part)] = index;
 
-        // The filter and envelope pages show the preset that is now playing, on a fresh load as
-        // much as on a click. Left out, the knobs kept the previous bank's values and the first
-        // touch of one was measured from the wrong place. A restored session is the exception:
-        // its saved knob positions are already in the parameters and must not be overwritten.
-        editsReady.store(false, std::memory_order_release);
-        bool restoring = false;
-        for (const auto& pending : pendingPartPreset)
-            restoring = restoring || pending.load(std::memory_order_acquire) >= 0;
-        if (!restoring) {
+        // A restored session is the exception: its saved knob positions are already in the
+        // parameters, and `applyPendingPartPresets` below measures them against its own preset.
+        if (pendingPartPreset[0].load(std::memory_order_acquire) < 0) {
             publishPresetToParameters(index);
             publishEditBaseline(index);
         }
@@ -1367,6 +1505,20 @@ void ProteusEmuProcessor::migrateStateToClassicMode(juce::ValueTree& params)
     params.addChild(node, -1, nullptr);
 }
 
+void ProteusEmuProcessor::migrateStateToLayerEdits(juce::ValueTree& params)
+{
+    // The performance strip's own parameters did not exist. Written in as 0 for the reason given
+    // above: a parameter missing from the tree keeps whatever it holds now.
+    for (const auto& spec : proteus::params::kPerformanceSpecs) {
+        const juce::String id{ proteus::params::makeId(spec) };
+        if (params.getChildWithProperty("id", id).isValid()) continue;
+        juce::ValueTree node{ "PARAM" };
+        node.setProperty("id", id, nullptr);
+        node.setProperty("value", spec.defaultValue, nullptr);
+        params.addChild(node, -1, nullptr);
+    }
+}
+
 void ProteusEmuProcessor::migrateStateToV2(juce::ValueTree& params)
 {
     namespace pid = proteus::params;
@@ -1409,6 +1561,7 @@ void ProteusEmuProcessor::getStateInformation(juce::MemoryBlock& destData)
     root.appendChild(viewState.createCopy(), nullptr);
 
     root.setProperty(kBanksRootKey, getBanksRoot().getFullPathName(), nullptr);
+    root.setProperty(kRomPathKey, getLoadedRomPath(), nullptr);
 
     // The sixteen parts' patches. Saved as a list rather than sixteen properties so the shape is
     // one thing to read and one thing to migrate.
@@ -1443,10 +1596,17 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
 
     // Tolerate state written before this wrapper existed: a bare APVTS tree with no root.
     if (root.hasType("params")) {
+        const EditPublish publishing{ *this };
+        migrateStateToLayerEdits(root);
         apvts.replaceState(root);
+        legacyKnobs.store(true, std::memory_order_release);
+        adoptRestoredKnobs();
         return;
     }
     if (!root.hasType(kStateRoot)) return;
+
+    // From here until the knobs have been measured against their own preset they mean nothing.
+    const EditPublish publishing{ *this };
 
     // The version is read but not enforced as a floor. A newer file opened in an older build
     // should load what it understands rather than refuse: refusing is the failure mode that ends
@@ -1456,6 +1616,9 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
     if (auto params = root.getChildWithName("params"); params.isValid()) {
         if (version < proteus::params::kStateVersionEnvRateFloat) migrateStateToV2(params);
         if (version < proteus::params::kStateVersionEngineMode) migrateStateToClassicMode(params);
+        if (version < proteus::params::kStateVersionLayerEdits) migrateStateToLayerEdits(params);
+        legacyKnobs.store(version < proteus::params::kStateVersionLayerEdits, std::memory_order_release);
+        editsValid.store(false, std::memory_order_release);
         apvts.replaceState(params);
     }
 
@@ -1509,7 +1672,10 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
                 const juce::ScopedLock sl(pathLock);
                 banksRoot = dir;
             } else {
-                setBanksRoot(dir);
+                adoptBanksFolder(dir);
+                // The ROM the session was saved with, or the folder's first when it did not say.
+                const juce::File rom{ root.getProperty(kRomPathKey).toString() };
+                requestBankLoad(rom.existsAsFile() ? rom : dir, presetIndexFromEnvironment());
                 bankLoadRequested = true;
             }
         }
@@ -1518,7 +1684,10 @@ void ProteusEmuProcessor::setStateInformation(const void* data, int sizeInBytes)
     // No load on the way -- the environment named the bank, or the session remembered no folder.
     // Whatever is live now is what those indices were saved against, so apply them here. The
     // exchange inside makes this safe against the loader reaching them first.
-    if (havePendingPartPresets && !bankLoadRequested) applyPendingPartPresets();
+    if (!bankLoadRequested) {
+        if (havePendingPartPresets) applyPendingPartPresets();
+        if (!editsValid.load(std::memory_order_acquire)) adoptRestoredKnobs();
+    }
 
     if (onPatternChanged) onPatternChanged();
 }
@@ -1543,6 +1712,11 @@ bool ProteusEmuProcessor::publishPartPreset(int part, int presetIndex)
 
 bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
 {
+    // Before the publish, so no note of the new preset is played with the old one's edits.
+    std::optional<EditPublish> publishing;
+    if (part == 0 && liveBank != nullptr && presetIndex >= 0
+        && presetIndex < static_cast<int>(liveBank->presets().size()))
+        publishing.emplace(*this);
     if (!publishPartPreset(part, presetIndex)) return false;
     // Part 0 alone, because `kDeepEditParts` is 1: it is the only part with layer parameters to
     // write into, and the arp is one master set rather than sixteen (ADR 0004 decision 3 is still
@@ -1550,7 +1724,6 @@ bool ProteusEmuProcessor::setPartPreset(int part, int presetIndex)
     // the deep-edit page and the arpeggiator exactly where they were, which is the honest
     // behaviour -- the alternative is a knob that claims to describe a patch it is not editing.
     if (part == 0) {
-        editsReady.store(false, std::memory_order_release);
         publishPresetToParameters(presetIndex);
         publishEditBaseline(presetIndex);
         applyPresetArp(presetIndex);
@@ -1570,9 +1743,7 @@ void ProteusEmuProcessor::applyPendingPartPresets()
             pendingPartPreset[static_cast<std::size_t>(part)].exchange(-1,
                                                                        std::memory_order_acq_rel);
         if (wanted >= 0) publishPartPreset(part, wanted);
-        // A restored session keeps the knob positions it was saved with. Against this preset's own
-        // values they are the player's edits, and they come back as edits.
-        if (wanted >= 0 && part == 0) publishEditBaseline(wanted);
+        if (wanted >= 0 && part == 0) adoptRestoredKnobs();
     }
 }
 
@@ -1748,203 +1919,175 @@ LayerFilterPanel filterPanelFor(const proteus::LayerProgram& lp)
 
 }  // namespace
 
-void ProteusEmuProcessor::publishEditBaseline(int presetIndex)
+const proteus::LayerProgram* ProteusEmuProcessor::layerOf(int presetIndex, int layer1Based) const
 {
-    editsReady.store(false, std::memory_order_release);
     if (liveBank == nullptr || presetIndex < 0
-        || presetIndex >= static_cast<int>(liveBank->presets().size())) return;
+        || presetIndex >= static_cast<int>(liveBank->presets().size())) return nullptr;
     const auto& preset = liveBank->presets()[static_cast<std::size_t>(presetIndex)];
-    const proteus::LayerProgram* lp =
-        preset.layerCount > 0 ? liveBank->layerProgram(preset.firstLayer) : nullptr;
-    if (lp == nullptr || !lp->valid) return;     // nothing to edit; the fallback filter applies
+    if (layer1Based < 1 || static_cast<std::uint32_t>(layer1Based) > preset.layerCount) return nullptr;
+    const auto* lp = liveBank->layerProgram(static_cast<std::size_t>(preset.firstLayer)
+                                            + static_cast<std::size_t>(layer1Based - 1));
+    // A record whose parameter chunk did not read leaves a default program behind, and the engine
+    // refuses it and plays the layer the stock way. Stock is what the page must show.
+    return lp != nullptr && lp->valid ? lp : nullptr;
+}
 
-    // The value the parameter would hold, after its own range and rounding.
-    const auto snap = [this](const char* section, const char* control, float v) {
-        auto* rp = dynamic_cast<juce::RangedAudioParameter*>(
-            apvts.getParameter(ui::layerParamId(1, 1, section, control)));
-        return rp != nullptr ? rp->convertFrom0to1(rp->convertTo0to1(v)) : v;
-    };
-    const auto base = [this](EditControl c, float v) {
-        editBaseline[static_cast<std::size_t>(c)].store(v, std::memory_order_relaxed);
-    };
-    const auto dflt = [this](const char* section, const char* control) {
-        auto* rp = dynamic_cast<juce::RangedAudioParameter*>(
-            apvts.getParameter(ui::layerParamId(1, 1, section, control)));
-        return rp != nullptr ? rp->convertFrom0to1(rp->getDefaultValue()) : 0.0f;
-    };
+ProteusEmuProcessor::LayerPanel
+ProteusEmuProcessor::panelFor(const proteus::LayerProgram* lp, int layer1Based)
+{
+    // EVERY CONTROL STARTS AT ITS DEFAULT, so a control the preset says nothing about goes back to
+    // neutral with each preset instead of keeping what was last done to it. Those are Level (the
+    // record's -96..+10 dB has no exact place on a 0..127 knob, so the knob is a trim under it)
+    // and the two envelope Amounts (extra depth on top of the preset's cords).
+    LayerPanel out;
+    for (std::size_t i = 0; i < params::kNumLayerSpecs; ++i)
+        out.control[i] = params::kLayerSpecs[i].defaultValue;
+    if (lp == nullptr) {
+        out.control[kEnable] = layer1Based == 1 ? 1.0f : 0.0f;
+        return out;
+    }
 
     const LayerFilterPanel f = filterPanelFor(*lp);
-    base(kEditType, snap("filter", "type", f.type));
-    base(kEditFreq, snap("filter", "freq", f.freq));
-    base(kEditQ,    snap("filter", "q",    f.q));
+    out.control[kFilterType] = f.type;
+    out.control[kFilterFreq] = f.freq;
+    out.control[kFilterQ]    = f.q;
 
-    static constexpr const char* kControls[5] = { "attack", "hold", "decay", "sustain", "release" };
-    static constexpr int kStageFor[5] = { 0, 1, 2, 3, 4 };
-    for (int slot = 0; slot < 2; ++slot) {
-        const char* section = slot == 0 ? "volenv" : "filtenv";
-        const bool stock = slot == 0 && !lp->hasVolumeEnvelope;
-        for (int k = 0; k < 5; ++k) {
-            const float stored = k == 3
-                ? juce::jlimit(0.0f, 127.0f, lp->env[slot].level[3] * 127.0f)
-                : lp->envRate01[slot][kStageFor[k]];
-            base(static_cast<EditControl>((slot == 0 ? kEditVolA : kEditFilA) + k),
-                 stock ? dflt(section, kControls[k]) : snap(section, kControls[k], stored));
+    // Six record stages (A1, A2, D1, D2, R1, R2) onto the panel's five controls. Sustain is a LEVEL
+    // and comes from the stage the envelope waits at. A volume envelope the engine refused is left at
+    // the stock values, because stock is what plays: see `LayerProgram::hasVolumeEnvelope`.
+    constexpr std::size_t kFirst[3] = { kVolAttack, kFilAttack, kAuxAttack };
+    for (std::size_t slot = 0; slot < 3; ++slot) {
+        if (slot == 0 && !lp->hasVolumeEnvelope) continue;
+        const std::size_t at = kFirst[slot];
+        out.control[at + 0] = lp->envRate01[slot][0];
+        out.control[at + 1] = lp->envRate01[slot][1];
+        out.control[at + 2] = lp->envRate01[slot][2];
+        out.control[at + 3] = lp->env[slot].level[3] * 127.0f;
+        out.control[at + 4] = lp->envRate01[slot][4];
+    }
+
+    out.control[kPan]    = static_cast<float>(lp->pan);
+    out.control[kCoarse] = static_cast<float>(lp->coarseTuneSemis);
+    out.control[kFine]   = lp->fineTuneCents;
+    out.control[kStartDelay] = lp->startDelaySeconds * 1000.0f;
+    // What the engine does: a layer on the -96 dB floor is skipped unless a cord can raise it.
+    out.control[kEnable] = lp->volumeDb <= -96.0f && !lp->risesFromSilence ? 0.0f : 1.0f;
+
+    for (std::size_t n = 0; n < 2; ++n) {
+        const std::size_t at = n == 0 ? kLfo1Rate : kLfo2Rate;
+        out.control[at + 0] = proteus::lfoIndexFromRate(lp->lfo[n].rateHz);
+        out.control[at + 1] = static_cast<float>(proteus::lfoChoiceForShape(lp->lfo[n].shapeIndex));
+        // A delay given as a note value has no place on the knob. It shows 0, and turning it adds.
+        out.control[at + 2] = lp->lfo[n].delayDivision > 0 ? 0.0f : proteus::lfoIndexFromDelay(lp->lfo[n].delaySeconds);
+        out.control[at + 3] = lp->lfo[n].variation * 127.0f;
+    }
+
+    for (std::size_t c = 0; c < out.cord.size(); ++c) {
+        const proteus::ModCord& cord = lp->cords.cord[c];
+        out.cord[c] = { static_cast<float>(cord.source), static_cast<float>(cord.dest),
+                        cord.amount01 * proteus::kCordAmountFullScale };
+    }
+    return out;
+}
+
+template <typename Fn>
+void ProteusEmuProcessor::forEachLayerControl(int presetIndex, Fn&& fn)
+{
+    const auto param = [this](const juce::String& id) {
+        return dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(id));
+    };
+    for (int layer = 1; layer <= params::kNumLayers; ++layer) {
+        const LayerPanel panel = panelFor(layerOf(presetIndex, layer), layer);
+        auto& base = layerBaseline[static_cast<std::size_t>(layer - 1)];
+        for (std::size_t i = 0; i < params::kNumLayerSpecs; ++i)
+            if (auto* p = param(juce::String(params::makeId(params::kLayerSpecs[i], 1, layer))))
+                fn(*p, base.control[i], panel.control[i]);
+        for (int c = 1; c <= params::kNumCords; ++c) {
+            const auto& row = panel.cord[static_cast<std::size_t>(c - 1)];
+            const float values[3] = { row.source, row.dest, row.amount };
+            for (std::size_t i = 0; i < params::kNumCordSpecs; ++i)
+                if (auto* p = param(juce::String(params::makeId(params::kCordSpecs[i], 1, layer, c))))
+                    fn(*p, base.cord[static_cast<std::size_t>(c - 1)][i], values[i]);
         }
     }
-    base(kEditFilAmount, dflt("filtenv", "amount"));
-    editsReady.store(true, std::memory_order_release);
 }
+
+void ProteusEmuProcessor::publishEditBaseline(int presetIndex)
+{
+    const EditPublish publishing{ *this };
+    editsValid.store(false, std::memory_order_release);
+    if (liveBank == nullptr || presetIndex < 0
+        || presetIndex >= static_cast<int>(liveBank->presets().size())) return;
+    layerCount.store(static_cast<int>(liveBank->presets()[static_cast<std::size_t>(presetIndex)].layerCount),
+                     std::memory_order_relaxed);
+    // The value the parameter would hold, after its own range and rounding.
+    forEachLayerControl(presetIndex, [](juce::RangedAudioParameter& p, std::atomic<float>& base, float v) {
+        base.store(p.convertFrom0to1(p.convertTo0to1(v)), std::memory_order_relaxed);
+    });
+    // With no readable first layer the fallback filter and envelope apply, from the knobs themselves.
+    if (layerOf(presetIndex, 1) != nullptr) editsValid.store(true, std::memory_order_release);
+}
+
+namespace {
+/// Moves a control to a value and tells the host, unless it is already there: a preset change touches
+/// some four hundred of them and most do not move.
+void moveTo(juce::RangedAudioParameter& p, float value)
+{
+    const float n = p.convertTo0to1(value);
+    if (p.getValue() != n) p.setValueNotifyingHost(n);
+}
+}  // namespace
 
 void ProteusEmuProcessor::publishPresetToParameters(int presetIndex)
 {
-    if (liveBank == nullptr) return;
-    const auto& presets = liveBank->presets();
-    if (presetIndex < 0 || presetIndex >= static_cast<int>(presets.size())) return;
-    const auto& preset = presets[static_cast<std::size_t>(presetIndex)];
+    if (liveBank == nullptr || presetIndex < 0
+        || presetIndex >= static_cast<int>(liveBank->presets().size())) return;
 
-    const auto set = [this](const juce::String& id, float realValue) {
-        if (auto* p = dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(id)))
-            p->setValueNotifyingHost(p->convertTo0to1(realValue));
-    };
+    const EditPublish publishing{ *this };
+    forEachLayerControl(presetIndex, [](juce::RangedAudioParameter& p, std::atomic<float>&, float v) {
+        moveTo(p, v);
+    });
+    // The performance strip's envelope pages are offsets, and no offset outlives its preset.
+    for (const auto& spec : params::kPerformanceSpecs)
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*>(
+                apvts.getParameter(juce::String(params::makeId(spec)))))
+            moveTo(*p, spec.defaultValue);
+}
 
-    // PART AND LAYER ARE 1-BASED IN THE IDS. `ParameterLayout` builds them with
-    // `for (part = 1; part <= kDeepEditParts)` and `for (layer = 1; layer <= kNumLayers)`, so the
-    // ids run part1_l1 .. part1_l4. Writing part0_l0 found no parameter at all and failed
-    // silently -- every knob stayed where it was and the patch looked like it had not loaded.
-    static constexpr int kDeepEditPart = 1;
-
-    // Puts one layer's whole strip back to the parameter defaults. Used for layers the preset
-    // does not have, and for layers whose parameter record did not read -- in both cases the
-    // engine is playing stock, so stock is what the panel must show.
-    const auto resetLayer = [this](int layerId) {
-        for (const char* section : { "layer", "sample", "filter", "volenv", "filtenv", "auxenv",
-                                     "lfo1", "lfo2" })
-            for (const char* control : { "level", "pan", "enable", "coarse", "fine", "type",
-                                         "freq", "q", "attack", "hold", "decay", "sustain",
-                                         "release", "rate", "shape", "amount" }) {
-                const juce::String id = ui::layerParamId(kDeepEditPart, layerId, section, control);
-                if (id.isEmpty()) continue;   // that section has no such control
-                if (auto* rp = dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(id)))
-                    rp->setValueNotifyingHost(rp->getDefaultValue());
-            }
-    };
-
-    const int layers = juce::jmin(static_cast<int>(preset.layerCount), params::kNumLayers);
-    for (int layer = 0; layer < layers; ++layer) {
-        const int layerId = layer + 1;
-        const proteus::LayerProgram* lp =
-            liveBank->layerProgram(static_cast<std::size_t>(preset.firstLayer) 
-                                   + static_cast<std::size_t>(layer));
-        // `valid` MATTERS AS MUCH AS NULL. A record whose parameter chunk did not read leaves a
-        // default-constructed LayerProgram behind, and `Voice::startModulated` refuses it and
-        // plays the layer the stock way. Publishing its fields anyway would show the player
-        // numbers the engine is not using -- the same mistake, one field along, as writing a
-        // filter type we cannot attribute.
-        if (lp == nullptr || !lp->valid) { resetLayer(layerId); continue; }
-
-        const LayerFilterPanel filterPanel = filterPanelFor(*lp);
-        set(ui::layerParamId(kDeepEditPart, layerId, "filter", "type"), filterPanel.type);
-        set(ui::layerParamId(kDeepEditPart, layerId, "filter", "freq"), filterPanel.freq);
-        set(ui::layerParamId(kDeepEditPart, layerId, "filter", "q"),    filterPanel.q);
-
-        // Six record stages (A1, A2, D1, D2, R1, R2) onto the panel's five controls. Sustain is
-        // a LEVEL and comes from the stage the envelope waits at, not from a rate.
-        struct Slot { proteus::ProgramEnv env; const char* section; };
-        static constexpr Slot kSlots[] = {
-            { proteus::ProgramEnv::Volume,    "volenv"  },
-            { proteus::ProgramEnv::Filter,    "filtenv" },
-            { proteus::ProgramEnv::Auxiliary, "auxenv"  },
-        };
-        for (const Slot& slot : kSlots) {
-            const int i = static_cast<int>(slot.env);
-
-            // A VOLUME ENVELOPE THE ENGINE REFUSED IS NOT PUBLISHED. 99 layers of the corpus store
-            // an E5Am record with no time in any segment that waits at level 0 -- silence from the
-            // voice's first sample to its last -- and `compileLayerProgram` hands those layers
-            // back to the engine's default envelope instead (`LayerProgram.cpp`). Writing the
-            // rejected record into the parameters anyway put its sustain of 0 into
-            // `part1_l1_volenv_sustain`, which `latchParameters` reads straight back out and feeds
-            // to `setDefaultEnvelope` -- so the fallback envelope became silent too and the 30
-            // presets concerned stayed silent, the fix undone one round trip later. The page must
-            // show what is being PLAYED -- and what is being played is the STOCK envelope, so the
-            // page is put back to stock rather than left on the previous preset's values. Leaving
-            // them is not a smaller change: these parameters are sticky, so a percussive preset
-            // selected a moment earlier leaves a sustain of 0 behind and the next preset's
-            // fallback is silent for a reason that is nowhere in its own data.
-            if (slot.env == proteus::ProgramEnv::Volume && !lp->hasVolumeEnvelope) {
-                for (const char* control : { "attack", "hold", "decay", "release", "sustain" })
-                    if (auto* rp = dynamic_cast<juce::RangedAudioParameter*>(
-                            apvts.getParameter(ui::layerParamId(kDeepEditPart, layerId,
-                                                                slot.section, control))))
-                        rp->setValueNotifyingHost(rp->getDefaultValue());
-                continue;
-            }
-
-            set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "attack"),  lp->envRate01[i][0]);
-            set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "hold"),    lp->envRate01[i][1]);
-            set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "decay"),   lp->envRate01[i][2]);
-            set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "release"), lp->envRate01[i][4]);
-            set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "sustain"),
-                juce::jlimit(0.0f, 127.0f, lp->env[i].level[3] * 127.0f));
-            // Amount is the player's own extra depth on top of the preset's cords.
-            if (slot.env != proteus::ProgramEnv::Volume)
-                set(ui::layerParamId(kDeepEditPart, layerId, slot.section, "amount"), 0.0f);
-        }
-
-        // THE REST OF THE LAYER, which selecting a patch never used to touch.
-        //
-        // Reported as "changing preset doesn't change to the parameters of that preset across all
-        // parameters", and the panel's own `preset-parameters` check had been failing on it. Only
-        // the three envelopes and (almost never) filter Freq/Q were published, so Pan, the tuning
-        // and both LFOs kept whatever the previous patch left there.
-        //
-        // EVERY VALUE BELOW IS ONE THAT CAN BE INVERTED EXACTLY. That is the whole rule, and it
-        // is ADR 0003's rule: a knob showing a number we had to guess is the same error as the
-        // engine playing one. What is NOT published, and why, is listed after this block.
-        set(ui::layerParamId(kDeepEditPart, layerId, "layer", "pan"),
-            static_cast<float>(lp->pan));                       // both are -64..+63
-        set(ui::layerParamId(kDeepEditPart, layerId, "sample", "coarse"),
-            juce::jlimit(-36.0f, 36.0f, static_cast<float>(lp->coarseTuneSemis)));
-        set(ui::layerParamId(kDeepEditPart, layerId, "sample", "fine"),
-            juce::jlimit(-50.0f, 50.0f, lp->fineTuneCents));
-
-        // A layer at the -96 dB floor is one `VoiceEngine::noteOn` now skips outright, so the
-        // toggle is showing exactly what the engine does rather than a reading of the data.
-        set(ui::layerParamId(kDeepEditPart, layerId, "layer", "enable"),
-            lp->volumeDb <= -96.0f ? 0.0f : 1.0f);
-
-        // The rate curve is strongly non-linear and `lfoIndexFromRate` is its documented inverse
-        // -- the same call `Voice::startModulated` makes to drive the engine, so the knob and the
-        // LFO cannot disagree. Shape: the record's byte runs past the eight shapes we name and
-        // `LfoBank::shapeValue` plays anything above them as Triangle, so Triangle is what the
-        // panel shows for those. Again: what is PLAYED, not what is stored.
-        for (int n = 0; n < 2; ++n) {
-            const char* section = (n == 0) ? "lfo1" : "lfo2";
-            set(ui::layerParamId(kDeepEditPart, layerId, section, "rate"),
-                juce::jlimit(0.0f, 127.0f, proteus::lfoIndexFromRate(lp->lfo[n].rateHz)));
-            const int shape = lp->lfo[n].shapeIndex < params::kNumLfoShapes
-                                  ? static_cast<int>(lp->lfo[n].shapeIndex) : 0;
-            set(ui::layerParamId(kDeepEditPart, layerId, section, "shape"),
-                static_cast<float>(shape));
-        }
-
-        // NOT PUBLISHED, EACH FOR A STATED REASON, none of them "we did not get to it":
-        //   layer/level     the record stores amplifier volume in dB (-96..+10); the panel's
-        //                   control is the hardware's 0..127 Level. No transcribed curve joins
-        //                   them, so writing one would be a guess on every patch in the library.
-        //   lfo*/delay      the record stores seconds; the control is 0..127 with no inverse.
-        //   lfo*/variation  `LfoSettings::variation` is not set from any preset (Lfo.h).
-        //   sample/index, sample/delay
-        //                   no corresponding field on LayerProgram at all.
+void ProteusEmuProcessor::adoptRestoredKnobs()
+{
+    const int preset = partPreset[0];
+    const EditPublish publishing{ *this };
+    if (!legacyKnobs.load(std::memory_order_acquire) || layerOf(preset, 1) == nullptr) {
+        publishEditBaseline(preset);
+        return;
     }
+    legacyKnobs.store(false, std::memory_order_release);
 
-    // LAYERS THE NEW PRESET DOES NOT HAVE GO BACK TO STOCK.
-    //
-    // These parameters are sticky. Selecting a four-layer patch and then a one-layer patch used
-    // to leave layers 2-4 showing the previous patch's tuning and LFOs, which belong to no patch
-    // on screen -- the same class of bug as the sustain-of-0 that the volume envelope above
-    // already guards against, and the reason that guard exists.
-    for (int layer = layers; layer < params::kNumLayers; ++layer) resetLayer(layer + 1);
+    // AN OLDER SESSION. Its layer 1 filter and envelope knobs moved every layer, and nothing read its
+    // other layer controls or its cords, so those are replaced by what the preset stores. What the
+    // player did to the filter and envelopes is put on all four tabs, where it does what it did.
+    const LayerPanel stored = panelFor(layerOf(preset, 1), 1);
+    std::array<float, params::kNumLayerSpecs> change{};
+    for (std::size_t i = kFilterType; i <= kFilAmount; ++i) {
+        auto* p = dynamic_cast<juce::RangedAudioParameter*>(
+            apvts.getParameter(juce::String(params::makeId(params::kLayerSpecs[i], 1, 1))));
+        if (p == nullptr) continue;
+        const float was = p->convertFrom0to1(p->convertTo0to1(stored.control[i]));
+        change[i] = p->convertFrom0to1(p->getValue()) - was;
+    }
+    publishPresetToParameters(preset);
+    publishEditBaseline(preset);
+    for (int layer = 1; layer <= params::kNumLayers; ++layer) {
+        if (layerOf(preset, layer) == nullptr) continue;
+        for (std::size_t i = kFilterType; i <= kFilAmount; ++i) {
+            if (std::fabs(change[i]) < 1.0e-4f) continue;
+            if (auto* p = dynamic_cast<juce::RangedAudioParameter*>(
+                    apvts.getParameter(juce::String(params::makeId(params::kLayerSpecs[i], 1, layer)))))
+                moveTo(*p, i == kFilterType ? stored.control[i] + change[i]
+                                            : p->convertFrom0to1(p->getValue()) + change[i]);
+        }
+    }
 }
 
 int ProteusEmuProcessor::partPresetIndex(int part) const noexcept
@@ -2037,6 +2180,11 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
     }
     const bool rolling = transport.valid && transport.playing;
 
+    // The same tempo for everything a preset times in note values. With no host tempo the internal one.
+    engine.setTempo(transport.valid && transport.bpm > 1.0
+                        ? transport.bpm : static_cast<double>(f(arpParams.tempo, 120.0f)));
+    if (rolling) engine.setSongPosition(transport.ppqPosition);
+
     // THE PAGE'S OWN SETTINGS. These eleven parameters were bound in the editor and read by
     // nothing: `setSettings` ran once at startup with hardcoded values, so every control on the
     // Arp page did precisely nothing. All of them are Latch::Block, so once per block is the
@@ -2085,6 +2233,7 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
             arpSink.out = &arpScratch;
             arpPlayer.allNotesOff(0, arpSink);
             arpPlayer.reset();
+            liftArpPedal(0);
             arpSink.out = nullptr;
             midi.addEvents(arpScratch, 0, numSamples, 0);
             arpWasEnabled = false;
@@ -2108,6 +2257,7 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
             arpScratch.clear();
             arpSink.out = &arpScratch;
             arpPlayer.allNotesOff(0, arpSink);
+            liftArpPedal(0);
             arpSink.out = nullptr;
             midi.addEvents(arpScratch, 0, numSamples, 0);
         }
@@ -2121,19 +2271,38 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
         // that key's key-up is about to be swallowed -- so it would never stop, and every note
         // played afterwards would pile on top of it. Release them here instead, while the key-up
         // path still works, and the arp starts from silence as the hardware's does.
+        for (int part = 0; part < proteus::VoiceEngine::kNumParts; ++part)
+            arpPedalDown = arpPedalDown || engine.partControllers(part).foot[0] >= 0.5f;
         releaseAllPlayedKeys();
     }
     arpWasEnabled = true;
 
     // The player's keys drive the arp instead of the engine. Everything else -- CCs, panic,
     // program change -- passes straight through untouched.
+    //
+    // EXCEPT THE SUSTAIN PEDAL, which holds the player's KEYS down and not the notes the pattern makes
+    // from them. Left to reach the engine it would hold every step the arp plays, and the riff would
+    // pile up into one chord until the voices ran out.
     arpScratch.clear();
     for (const juce::MidiMessageMetadata m : midi) {
         const juce::MidiMessage msg = m.getMessage();
         const int at = juce::jlimit(0, numSamples, m.samplePosition);
-        if (msg.isNoteOn())        arpPlayer.noteOn(msg.getNoteNumber(), msg.getVelocity(), at);
-        else if (msg.isNoteOff())  arpPlayer.noteOff(msg.getNoteNumber(), at);
-        else                       arpScratch.addEvent(msg, at);
+        const auto key = static_cast<std::size_t>(juce::jlimit(0, 127, msg.getNoteNumber()));
+        if (msg.isNoteOn()) {
+            if (arpKeysOnPedal[key]) arpKeysOnPedal[key] = false;     // it never went up, to the arp
+            else                     arpPlayer.noteOn(msg.getNoteNumber(), msg.getVelocity(), at);
+        } else if (msg.isNoteOff()) {
+            if (arpPedalDown) arpKeysOnPedal[key] = true;
+            else              arpPlayer.noteOff(msg.getNoteNumber(), at);
+        } else if (msg.isController() && msg.getControllerNumber() == 64) {
+            if (msg.getControllerValue() >= 64) arpPedalDown = true;
+            else                                liftArpPedal(at);
+        } else {
+            if (msg.isController() && (msg.getControllerNumber() == 120 || msg.getControllerNumber() == 121
+                                       || msg.getControllerNumber() == 123))
+                liftArpPedal(at);
+            arpScratch.addEvent(msg, at);
+        }
     }
 
     arpSink.out     = &arpScratch;

@@ -91,6 +91,9 @@ private:
     /// `setDeepEditEnabled`.
     juce::Label deepEditNotice;
     bool deepEditEnabled{ true };
+    int  selectedPart{ 1 };
+    /// What the panels can and cannot do for the layer on screen. Cheap enough for the editor's timer.
+    void refreshNotices();
 
     /// The sound-design block. Everything is on one page and nothing is behind a category switch;
     /// when the window is too short to show it all at a usable size, this scrolls rather than

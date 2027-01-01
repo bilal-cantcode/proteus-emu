@@ -88,11 +88,6 @@ enum class EnvStage : std::uint8_t {
 /// Exponential curve constant. See the header comment: ASSUMED, not documented.
 inline constexpr float kEnvCurve = 4.0f;
 
-/// The manual's time-based rate scale: "0 to 127 (approximately 1 ms to 160
-/// seconds)". Only those two endpoints are given, so the interpolation between them
-/// is geometric — ASSUMED, like the curve. Clamped, never throws.
-float envTimeFromRate(int rate0to127) noexcept;
-
 /// One voice's envelope programme. POD, built off the audio thread, copied into a
 /// lane at note-on. Trivially copyable on purpose: starting a voice copies it and
 /// allocates nothing.
@@ -135,6 +130,9 @@ public:
 
     /// Starts `lane` from zero. Copies the shape; allocates nothing.
     void noteOn(int lane, const EnvShape& shape) noexcept;
+    /// Occupies `lane` at zero until `noteOn` is called on it: a note waiting out its start delay.
+    /// A key-up meanwhile finishes the lane, so a note whose key is already up never starts.
+    void arm(int lane) noexcept;
     /// Key-up: jump to Release 1 from wherever the envelope is, as the manual says.
     void noteOff(int lane) noexcept;
     /// Voice stealing: a short ramp to zero from the current level, then Finished.
