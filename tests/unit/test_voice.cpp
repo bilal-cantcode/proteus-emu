@@ -882,7 +882,9 @@ TEST_CASE("a preset loads, resolves and plays", "[voice][engine][banks]") {
     CHECK(bank->presets()[0].trimGain > 0.0f);
     //   * and the layers' own filters. Code 1 is Smooth, a 2-pole low-pass, and these layers store
     //     cutoff 0 with the preset's knob A patched to the cutoff. This number is what that plays.
-    CHECK(peakOf(left) == Catch::Approx(0.3405).epsilon(0.02));
+    //   * and layer 4's Transpose of +7, which plays it a fifth up. It used to double the others at
+    //     the unison, for a peak of 0.3405.
+    CHECK(peakOf(left) == Catch::Approx(0.3090).epsilon(0.02));
 
     engine.noteOff(69);
     engine.render(left.data(), right.data(), 4800);

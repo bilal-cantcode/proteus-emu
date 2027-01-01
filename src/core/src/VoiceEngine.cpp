@@ -335,9 +335,17 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
         const int enable = part == 0 && li < kEditLayers ? edits_[editSlot_].layer[li].enable : 0;
         if (enable < 0) continue;
 
+        // The layer's Transpose slides the keyboard under its instrument, so it chooses which zone is
+        // played. The layer's own window, below, is tested against the key that was pressed.
+        const LayerProgram* const lp = bank.layerProgram(sel->firstLayer + li);
+        const int zoneKey = static_cast<int>(note)
+                          + (lp != nullptr && lp->valid ? static_cast<int>(lp->transposeSemis) : 0);
+        if (zoneKey < 0 || zoneKey > 127) continue;
+
         for (std::uint32_t zi = 0; zi < layer.zoneCount && started < kMaxZonesPerNote; ++zi) {
             const Bank::Zone& zone = zones[layer.firstZone + zi];
-            if (!zone.keys.contains(note) || !zone.velocity.contains(velocity)) continue;
+            if (!zone.keys.contains(static_cast<std::uint8_t>(zoneKey))
+                || !zone.velocity.contains(velocity)) continue;
 
             // zone.sample may be null — a dangling or missing id. That is normal
             // data in this corpus and still takes a voice, so the note-off has
@@ -346,8 +354,7 @@ void VoiceEngine::noteOn(int part, std::uint8_t note, std::uint8_t velocity) noe
             // and patch cords. Resolved once at load by `Bank`; the audio thread copies the
             // pointer and nothing else. Null when the preset's parameter chunks did not read,
             // which `startModulated` handles by playing the zone the old way.
-            const LayerProgram* program = bank.layerProgram(sel->firstLayer + li);
-            if (program != nullptr && !program->valid) program = nullptr;
+            const LayerProgram* program = lp != nullptr && lp->valid ? lp : nullptr;
 
             // THE LAYER'S OWN KEY WINDOW, which nothing used to test.
             //

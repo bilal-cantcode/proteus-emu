@@ -159,10 +159,19 @@ struct LayerProgram {
     std::int8_t pan{0};           ///< [-64, +63], negative is left
 
     // --- pitch ----------------------------------------------------------------------------------
-    std::int8_t transposeSemis{0};    ///< shifts the keyboard assignment; does not resample
+    /// Slides the keyboard under the instrument: the layer plays what it would play on a key this far
+    /// away, so it picks that key's sample as well as its pitch. Its key window stays where it is.
+    std::int8_t transposeSemis{0};
+    bool        nonTranspose{false};  ///< the keyboard does not control the pitch
     std::int8_t coarseTuneSemis{0};   ///< resamples
     float       fineTuneCents{0.0f};
-    float       pitchBendSemis{2.0f}; ///< -1 means "Master", i.e. defer to the global setting
+    float       pitchBendSemis{2.0f}; ///< wheel up; -1 means "Master", the global setting
+    float       pitchBendDownSemis{2.0f};
+
+    // --- when and where the sample starts --------------------------------------------------------
+    float        startOffset01{0.0f};
+    float        startDelaySeconds{0.0f};
+    std::uint8_t startDelayDivision{0};   ///< 1..25 replaces the seconds with a note value
 
     // --- modulation ------------------------------------------------------------------------------
     LayerCords cords{};

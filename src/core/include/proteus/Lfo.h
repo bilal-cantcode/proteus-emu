@@ -54,6 +54,9 @@ struct LfoSettings {
     float        rateHz{4.0815f};      ///< the record's own default
     std::uint8_t shapeIndex{0};        ///< an `LfoShape`; anything else is treated as triangle
     float        delaySeconds{0.0f};
+    /// Tempo divisions 1..25 (`noteValueBeats`) that replace the two fields above when they are set.
+    /// The voice resolves them against the tempo as the note starts.
+    std::uint8_t rateDivision{0}, delayDivision{0};
     bool         keySync{true};        ///< restart the wave at note-on; false is free-running
     /// 0..1. The manual's Variation as a fraction.
     float        variation{0.0f};

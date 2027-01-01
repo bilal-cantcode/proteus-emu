@@ -183,14 +183,14 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
         const LfoParams& l = in.lfo[i];
         LfoSettings& s = out.lfo[i];
         // The record stores Hz directly and it is never zero in any of the corpus's 208,658 LFO
-        // records, so there is no rate table to apply. A tempo-based rate is the master tempo
-        // divided by `rateTempoDivision`, which only the host knows; until the tempo reaches the
-        // engine, a tempo-based LFO runs at its stored Hz, which the record also carries.
+        // records, so there is no rate table to apply. 29,373 of them follow the tempo instead.
         s.rateHz       = l.rateHz;
         // A caller that hands over the stored byte as it is means random by 255.
         s.shapeIndex   = l.shapeIndex == kLfoShapeStoredRandom
                              ? static_cast<std::uint8_t>(LfoShape::Random) : l.shapeIndex;
         s.delaySeconds = l.delaySeconds;
+        s.rateDivision  = l.rateIsTempoBased ? l.rateTempoDivision : std::uint8_t{0};
+        s.delayDivision = l.delayTempoDivision;
         s.keySync      = l.keySync;
         s.variation    = clampf(l.variation01, 0.0f, 1.0f);
     }
@@ -227,7 +227,16 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
     out.transposeSemis  = in.oscillator.transposeSemis;
     out.coarseTuneSemis = in.oscillator.coarseTuneSemis;
     out.fineTuneCents   = clampf(in.oscillator.fineTuneCents, -100.0f, 100.0f);
+    out.nonTranspose    = in.oscillator.nonTranspose;
     out.pitchBendSemis  = in.pitchBendUpSemis;
+    out.pitchBendDownSemis = in.pitchBendDownSemis;
+
+    out.startOffset01 = clampf(in.oscillator.startOffset01, 0.0f, 1.0f);
+    if (in.oscillator.startDelayIsTempoBased)
+        out.startDelayDivision = static_cast<std::uint8_t>(in.oscillator.startDelay <= kLfoTempoDivisionCount
+                                                               ? in.oscillator.startDelay : 0);
+    else
+        out.startDelaySeconds = static_cast<float>(in.oscillator.startDelay) * 0.001f;
 
     // ---- modulation ---------------------------------------------------------------------------
     compileCords(in, out.cords);

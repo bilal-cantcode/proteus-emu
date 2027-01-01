@@ -199,6 +199,10 @@ void decodeOscillator(const ByteView& v, const Chunk& c, OscillatorParams& out,
     out.glideSecondsPerOctave = readBounded(v, p + 20,    0.0f,  64.0f, 0.0f, clamped);
     out.basePercent           = readBounded(v, p + 27,    0.0f, 100.0f, 0.0f, clamped);
     out.gatedPercent          = readBounded(v, p + 31,    0.0f, 100.0f, 0.0f, clamped);
+    out.startOffset01         = readBounded(v, p + 10,    0.0f, 100.0f, 0.0f, clamped) * 0.01f;
+    out.startDelay            = static_cast<std::uint16_t>((readU8Or(v, p + 6, 0) << 8) | readU8Or(v, p + 7, 0));
+    out.startDelayIsTempoBased = readU8Or(v, p + 38, 0) != 0;
+    out.nonTranspose          = readU8Or(v, p + 24, 0) != 0;
     out.unknownEnum8b         = readU8Or(v, p + 25, 0);
     out.unknownEnum8a         = readU8Or(v, p + 37, 0);
 
@@ -257,6 +261,14 @@ std::size_t decodeCordList(const ByteView& view, const Chunk& list, CordParams* 
 // ---------------------------------------------------------------------------------
 // Public helpers
 // ---------------------------------------------------------------------------------
+
+float noteValueBeats(int division) noexcept
+{
+    if (division < 1 || division > kLfoTempoDivisionCount) return 0.0f;
+    const int step = division - 1;
+    const float plain = 0.125f * static_cast<float>(1 << (step / 3));
+    return step % 3 == 0 ? plain : (step % 3 == 1 ? plain * 4.0f / 3.0f : plain * 1.5f);
+}
 
 int FilterParams::frequencyHw() const noexcept
 {

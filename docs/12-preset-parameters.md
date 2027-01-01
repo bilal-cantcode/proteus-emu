@@ -452,11 +452,14 @@ obvious is not proof, so it stays `unknownMode`.
 | +14 | i8 | **transpose**, semitones, [-36, +36] | PROVEN | +38 |
 | +15 | i8 | **coarse tune**, semitones, [-36, +24] | PROVEN | +30 |
 | +16 | f32 | **fine tune**, cents | PROVEN | +32 |
-| +20 | f32 | glide rate, seconds/octave, [0, 32.74] | INFERRED | — |
-| +25 | u8 | UNKNOWN, 0..8 | real parameter | +54 |
-| +27 | f32 | UNKNOWN percent, [0, 100] | | — |
-| +31 | f32 | UNKNOWN percent, [0, 100] | real parameter | +34 |
-| +37 | u8 | UNKNOWN, 0..8 | real parameter | +46 |
+| +6 | u16 | **start delay**: ms, or a note value 1..25 when +38 is 1 | PROVEN | +50 |
+| +10 | f32 | **sound start offset**, percent | PROVEN | +52 |
+| +20 | f32 | **glide rate**, seconds/octave, [0, 32.738] | PROVEN | +44 |
+| +24 | u8 | **non-transpose**, 0 or 1 | PROVEN | +40 |
+| +25 | u8 | **solo mode**, 0..8 | PROVEN | +54 |
+| +27 | f32 | chorus width, percent: 100 where the `.syx` has 0 | INFERRED | +36 |
+| +31 | f32 | chorus amount, percent | INFERRED | +34 |
+| +37 | u8 | **glide curve**, 0 linear, 1..8 exponential | PROVEN | +46 |
 
 **Fine tune is in cents and the unit proves itself**: every stored value is a multiple of
 **1.5625 cents**, which is 1/64 semitone — the manual's own unit for Fine (*"1/64 semitones
@@ -468,21 +471,18 @@ Transpose and coarse tune sit adjacent in the chunk, in the manual's own page or
 +30 and +32 — the Tuning page as one unit. Both readings agree, which is why the
 assignment is called PROVEN; if a unit ever says otherwise, the two are a one-line swap.
 
-### What is still open in the oscillator
+### How the rest was named
 
-The manual gives the layer these parameters, and they are in this chunk somewhere: Sound
-Start Offset (0..127), Delay, Non-transpose (on/off), Solo Mode (8 modes), Assign Group
-(24 values), Glide Curve.
+The SysEx specification lists the layer's parameters in order, and that order is the `.syx` layer block at two
+bytes each: volume +0, pan +2, submix +4, the three windows, coarse +30, fine +32, detune +34, detune width
++36, transpose +38, non-transpose +40, bend +42, glide rate +44, glide curve +46, loop +48, start delay +50,
+start offset +52, solo +54, group +56. The offsets proven earlier all fall where it says. The `.exb` positions
+then follow from matching the 2,249 presets found in both formats.
 
-**Two 0..8 fields cannot both be Solo Mode**, and neither can be Assign Group, which has 24
-values. Both are confirmed real by their `.syx` match (702 of 723 and 224 of 245 non-zero
-readings) and neither is named.
+Transpose is added to the key. A drum layer answers one key and carries one sample, and over the library's
+29,834 transposed ones, key plus transpose is the sample's own root in 13,583, and key minus transpose in 151.
 
-**The two percentages look like Chorus and are not called Chorus.** `+31` is non-zero only
-when `+27` is — 5,605 layers to one counter-example — which is how Chorus Amount and Width
-relate, since Width only matters once Amount is up. But `+27` quantises on *k*/128 and
-`+31` on *k*/127, and one Chorus page would not use two different denominators. Whoever has
-a unit: set Chorus Amount to 50 and Width to 50 on one layer, save, and this closes.
+Still open: Assign Group, and the sample-loop switch.
 
 ---
 

@@ -158,6 +158,11 @@ inline constexpr std::uint8_t kLfoShapeStoredRandom = 255;
 /// order. Stored 1..25; 0 means the field is unused.
 inline constexpr std::uint8_t kLfoTempoDivisionCount = 25;
 
+/// A tempo division's length in quarter notes. The specification prints them as -1 = 1/32, -2 = 1/16t,
+/// -3 = 1/32d, -4 = 1/16 and so on to -25 = 8/1: a note, the next one's triplet, this one dotted, and
+/// then the same again twice as long. 0 or out of range is 0.
+[[nodiscard]] float noteValueBeats(int division) noexcept;
+
 struct LfoParams {
     /// PROVEN. Rate in Hz. Never zero in any of the 208,658 LFO records; observed
     /// range [0.08, 18.15], which is exactly the manual's stated LFO span. The .syx
@@ -265,10 +270,18 @@ struct OscillatorParams {
     /// the manual's own unit for Fine. Range +-100 cents.
     float       fineTuneCents{0.0f};
 
-    /// INFERRED. Glide rate in seconds per octave; observed [0, 32.74]. The manual's
-    /// Glide page shows "sec/oct", and this is the only E5Oc float with a seconds-like
-    /// range. Non-zero in too few layers for the .syx check to confirm the position.
+    /// PROVEN, E5Oc+20. Glide rate in seconds per octave, [0, 32.738]: 99% of the 478 non-zero .syx
+    /// readings, each landing on the value E-MU's published LAYER_GLIDE_RATE table gives for it.
     float glideSecondsPerOctave{0.0f};
+
+    /// PROVEN, E5Oc+6. Start Delay: milliseconds before the layer sounds, or, when
+    /// `startDelayIsTempoBased` (E5Oc+38), a note value 1..25 as in `noteValueBeats`.
+    std::uint16_t startDelay{0};
+    bool          startDelayIsTempoBased{false};
+    /// PROVEN, E5Oc+10. Sound Start Offset, 0..1; the .syx's 0..127 over 127.
+    float         startOffset01{0.0f};
+    /// PROVEN, E5Oc+24. The keyboard does not control this layer's pitch.
+    bool          nonTranspose{false};
 
     /// Two percentages, [0, 100]. `gatedPercent` is zero unless `basePercent` is
     /// non-zero (5,605 layers to 1 counter-example), which is how Chorus Amount and
@@ -284,8 +297,11 @@ struct OscillatorParams {
     /// gives the layer exactly one eight-way enumeration — Solo Mode, with eight modes
     /// plus off — and one 24-way one, Assign Group. Two eight-way fields therefore
     /// cannot both be Solo Mode, and neither can be Assign Group, so neither is named.
-    std::uint8_t unknownEnum8a{0};  ///< E5Oc+37, at .syx layer+46
-    std::uint8_t unknownEnum8b{0};  ///< E5Oc+25, at .syx layer+54
+    ///
+    /// BOTH ARE NAMED NOW. The specification lists the layer's parameters in the order the .syx stores
+    /// them, which makes +46 LAYER_GLIDE_CURVE and +54 LAYER_SOLO.
+    std::uint8_t unknownEnum8a{0};  ///< E5Oc+37, .syx layer+46: Glide Curve, 0 linear, 1..8 exponential
+    std::uint8_t unknownEnum8b{0};  ///< E5Oc+25, .syx layer+54: Solo Mode, 0 off; see `SoloMode`
 
     /// Raw bytes of the chunk's remaining fields, for the inspector and for whoever
     /// finishes this. Sound Start Offset, Delay, Non-transpose and Solo/Assign are

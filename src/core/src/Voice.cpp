@@ -2,6 +2,8 @@
 
 #include <cmath>
 
+#include "proteus/PresetParams.h"   // noteValueBeats
+
 #include "proteus/SvfSection.h"   // ScopedFlushDenormals, scrubDenormal
 
 namespace proteus {
@@ -307,9 +309,12 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     laneFreq01_[lane] = presetFreq01;
     basePan_[lane]    = static_cast<float>(program->pan) + panTrim_[lane];
 
-    // Pitch: transpose shifts the keyboard assignment without resampling, so it is already in the
-    // note `VoiceEngine` passed; coarse and fine DO resample and multiply the increment.
-    const double detune = static_cast<double>(program->coarseTuneSemis)
+    // Pitch. Transpose moves the keyboard, so a layer the keyboard does not control ignores it, along
+    // with the key. Coarse and fine tune the sample itself and always apply.
+    const double keyboard = program->nonTranspose
+                                ? static_cast<double>(rootKey) - static_cast<double>(note)
+                                : static_cast<double>(program->transposeSemis);
+    const double detune = keyboard + static_cast<double>(program->coarseTuneSemis)
                         + static_cast<double>(program->fineTuneCents) / 100.0
                         + (edits != nullptr ? static_cast<double>(edits->coarseSemis) : 0.0);
     if (detune != 0.0 && baseInc_[lane] != 0) {
@@ -328,7 +333,10 @@ void VoiceGroup<Lanes>::startModulated(int lane, const SampleRef* sample, std::u
     editGain_[lane]    = edits != nullptr ? (edits->enable < 0 ? 0.0f : edits->gain) : 1.0f;
     anyModulated_      = true;
 
-    const float wait = edits != nullptr ? edits->startDelaySeconds : 0.0f;
+    const float stored = program->startDelayDivision > 0
+                             ? static_cast<float>(noteValueBeats(program->startDelayDivision) * beatSeconds_)
+                             : program->startDelaySeconds;
+    const float wait = stored + (edits != nullptr ? edits->startDelaySeconds : 0.0f);
     if (wait > 0.0f) {
         waitSamples_[lane] = static_cast<int>(static_cast<double>(wait) * sampleRate_);
         env_.arm(lane);
@@ -345,6 +353,11 @@ void VoiceGroup<Lanes>::beginSounding(int lane) noexcept {
 
     for (int n = 0; n < 2; ++n) {
         LfoSettings s = program.lfo[n];
+        if (s.rateDivision > 0)
+            s.rateHz = static_cast<float>(1.0 / (noteValueBeats(s.rateDivision) * beatSeconds_));
+        if (s.delayDivision > 0)
+            s.delaySeconds = static_cast<float>(noteValueBeats(s.delayDivision) * beatSeconds_);
+        baseLfoHz_[n][lane]    = s.rateHz;
         baseLfoIndex_[n][lane] = lfoIndexFromRate(s.rateHz);
         if (edits != nullptr) {
             const auto& e = edits->lfo[n];
@@ -494,14 +507,13 @@ void VoiceGroup<Lanes>::applyNoteOnModulation(int lane, const LayerProgram& prog
         filtR_.noteOn(lane, laneModel_[lane], q, baseFreq01_[lane]);
     }
 
-    // SAMPLE START is the other note-on destination the manual marks. The offset is in the
-    // manual's 0..127 Sound Start Offset units; the record's own start offset field is not yet
-    // decoded (docs/12 §8), so this is the only way a preset can move it, and it moves the phase
-    // the voice begins at.
-    const float startMod = mod_.latchedValue(lane, ModDest::SampleStart);
+    // SAMPLE START is the other note-on destination the manual marks: an offset on top of the layer's
+    // own, in the manual's 0..127 Sound Start Offset units. It moves the phase the voice begins at.
+    const float startMod = program.startOffset01
+                         + mod_.latchedValue(lane, ModDest::SampleStart)
+                               * (modscale::kSampleStartUnitsAtFullScale / 127.0f);
     if (startMod > 0.0f && frames_[lane] > 0) {
-        const double frac = static_cast<double>(startMod * modscale::kSampleStartUnitsAtFullScale)
-                          / 127.0;
+        const double frac = static_cast<double>(startMod);
         const double offset = frac * static_cast<double>(frames_[lane]);
         if (offset > 0.0 && offset < static_cast<double>(frames_[lane]))
             phase_[lane] = static_cast<std::uint64_t>(offset) << 32;
@@ -784,8 +796,9 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
         // Pitch is in cents. Guarded, because exp2 is the one transcendental on this path.
         // The pitch wheel's own range is a layer setting and is wired whether or not a cord is.
         // -1 in the record means "the master setting", which is two semitones.
-        const float range = program_[l]->pitchBendSemis < 0.0f ? 2.0f : program_[l]->pitchBendSemis;
-        const float bendSemis = controls_[l] != nullptr ? controls_[l]->pitchWheel * range : 0.0f;
+        const float wheel  = controls_[l] != nullptr ? controls_[l]->pitchWheel : 0.0f;
+        const float stored = wheel < 0.0f ? program_[l]->pitchBendDownSemis : program_[l]->pitchBendSemis;
+        const float bendSemis = wheel * (stored < 0.0f ? 2.0f : stored);
         const float semis = modv(l, ModDest::Pitch) * modscale::kPitchSemitonesAtFullScale
                           + modv(l, ModDest::FinePitch)
                                 * modscale::kFinePitchCentsAtFullScale * 0.01f
@@ -864,7 +877,7 @@ void VoiceGroup<Lanes>::updateModulation(int len) noexcept {
                 (n == 0 ? lfo1_ : lfo2_).setRateHz(
                     l, moved ? lfoRateFromIndex(baseLfoIndex_[n][l] + knob
                                                 + cords * modscale::kLfoRateIndexAtFullScale)
-                             : program_[l]->lfo[n].rateHz);
+                             : baseLfoHz_[n][l]);
             lfoRateMoved_[n][l] = moved;
         }
     }

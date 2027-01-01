@@ -263,6 +263,13 @@ public:
         return part >= 0 && part < kNumParts ? controllers_[part] : PartControllers{};
     }
 
+    /// The tempo that note-value delays and LFO rates follow. Audio thread, once per block.
+    void setTempo(double bpm) noexcept {
+        if (!(bpm >= 10.0 && bpm <= 1000.0) || bpm == bpm_) return;
+        bpm_ = bpm;
+        for (auto& g : groups_) g.setBeatSeconds(60.0 / bpm);
+    }
+
     int   filterType() const noexcept { return filterType_; }
     float filterQ01() const noexcept { return filterQ01_; }
     float filterFreq01() const noexcept { return filterFreq01_; }
@@ -378,6 +385,7 @@ private:
     static constexpr int laneOf(int voice) noexcept { return voice % kLanes; }
 
     double sampleRate_ = 48000.0;
+    double bpm_        = 120.0;
 
     VoiceGroup<kLanes> groups_[kNumGroups]{};
 

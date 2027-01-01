@@ -1904,8 +1904,8 @@ ProteusEmuProcessor::panelFor(const proteus::LayerProgram* lp, int layer1Based)
 {
     // EVERY CONTROL STARTS AT ITS DEFAULT, so a control the preset says nothing about goes back to
     // neutral with each preset instead of keeping what was last done to it. Those are Level (the
-    // record's -96..+10 dB has no exact place on a 0..127 knob, so the knob is a trim under it), the
-    // two envelope Amounts (extra depth on top of the preset's cords), and Start Delay.
+    // record's -96..+10 dB has no exact place on a 0..127 knob, so the knob is a trim under it)
+    // and the two envelope Amounts (extra depth on top of the preset's cords).
     LayerPanel out;
     for (std::size_t i = 0; i < params::kNumLayerSpecs; ++i)
         out.control[i] = params::kLayerSpecs[i].defaultValue;
@@ -1936,6 +1936,7 @@ ProteusEmuProcessor::panelFor(const proteus::LayerProgram* lp, int layer1Based)
     out.control[kPan]    = static_cast<float>(lp->pan);
     out.control[kCoarse] = static_cast<float>(lp->coarseTuneSemis);
     out.control[kFine]   = lp->fineTuneCents;
+    out.control[kStartDelay] = lp->startDelaySeconds * 1000.0f;
     // What the engine does: a layer on the -96 dB floor is skipped unless a cord can raise it.
     out.control[kEnable] = lp->volumeDb <= -96.0f && !lp->risesFromSilence ? 0.0f : 1.0f;
 
@@ -1943,7 +1944,8 @@ ProteusEmuProcessor::panelFor(const proteus::LayerProgram* lp, int layer1Based)
         const std::size_t at = n == 0 ? kLfo1Rate : kLfo2Rate;
         out.control[at + 0] = proteus::lfoIndexFromRate(lp->lfo[n].rateHz);
         out.control[at + 1] = static_cast<float>(proteus::lfoChoiceForShape(lp->lfo[n].shapeIndex));
-        out.control[at + 2] = proteus::lfoIndexFromDelay(lp->lfo[n].delaySeconds);
+        // A delay given as a note value has no place on the knob. It shows 0, and turning it adds.
+        out.control[at + 2] = lp->lfo[n].delayDivision > 0 ? 0.0f : proteus::lfoIndexFromDelay(lp->lfo[n].delaySeconds);
         out.control[at + 3] = lp->lfo[n].variation * 127.0f;
     }
 
@@ -2144,6 +2146,10 @@ void ProteusEmuProcessor::runArp(juce::MidiBuffer& midi, int numSamples) noexcep
         }
     }
     const bool rolling = transport.valid && transport.playing;
+
+    // The same tempo for everything a preset times in note values. With no host tempo the internal one.
+    engine.setTempo(transport.valid && transport.bpm > 1.0
+                        ? transport.bpm : static_cast<double>(f(arpParams.tempo, 120.0f)));
 
     // THE PAGE'S OWN SETTINGS. These eleven parameters were bound in the editor and read by
     // nothing: `setSettings` ran once at startup with hardcoded values, so every control on the

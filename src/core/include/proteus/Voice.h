@@ -169,6 +169,10 @@ public:
     // once per 32-sample control block and ramps (g, k) between boundaries, so a
     // per-sample Freq would be thrown away. Call this once per render block.
 
+    /// The length of a quarter note, for the settings a preset gives as a note value. Read when a note
+    /// starts, so a tempo change reaches the next one.
+    void setBeatSeconds(double seconds) noexcept { beatSeconds_ = seconds; }
+
     void setFilterType(int modelIndex) noexcept;   ///< latched at the next note-on
     void setFilterQ01(float q01) noexcept;         ///< latched at the next note-on
     void setFilterFreq01(float freq01) noexcept;   ///< live, every lane, per block
@@ -299,7 +303,8 @@ private:
     std::int64_t tapIndex(int lane, std::int64_t i) const noexcept;
     void retire(int lane) noexcept;
 
-    double sampleRate_ = 48000.0;
+    double sampleRate_  = 48000.0;
+    double beatSeconds_ = 0.5;        ///< 120 BPM until somebody says otherwise
 
     EnvelopeBank<Lanes> env_{};
 
@@ -378,6 +383,7 @@ private:
     float baseGain_[Lanes]{};
     float basePan_[Lanes]{};
     float baseLfoIndex_[2][Lanes]{};
+    float baseLfoHz_[2][Lanes]{};
     float laneFreq01_[Lanes]{};
 
     int   filterType_   = 0;      ///< what the next note-on latches; 0 == no filter
