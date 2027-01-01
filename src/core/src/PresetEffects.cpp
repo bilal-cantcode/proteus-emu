@@ -6,7 +6,7 @@
 namespace proteus {
 namespace {
 
-constexpr float kMasterMix = 0.10f;  // EOS specification: MASTER_FX_A_AMT_0 and B's default
+constexpr float kMasterMix = 0.10f;  // EOS specification: MASTER_FX_A_AMT_0
 
 // Payload offsets in a hardware dump.
 constexpr std::size_t kKnobsAtoH = 16, kKnobsItoL = 34, kCords = 48, kEffects = 166;
@@ -57,7 +57,8 @@ float PresetEffects::send(int processor, int bus, float modWheel, float pressure
         else if (c.source == 160) value = 1.0f;
         level += value * c.amount;
     }
-    if (fx.algorithm == 0 && !patched) level = kMasterMix;
+    // The player's B send starts at 0 and can only add, so a made-up B level could never be turned off.
+    if (fx.algorithm == 0 && !patched) level = processor == 0 ? kMasterMix : 0.0f;
     return std::clamp(level, 0.0f, 1.0f);
 }
 

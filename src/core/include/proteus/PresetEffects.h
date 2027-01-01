@@ -56,7 +56,8 @@ struct PresetEffects {
     int knob[16]{};  ///< initial positions A..P, 0..127; 0 where the preset leaves it to the player
 
     /// The send level, 0..1, for one processor and bus: the stored mix plus every send cord.
-    /// A Master processor with no cord of its own gets the Master's 10 percent.
+    /// A Master processor A with no cord of its own gets the Master's 10 percent. Processor B gets
+    /// nothing: a preset is only sent to B if it has a cord (or a stored mix on a named algorithm).
     /// The wheel arguments are live values (0..1, pitch wheel -1..1).
     [[nodiscard]] float send(int processor, int bus = 0, float modWheel = 0.0f,
                              float pressure = 0.0f, float pitchWheel = 0.0f) const noexcept;

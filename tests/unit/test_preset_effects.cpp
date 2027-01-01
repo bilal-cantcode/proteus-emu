@@ -93,6 +93,7 @@ TEST_CASE("preset effects: Master processors take the Master's settings", "[effe
     CHECK(effectsSettings(p, master).algorithmA == 4);
     CHECK(effectsSettings(p).algorithmA == 14);
     CHECK(p.send(0) == 0.10f);
+    CHECK(p.send(1) == 0.0f);  // no B cord: dry, since the player's B send can only add
 }
 
 TEST_CASE("preset effects: a truncated preset is refused and left at defaults", "[effects]")
