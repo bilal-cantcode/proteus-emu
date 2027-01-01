@@ -9,7 +9,7 @@ namespace {
 constexpr float kMasterMix = 0.10f;  // EOS specification: MASTER_FX_A_AMT_0
 
 // Payload offsets in a hardware dump.
-constexpr std::size_t kKnobsAtoH = 16, kKnobsItoL = 34, kCords = 48, kEffects = 166;
+constexpr std::size_t kKnobsAtoH = 16, kKnobsItoL = 34, kCords = 48, kKnobsMtoP = 120, kEffects = 166;
 
 /// Patchcord source to knob index, or -1. MidiA/B are 20/21, C..H 32..37, I..P 40..47.
 int knobFor(int source) noexcept
@@ -149,9 +149,10 @@ bool readPresetEffects(const sysex::PresetRecord& record, PresetEffects& out) no
         fx[n]->mix[3] = std::clamp(word(kEffects + 28 + 2 * static_cast<std::size_t>(n)), 0, 100);
     }
 
-    // Knob words: A..H, then keyboard tuning, then I..L. The dump does not carry M..P here.
+    // Knob words: A..H, then keyboard tuning, then I..L. M..P (ids 967..970) follow the cords.
     for (int i = 0; i < 8; ++i) out.knob[i] = std::clamp(word(kKnobsAtoH + 2 * static_cast<std::size_t>(i)), 0, 127);
     for (int i = 0; i < 4; ++i) out.knob[8 + i] = std::clamp(word(kKnobsItoL + 2 * static_cast<std::size_t>(i)), 0, 127);
+    for (int i = 0; i < 4; ++i) out.knob[12 + i] = std::clamp(word(kKnobsMtoP + 2 * static_cast<std::size_t>(i)), 0, 127);
 
     for (int i = 0; i < 12; ++i) {
         const std::size_t at = kCords + 6 * static_cast<std::size_t>(i);

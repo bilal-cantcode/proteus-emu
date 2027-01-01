@@ -199,3 +199,33 @@ TEST_CASE("preset effects: bank and hardware dump agree on the same presets", "[
     CHECK(matched > 900);
     for (std::size_t i = 0; i < 8; ++i) CHECK(agree[i] * 100 >= matched * 99);
 }
+
+TEST_CASE("preset effects: dumps that send from knobs M to P reach the processors", "[effects][corpus]")
+{
+    std::error_code ec;
+    if (kBanks.empty() || !fs::is_directory(kBanks / "syx", ec))
+        SKIP("PROTEUS_TEST_BANKS is not set, or holds no syx dumps");
+
+    std::size_t using_ = 0, heard = 0;
+    for (const auto& f : fs::recursive_directory_iterator(kBanks / "syx", ec)) {
+        if (!f.is_regular_file(ec) || f.file_size(ec) != sysex::kPresetFileSize) continue;
+        std::ifstream in(f.path(), std::ios::binary);
+        Bytes bytes(sysex::kPresetFileSize);
+        in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        sysex::PresetRecord record{};
+        if (sysex::parsePreset(bytes, record) != sysex::Status::Ok) continue;
+        PresetEffects p;
+        if (!readPresetEffects(record, p)) continue;
+        bool fromMtoP = false, audible = false;
+        for (int i = 0; i < p.cordCount; ++i)
+            fromMtoP = fromMtoP || (p.cord[i].source >= 44 && p.cord[i].source <= 47);
+        if (!fromMtoP) continue;
+        ++using_;
+        for (int bus = 0; bus < kFxBusCount; ++bus)
+            audible = audible || p.send(0, bus) > 0.0f || p.send(1, bus) > 0.0f;
+        heard += audible ? 1 : 0;
+    }
+    std::printf("[effects] dumps sending from knobs M..P %zu, of which heard %zu\n", using_, heard);
+    CHECK(using_ > 1000);
+    CHECK(heard * 100 >= using_ * 90);
+}
