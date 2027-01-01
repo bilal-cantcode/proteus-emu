@@ -316,14 +316,14 @@ records confirms that a Proteus X conversion resolves "factory" into explicit st
 | Offset | Type | Field | Status |
 |---|---|---|---|
 | +0 | be32 | version, always 2 | |
-| +4 | f32 | UNKNOWN, [0, 21.7], non-zero in 1,330 of 208,658 | see below |
+| +4 | f32 | **delay**, seconds, [0, 21.7] | PROVEN |
 | +8 | f32 | **rate, in Hz** | PROVEN |
 | +12 | u8 | rate tempo division, 1..25 | PROVEN |
 | +13 | u8 | **shape**, 0..15 (plus 0xFF in 247 records) | PROVEN |
-| +14 | f32 | delay, seconds | INFERRED |
-| +18 | u8 | key sync, 0 or 1 | PROVEN position |
+| +14 | f32 | **variation**, the percentage divided by 16 | PROVEN |
+| +18 | u8 | sync: 0 is key sync, 1 is free run | PROVEN |
 | +19 | u8 | rate is tempo-based, 0 or 1 | PROVEN |
-| +20 | u8 | delay tempo division, 0..25 | INFERRED |
+| +20 | u8 | delay tempo division, 0..25 | PROVEN |
 | +21 | u8 | zero in all records | |
 
 **Rate is never zero in any of the 208,658 LFOs**, and its range is `[0.08, 18.147]` Hz —
@@ -338,20 +338,17 @@ independent confirmations of the same structure.
 
 **Shape** matches the `.syx`'s own shape field on 6,311 of 6,604 readings. The manual draws
 17 shapes; only indices 0..15 occur here, so one is unused by every factory preset. 0xFF
-appears in 247 records and is the converter writing −1; the reader turns it into the
-default rather than indexing out of bounds. **The index-to-name assignment is INFERRED
-from the manual's drawing order** — the figure is a picture, not a numbered table, and it
-is the one thing in the LFO block a real unit could still correct. `shapeIndex` is kept as
-the raw byte so that correction costs nothing downstream.
+appears in 247 records and is the converter writing −1, which is Random.
 
-**Delay** is INFERRED: the stored floats are exact multiples of 1/16 second (0.0625,
-0.125, 0.1875, …), which is a time, not a percentage. Non-zero in only 1,568 of 208,658
-LFOs, which is too little signal for the `.syx` check to confirm the position.
+**Names.** E-MU's SysEx specification numbers them: −1 random, 0 triangle, 1 sine, 2 sawtooth, 3 square, then
+33%, 25%, 16% and 12% pulse, the four patterns, sine 1,2, sine 1,3,5, sine + noise, hemi-quaver at 15. Its
+printed list repeats "sine" at 4 and so runs to 16, against its own stated maximum of 15. The second sine is
+a misprint. The four pattern waves are the ones presets patch to pitch at +38, the amount the manual gives for
+them, and those are 8 to 11; one place up, 12% pulse would be among them and "neener" never patched to pitch.
 
-**`E5LF+4` is UNKNOWN and is not Variation.** The manual's remaining LFO parameter is
-Variation, range 0..100. This field's range is [0, 21.7] and — this is the interesting
-part — **its values are drawn from the LFO rate table below**, not from a percentage
-scale. It is rate-like, not variation-like, so it is not named Variation.
+**Delay and Variation.** Matched against the `.syx` dumps of 2,249 presets found in both formats. Every `.syx`
+delay step always arrives as the same number of seconds at +4, and every variation percentage as itself over
+16 at +14, which is why that field looked like a time in sixteenths of a second.
 
 ### The hardware's LFO rate curve, measured
 

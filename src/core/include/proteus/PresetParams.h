@@ -135,21 +135,24 @@ struct EnvelopeParams {
 // LFO — `E5LF`, two per layer
 // =================================================================================
 
-/// The 17 shapes in the manual's figure, in the order it draws them.
+/// The 17 shapes, numbered as E-MU publishes them (Proteus Family SysEx specification,
+/// LAYER_LFO1_SHAPE: -1 random, 0 triangle, 1 sine, 2 sawtooth, 3 square, ...).
 ///
-/// PROVEN that the stored byte is the shape: it matches the .syx's
-/// own shape field on 6,311 of 6,604 readings. Only 0..15 occur in the corpus, so
-/// the 17th shape is never used by a factory preset. INFERRED that the index order is the
-/// manual's drawing order — the figure is a picture, not a numbered table, so the
-/// assignment of index to name is the one thing here a real unit could still correct.
-/// `shapeIndex` is kept as the raw byte precisely so that correction costs nothing.
+/// The printed list names "sine" twice, at 1 and again at 4, which pushes everything after it up by one
+/// and ends at 16 although the same entry gives the maximum as 15. The second sine is a misprint, and
+/// the presets say so: of 8 to 12, it is 8, 9, 10 and 11 that are patched to pitch at the +38 the manual
+/// gives for the four pattern waves, and 12 never is.
+///
+/// Random is stored as -1, which reaches us as 255. It is given 16 here so that it can index a table.
 enum class LfoShape : std::uint8_t {
-    Random = 0, Triangle, Sawtooth, Sine, Square,
+    Triangle = 0, Sine, Sawtooth, Square,
     Pulse33, Pulse25, Pulse16, Pulse12,
     PatOctaves, PatFifthOctave, PatSus4Trip, PatNeener,
-    Sine12, Sine135, SinePlusNoise, HemiQuaver
+    Sine12, Sine135, SinePlusNoise, HemiQuaver,
+    Random = 16
 };
 inline constexpr std::uint8_t kLfoShapeCount = 17;
+inline constexpr std::uint8_t kLfoShapeStoredRandom = 255;
 
 /// 25 tempo divisions, from octal whole note down to a 32nd, in the manual's table
 /// order. Stored 1..25; 0 means the field is unused.
@@ -162,8 +165,8 @@ struct LfoParams {
     /// presets is in docs/12.
     float rateHz{4.0815f};
 
-    /// PROVEN. Raw shape byte, 0..16. Cast to LfoShape for a name; see the caveat there.
-    std::uint8_t shapeIndex{1};
+    /// PROVEN. An `LfoShape`; see there for how random is stored.
+    std::uint8_t shapeIndex{0};
 
     /// PROVEN. When true the rate is not `rateHz` but the master tempo divided by
     /// `rateTempoDivision`. The .syx expresses this as a negative rate index and the
@@ -173,22 +176,17 @@ struct LfoParams {
     /// readings). 1..25, indexing the division table; 0 when unused.
     std::uint8_t rateTempoDivision{16};
 
-    /// INFERRED. Delay before the LFO starts, in seconds; observed [0, 21.7].
-    /// Non-zero in only 1,330 of 208,658 LFOs, so the .syx cross-check has too little
-    /// signal to confirm the position. Treated as seconds because the range matches
-    /// the manual's 0..127 delay span read as time.
+    /// PROVEN, E5LF+4. Seconds before the wave starts. Each of the .syx's delay steps always comes with
+    /// the same number of seconds here (7 is 0.047, 40 is 0.57), over the 34 steps that occur.
     float        delaySeconds{0.0f};
-    /// INFERRED, same evidence as `delaySeconds`. 0 when unused.
+    /// PROVEN, E5LF+20. 1..25 when the delay is a note value instead; the .syx stores it negated.
     std::uint8_t delayTempoDivision{0};
 
-    /// PROVEN position (the .syx's fifth LFO parameter), INFERRED polarity: true is
-    /// taken to be Key Sync, which restarts the wave at note-on; false is Free Run.
-    bool         keySync{false};
+    /// PROVEN, E5LF+14, which holds the .syx's Variation percentage divided by 16. 0..1 here.
+    float        variation01{0.0f};
 
-    /// Not decoded: one float, non-zero in 1,550 of 208,658 LFOs, observed [0, 32.7].
-    /// The manual's remaining LFO parameter is Variation (0..100), which this range
-    /// does not match, so it is not named Variation here.
-    float        unknownFloat{0.0f};
+    /// PROVEN. The stored flag is 0 for key sync and 1 for free run, as the specification prints it.
+    bool         keySync{true};
 };
 
 // =================================================================================

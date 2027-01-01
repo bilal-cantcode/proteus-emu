@@ -126,7 +126,7 @@ void decodeLfo(const ByteView& v, const Chunk& c, LfoParams& out,
     if (c.size < 22) { note(diag, "E5LF shorter than 22 bytes; LFO left at default"); return; }
 
     bool clamped = false;
-    out.unknownFloat = readBounded(v, p + 4,  0.0f, 64.0f,  0.0f,    clamped);
+    out.delaySeconds = readBounded(v, p + 4,  0.0f, 64.0f,  0.0f,    clamped);
     // Rate is never zero in the corpus and a zero-rate LFO is a silent modulator, so a
     // zero or absent rate falls back to the hardware default rather than to 0 Hz.
     out.rateHz       = readBounded(v, p + 8,  0.0f, 32.0f,  4.0815f, clamped);
@@ -135,14 +135,15 @@ void decodeLfo(const ByteView& v, const Chunk& c, LfoParams& out,
     const std::uint8_t division = readU8Or(v, p + 12, 0);
     out.rateTempoDivision = (division <= kLfoTempoDivisionCount) ? division : 0;
 
-    const std::uint8_t shape = readU8Or(v, p + 13, 1);
-    // 0xFF appears in 247 of 208,658 records and is the converter writing -1. There is
-    // no shape -1, so fall back to the default rather than index a table with 255.
-    out.shapeIndex = (shape < kLfoShapeCount) ? shape : 1;
-    if (shape >= kLfoShapeCount) note(diag, "E5LF shape index out of range; defaulted");
+    const std::uint8_t shape = readU8Or(v, p + 13, 0);
+    constexpr auto kRandom = static_cast<std::uint8_t>(LfoShape::Random);
+    if (shape < kRandom)                     out.shapeIndex = shape;
+    else if (shape == kLfoShapeStoredRandom) out.shapeIndex = kRandom;
+    else { out.shapeIndex = 0; note(diag, "E5LF shape index out of range; defaulted"); }
 
-    out.delaySeconds       = readBounded(v, p + 14, 0.0f, 64.0f, 0.0f, clamped);
-    out.keySync            = readU8Or(v, p + 18, 0) != 0;
+    // Written as the percentage over 16, so 100% is 6.25. 86 of 208,658 records go past it.
+    out.variation01 = readBounded(v, p + 14, 0.0f, 6.25f, 0.0f, clamped) / 6.25f;
+    out.keySync     = readU8Or(v, p + 18, 0) == 0;
     out.rateIsTempoBased   = readU8Or(v, p + 19, 0) != 0;
     const std::uint8_t dd  = readU8Or(v, p + 20, 0);
     out.delayTempoDivision = (dd <= kLfoTempoDivisionCount) ? dd : 0;

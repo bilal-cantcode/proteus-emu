@@ -34,32 +34,32 @@ constexpr float pulse(float p, float duty) noexcept { return p < duty ? 1.0f : -
 // ---------------------------------------------------------------------------------------------
 // The patterned shapes.
 //
-// INFERRED, every one of them. The manual draws these as pictures with no numbers and no step
+// The manual draws these as pictures with no numbers and no step
 // counts, so what is encoded below is what each NAME describes, expressed as a stepped sequence
 // over one cycle and normalised to [-1, 1]. They sit in tables so that correcting one against a
 // real unit is a table edit and touches nothing else.
 //
-// The step VALUES are chosen so that a cord into Pitch at the amount the manual's own chart gives
-// for the interval produces that interval: `modscale::kPitchSemitonesAtFullScale` is 31.6
-// semitones at +100, so a step value of 12/31.6 = 0.3797 is one octave at full cord amount. That
-// makes "Octaves" actually play octaves when it is patched the way the manual describes, which is
-// the only check available without hardware.
+// THE STEP VALUES ARE THE MANUAL'S. "References to musical intervals in the pattern LFO shapes are with
+// the LFO routed to pitch and a PatchCord amount of +38." A cord of 38 is twelve semitones at full
+// scale, so full scale is an octave and one semitone is 1/12. Factory presets patch these waves at
+// exactly 38. The intervals come from the letters on the figure; ASSUMED: the order the steps run in.
 // ---------------------------------------------------------------------------------------------
 
-constexpr float kSemitoneStep = 1.0f / 31.6f;   // one semitone at a full-scale pitch cord
+constexpr float kSemi = 1.0f / 12.0f;
 
-/// "Pat: Octaves" — root, octave up, root, octave up.
-constexpr float kPatOctaves[] = { 0.0f, 12.0f * kSemitoneStep, 0.0f, 12.0f * kSemitoneStep };
-/// "Pat: Fifth+Octave" — root, fifth, octave, fifth.
-constexpr float kPatFifthOctave[] = { 0.0f, 7.0f * kSemitoneStep, 12.0f * kSemitoneStep,
-                                      7.0f * kSemitoneStep };
-/// "Pat: Sus4 Trip" — a suspended-fourth triplet: root, fourth, fifth.
-constexpr float kPatSus4Trip[] = { 0.0f, 5.0f * kSemitoneStep, 7.0f * kSemitoneStep };
-/// "Pat: Neener" — the two-note taunt, a minor third down and back, as the name says.
-constexpr float kPatNeener[] = { 0.0f, -3.0f * kSemitoneStep };
-/// "Hemi-Quaver" — a dotted, uneven eighth-note figure. Eight steps, alternating long and short
-/// emphasis, which is what the name means and what the drawing shows.
-constexpr float kHemiQuaver[] = { 1.0f, 0.5f, 1.0f, 0.5f, -0.5f, -1.0f, -0.5f, -1.0f };
+/// "Pat: Octaves": the figure marks one step "+ Octave" and one "- Octave". The EOS specification
+/// prints the same wave as 0,1,0,-1.
+constexpr float kPatOctaves[] = { 0.0f, 1.0f, 0.0f, -1.0f };
+/// "Pat: Fifth+Octave": C, G, C.
+constexpr float kPatFifthOctave[] = { 0.0f, 7.0f * kSemi, 1.0f };
+/// "Pat: Sus4 trip": C, F, G.
+constexpr float kPatSus4Trip[] = { 0.0f, 5.0f * kSemi, 7.0f * kSemi };
+/// "Pat: Neener": C, A#, G, downwards.
+constexpr float kPatNeener[] = { 0.0f, -2.0f * kSemi, -5.0f * kSemi };
+/// "Hemi-quaver": "to Pitch: +38 = major scale, -38 = phrygian scale, +76 = whole tone scale". The
+/// steps of a major scale are the one set of levels that gives all three.
+constexpr float kHemiQuaver[] = { 0.0f, 2.0f * kSemi, 4.0f * kSemi, 5.0f * kSemi,
+                                  7.0f * kSemi, 9.0f * kSemi, 11.0f * kSemi, 1.0f };
 
 template <std::size_t N>
 constexpr float stepped(const float (&table)[N], float p) noexcept {
@@ -164,8 +164,7 @@ float LfoBank<Lanes>::shapeValue(std::uint8_t shapeIndex, float phase01,
         }
         case LfoShape::HemiQuaver: return stepped(kHemiQuaver, p);
     }
-    // The 17th shape never occurs in the corpus and an out-of-range byte is the converter writing
-    // -1 (247 records do, per docs/12 §5). Triangle is the record's own default shape.
+    // Not a shape. Triangle is the record's own default.
     return p < 0.5f ? (4.0f * p - 1.0f) : (3.0f - 4.0f * p);
 }
 

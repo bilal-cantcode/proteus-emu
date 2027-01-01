@@ -7,13 +7,8 @@
 //   * rate in Hz directly, never zero, measured range [0.08, 18.147] — which is the manual's own
 //     stated LFO span, "absolute frequency values from 0.08 Hz to 18.14 Hz", to the hundredth.
 //     PROVEN. So this class takes Hz and needs no rate table.
-//   * a shape byte, 0..15 in the corpus (the manual draws 17 shapes, so one is never used by a
-//     factory preset). PROVEN that the byte is the shape; INFERRED that index order is the
-//     manual's drawing order, because the figure is a picture and not a numbered table. That
-//     assignment is the one thing here a real unit could still correct, which is why
-//     `LfoShape` stays the raw byte all the way down and `shapeValue()` switches on it in one
-//     place.
-//   * delay in seconds, key sync on/off. INFERRED position for delay, PROVEN position for sync.
+//   * a shape, numbered as E-MU's SysEx specification prints them; `LfoShape` is that numbering.
+//   * delay in seconds, variation, and key sync on or off. PROVEN against the .syx dumps.
 //   * tempo-based rates: master tempo divided by one of 25 divisions. The division table is the
 //     manual's and the caller resolves it to Hz; this class only ever sees Hz.
 //
@@ -21,16 +16,13 @@
 // sine, square and the pulse widths) and one is sample-and-hold random. The rest — the manual's
 // "Pat: Octaves", "Pat: Fifth+Octave", "Pat: Sus4 Trip", "Pat: Neener", the two multi-sine shapes
 // and "Hemi-Quaver" — are *stepped patterns* drawn as a picture with no numbers. They are
-// implemented here as the step sequences their names describe, every one marked INFERRED at its
-// table, and they are isolated in tables precisely so that correcting one against a unit is a
+// implemented here as the step sequences the figure's own interval letters give; the order of the steps
+// is assumed, and they are isolated in tables precisely so that correcting one against a unit is a
 // table edit. None of them is used by a factory preset in a way that changes a note's pitch
 // without a cord, so a wrong step table is audible only where a preset patches that shape.
 //
-// VARIATION is in the manual (0..100: "sets the amount of random variation of the LFO each time
-// you press a key ... since each note played has a slightly different modulation rate") and the
-// field that would hold it is NOT decoded — docs/12 is explicit that `E5LF+4` is rate-like, not
-// percentage-like, and "is not named Variation". So `setVariation` exists, defaults to zero, and
-// nothing in the preset path sets it. A player's own cord can.
+// VARIATION (0..100) is "the amount of random variation of the LFO each time you press a key ... since
+// each note played has a slightly different modulation rate". How wide 100 is, is ASSUMED: half the rate.
 //
 // Real-time contract (docs/11): no allocation, no locks, no file IO, no exceptions. Phase is a
 // float in [0,1) per lane; one add and one wrap per lane per control block. The random shapes use
@@ -47,9 +39,7 @@
 
 namespace proteus {
 
-/// The 17 shapes in the manual's figure, in the order it draws them. Mirrors
-/// `PresetParams.h`'s `LfoShape` exactly, including the INFERRED index order — the two must not
-/// drift, and a static_assert in Lfo.cpp holds them together.
+/// How many shapes the hardware has. `PresetParams.h`'s `LfoShape` names them and gives the order.
 inline constexpr std::uint8_t kLfoShapeCountEngine = 17;
 
 /// The manual's stated LFO span. Measured over all 208,658 LFO records in the corpus as
@@ -62,10 +52,10 @@ inline constexpr float kLfoMaxHz = 18.15f;
 /// One LFO's settings. POD; copied into a lane at note-on.
 struct LfoSettings {
     float        rateHz{4.0815f};      ///< the record's own default
-    std::uint8_t shapeIndex{1};        ///< raw byte; 0..16, anything else is treated as triangle
+    std::uint8_t shapeIndex{0};        ///< an `LfoShape`; anything else is treated as triangle
     float        delaySeconds{0.0f};
     bool         keySync{true};        ///< restart the wave at note-on; false is free-running
-    /// 0..1. The manual's Variation as a fraction. Not set from any preset: see the header.
+    /// 0..1. The manual's Variation as a fraction.
     float        variation{0.0f};
 };
 

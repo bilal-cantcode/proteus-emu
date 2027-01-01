@@ -247,11 +247,11 @@ TEST_CASE("preset parameters: every preset in every bank parses", "[params]")
     CHECK(c.presets == 7331);
     CHECK(c.layers == 104329);
     // Diagnostics are allowed, but their exact number is pinned, because a flood of
-    // them is how a moved offset announces itself. All 258 are accounted for:
-    //   247  LFO records storing shape 0xFF, which is the converter writing -1
+    // them is how a moved offset announces itself. All 60 are accounted for:
+    //    49  LFO Variations past 100%
     //    11  layers whose fine tune exceeds the hardware's +-64/64ths of a semitone
     // Nothing else in 7,331 presets is outside the range the hardware can produce.
-    CHECK(c.diagnostics == 258);
+    CHECK(c.diagnostics == 60);
 }
 
 TEST_CASE("preset parameters: amp volume and pan land on the manual's ranges", "[params]")
@@ -331,11 +331,13 @@ TEST_CASE("preset parameters: LFO rate spans exactly the manual's range", "[para
     // cannot produce one.
     CHECK(c.lfoRateMin > 0.0f);
 
-    // Shapes: 0..15 occur. The manual draws 17; the 17th is unused by every factory
-    // preset here. 255 appears in the raw bytes and the reader turns it into the
-    // default rather than indexing a table out of bounds.
+    // All seventeen shapes occur: 0..15 as stored, and random.
     CHECK(c.lfoShape.begin()->first == 0);
-    CHECK(c.lfoShape.rbegin()->first <= 15);
+    // 255, the converter's -1, is Random and not a default.
+    CHECK(c.lfoShape.rbegin()->first == static_cast<int>(LfoShape::Random));
+    CHECK(c.lfoShape.at(static_cast<int>(LfoShape::Random)) == 247);
+    CHECK(c.lfoShape.at(static_cast<int>(LfoShape::Triangle)) == 82537);
+    CHECK(c.lfoShape.at(static_cast<int>(LfoShape::Sine)) == 121490);
     for (const auto& [shape, n] : c.lfoShape) { (void) n; CHECK(shape < kLfoShapeCount); }
 }
 
@@ -491,10 +493,10 @@ TEST_CASE("preset parameters: a known preset decodes to known values", "[params]
         // Both LFOs run at the default rate; LFO 2 uses a different shape.
         CHECK(L.lfo[0].rateHz == Catch::Approx(4.0815f).margin(1e-3));
         CHECK(L.lfo[1].rateHz == Catch::Approx(4.0815f).margin(1e-3));
-        CHECK(L.lfo[0].shapeIndex == 0);   // Random
-        CHECK(L.lfo[1].shapeIndex == 3);   // Sine
+        CHECK(L.lfo[0].shapeIndex == static_cast<std::uint8_t>(LfoShape::Triangle));
+        CHECK(L.lfo[1].shapeIndex == static_cast<std::uint8_t>(LfoShape::Square));
         CHECK(L.lfo[0].rateIsTempoBased);
-        CHECK(L.lfo[1].keySync);
+        CHECK_FALSE(L.lfo[1].keySync);     // stored 1, which is free run
 
         // 24 of the 36 cord slots are patched in this preset.
         CHECK(L.activeCordCount() == 24);

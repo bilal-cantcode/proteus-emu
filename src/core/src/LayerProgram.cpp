@@ -187,12 +187,12 @@ void compileLayerProgram(const LayerParams& in, LayerProgram& out) noexcept {
         // divided by `rateTempoDivision`, which only the host knows; until the tempo reaches the
         // engine, a tempo-based LFO runs at its stored Hz, which the record also carries.
         s.rateHz       = l.rateHz;
-        s.shapeIndex   = l.shapeIndex;
+        // A caller that hands over the stored byte as it is means random by 255.
+        s.shapeIndex   = l.shapeIndex == kLfoShapeStoredRandom
+                             ? static_cast<std::uint8_t>(LfoShape::Random) : l.shapeIndex;
         s.delaySeconds = l.delaySeconds;
         s.keySync      = l.keySync;
-        // Variation is deliberately left at zero: the field that would hold it is not decoded
-        // (docs/12 §5 — `E5LF+4` is rate-like, not percentage-like, and "is not named Variation").
-        s.variation    = 0.0f;
+        s.variation    = clampf(l.variation01, 0.0f, 1.0f);
     }
 
     // ---- filter, amplifier, pitch ------------------------------------------------------------

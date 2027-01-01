@@ -1943,7 +1943,7 @@ ProteusEmuProcessor::panelFor(const proteus::LayerProgram* lp, int layer1Based)
         const std::size_t at = n == 0 ? kLfo1Rate : kLfo2Rate;
         out.control[at + 0] = proteus::lfoIndexFromRate(lp->lfo[n].rateHz);
         out.control[at + 1] = static_cast<float>(proteus::lfoChoiceForShape(lp->lfo[n].shapeIndex));
-        out.control[at + 2] = 0.0f;
+        out.control[at + 2] = proteus::lfoIndexFromDelay(lp->lfo[n].delaySeconds);
         out.control[at + 3] = lp->lfo[n].variation * 127.0f;
     }
 
