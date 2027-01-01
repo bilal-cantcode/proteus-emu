@@ -465,7 +465,7 @@ TEST_CASE("effects: a gate closes at the same time whatever the send, even on a 
 {
     const auto closesAfter = [](float send, float releaseSeconds) {
         EffectsSettings s;
-        s.algorithmA = 28;                      // Gate 2
+        s.algorithmA = 29;                      // Gate 2
         EffectsRack rack;
         rack.prepare(48000.0, 512);
         rack.setSettings(s);
